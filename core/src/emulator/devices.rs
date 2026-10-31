@@ -2770,6 +2770,26 @@ mod tests {
         assert_eq!(drive.disk_mut().unwrap().title(), "Blank disk 21");
     }
 
+    #[test]
+    fn a_lisa_that_keeps_halting_takes_commands() {
+        use crate::emulator::comm::{EmulatorCommand, EmulatorSpeed};
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Its ROM is zeroes: the CPU halts at once
+            let mut emu = machine(MacModel::Lisa25);
+            let cmd = emu.create_cmd_sender();
+            cmd.send(EmulatorCommand::Run).unwrap();
+            cmd.send(EmulatorCommand::SetSpeed(EmulatorSpeed::Uncapped))
+                .unwrap();
+            for _ in 0..3 {
+                crate::tickable::Tickable::tick(&mut emu, 1, ()).unwrap();
+            }
+            tx.send(()).unwrap();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(done.is_ok(), "The batch of instructions never ends");
+    }
+
     #[cfg(feature = "savestates")]
     #[test]
     fn a_save_state_holds_the_lisa_hard_disk() {
