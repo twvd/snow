@@ -1244,7 +1244,10 @@ mod tests {
         // a cycle without wait states.
         let ack = |data| BusResponse::ack(2, data, 7);
 
-        let mut read = |addr| bus.access(BusAccess::<Bus68020>::read(addr, 1, 0)).unwrap();
+        let mut read = |addr| {
+            bus.access(BusAccess::<Bus68020>::read(addr, 1, 0, 0))
+                .unwrap()
+        };
         // The trap code, with no trap pending
         assert_eq!(read(0xE0_0001), ack(0));
         // The registers repeat every $40 bytes, whatever A31-A24 are

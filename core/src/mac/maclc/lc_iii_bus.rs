@@ -1222,14 +1222,17 @@ mod tests {
         let card = Box::new(PdsIIeCard::new());
         bus.pds.attach("0", MadeDevice::Pds(card)).unwrap();
         fn read(bus: &mut LcIIIBus, addr: Address) -> Option<u32> {
-            match bus.access(BusAccess::<Bus68020>::read(addr, 1, 0)).unwrap() {
+            match bus
+                .access(BusAccess::<Bus68020>::read(addr, 1, 0, 0))
+                .unwrap()
+            {
                 BusResponse::Ack { data, .. } => Some(data),
                 _ => None,
             }
         }
         fn write(bus: &mut LcIIIBus, addr: Address, val: u32) {
             let _ = bus
-                .access(BusAccess::<Bus68020>::write(addr, 1, val, 0))
+                .access(BusAccess::<Bus68020>::write(addr, 1, val, 0, 0))
                 .unwrap();
         }
         const PORT_B: Address = 0x50F2_6000;
