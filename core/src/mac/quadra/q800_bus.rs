@@ -1584,7 +1584,7 @@ mod tests {
 
         // A register is the low word of its long: the silicon revision, register $28
         let resp = bus
-            .access(BusAccess::<Bus68040>::read(0x50F0_A000 + 4 * 0x28, 4, 0))
+            .access(BusAccess::<Bus68040>::read(0x50F0_A000 + 4 * 0x28, 4, 0, 0))
             .unwrap();
         assert!(!matches!(resp, BusResponse::BusError));
         assert_eq!(
@@ -1605,7 +1605,9 @@ mod tests {
             0xFD00_0000,
             0xFE00_0000,
         ] {
-            let resp = bus.access(BusAccess::<Bus68040>::read(addr, 4, 0)).unwrap();
+            let resp = bus
+                .access(BusAccess::<Bus68040>::read(addr, 4, 0, 0))
+                .unwrap();
             assert!(matches!(resp, BusResponse::BusError), "{addr:08X}");
         }
         assert!(matches!(MAP[0][0xF9], Region::Video));
