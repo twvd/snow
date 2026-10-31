@@ -18,7 +18,7 @@ use strum::IntoEnumIterator;
 
 use crate::bus::{Address, Bus, InspectRun, InspectableBus};
 use crate::cpu_m68k::bus::InspectView;
-use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
+use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry, is_double_fault};
 use crate::cpu_m68k::{
     CpuM68000, CpuM68020, CpuM68030, CpuM68040, FPU_M68040, FPU_M68881, FPU_M68882, FPU_NONE,
 };
@@ -1431,6 +1431,10 @@ impl Emulator {
     }
 
     fn step_failed(&mut self, e: &anyhow::Error) {
+        if matches!(self.config, EmulatorConfig::Lisa(_)) && is_double_fault(e) {
+            self.lisa_halted();
+            return;
+        }
         self.run = false;
         self.user_error(&format!(
             "Emulator halted: Uncaught CPU stepping error at PC {:08X}\nSee log for details",
@@ -1461,6 +1465,22 @@ impl Emulator {
         }
         self.video_blank()?;
         Ok(true)
+    }
+
+    /// On the Lisa, CPU halt starts the reset timer. The Office System restarts
+    /// the machine this way: it fills the vector table with -1 and then does a
+    /// CLR.L (-1).
+    fn lisa_halted(&mut self) {
+        let result = match &mut self.config {
+            EmulatorConfig::Lisa(lisa) => lisa.bus.reset(false).map(|_| ()),
+            _ => Ok(()),
+        }
+        .and_then(|()| self.config.cpu_reset())
+        .and_then(|()| self.video_blank());
+        if let Err(e) = result {
+            self.run = false;
+            self.user_error(&format!("Cannot reset after CPU halt: {}", e));
+        }
     }
 
     pub fn get_cycles(&self) -> Ticks {
@@ -2145,7 +2165,12 @@ impl Tickable for Emulator {
                             self.step_failed(&e);
                         }
                     }
-                    Err(e) => self.step_failed(&e),
+                    Err(e) => {
+                        self.step_failed(&e);
+                        // A Lisa runs on after a halt, and may halt again at once: the commands
+                        // and the disks must have their turn
+                        break;
+                    }
                 }
                 self.poll_localtalk_bridge();
             }
