@@ -929,6 +929,11 @@ impl SnowGui {
                     if ui.button("Programmers key").clicked() {
                         self.emu.progkey();
                     }
+                    if self.emu.get_model().is_some_and(MacModel::is_lisa)
+                        && ui.button("On-off button").clicked()
+                    {
+                        self.emu.lisa_on_off_button();
+                    }
 
                     if let Some(joy) = &mut self.iie_joystick
                         && joy.emulation()
@@ -2648,6 +2653,16 @@ impl SnowGui {
             }
             if self.emu.is_initialized() {
                 ui.separator();
+                if self.emu.get_model().is_some_and(MacModel::is_lisa)
+                    && ui
+                        .add(egui::Button::new(
+                            egui_material_icons::icons::ICON_POWER_SETTINGS_NEW,
+                        ))
+                        .on_hover_text("On-off button")
+                        .clicked()
+                {
+                    self.emu.lisa_on_off_button();
+                }
                 if ui
                     .add(egui::Button::new(
                         egui_material_icons::icons::ICON_RESTART_ALT,
