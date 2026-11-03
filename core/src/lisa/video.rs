@@ -181,6 +181,11 @@ impl LisaVideo {
         self.states[index % self.states.len()]
     }
 
+    /// The Screen Kit's PROM, by the display size it gives
+    pub fn is_screen_kit(&self) -> bool {
+        self.width == 608
+    }
+
     /// Physical address of the video page
     fn page(&self) -> usize {
         usize::from(self.latch & 0x3F) << PAGE_SHIFT
@@ -286,8 +291,12 @@ impl LisaVideo {
     }
 }
 
-/// SHA-256 of each PROM known to work, with its serial number cleared
-const PROM_DIGESTS: &[&str] = &["31347919b61cfc77e7f54cfdde517018e8d7f36e99206b796204e13fc205c42f"];
+/// SHA-256 of each PROM known to work, with its serial number cleared: the Lisa's own monitor
+/// (341-0229-A) and the Screen Kit's (341-0348-A)
+const PROM_DIGESTS: &[&str] = &[
+    "31347919b61cfc77e7f54cfdde517018e8d7f36e99206b796204e13fc205c42f",
+    "7548b5f60661bb833dae5f0de6b946a787478c5ee68d3af88ab59c8ad7130d2d",
+];
 
 /// Checks a dump of the PROM: the serial number differs from one machine to the next
 fn verify_prom(prom: &[u8]) -> bool {
@@ -295,7 +304,8 @@ fn verify_prom(prom: &[u8]) -> bool {
     PROM_DIGESTS.contains(&hex::encode(Sha256::digest(&cleared)).as_str())
 }
 
-/// The video of the Lisa, with its PROM (341-0229-A)
+/// The video of the Lisa, with its PROM: the Lisa's own monitor (341-0229-A) or the Screen
+/// Kit's (341-0348-A)
 pub const INFO: ModelInfo = ModelInfo {
     fits: MacModel::is_lisa,
     fixed: true,
