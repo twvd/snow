@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -15,7 +15,7 @@ use crate::devices::{
     BusKind, DeviceConfig, DeviceModel, DeviceOps, DisplayConfig, DisplayFunction, DisplayInfo,
     DisplayStatus, FunctionConfig, FunctionInfo, FunctionMut, ModelInfo, RomInfo,
 };
-use crate::mac::MacModel;
+use crate::mac::{MacModel, MacMonitor};
 use crate::renderer::FrameReceiver;
 use crate::renderer::channel::ChannelRenderer;
 use crate::tickable::Ticks;
@@ -44,6 +44,259 @@ const PROM_NOT_INTERRUPT: u8 = 1 << 5;
 const PROM_CSYNC: u8 = 1 << 4;
 const PROM_SERIAL: u8 = 1 << 7;
 
+// The PROMs that Snow makes when there is no PROM file.
+//
+// The video PROM holds timing, not a program: the 68000 never runs it, and can only read its
+// serial number bit. Each byte gives the level of 8 signals, for the time of 16 dots. This is
+// the "Video State Machine" of the Lisa Hardware Manual (1982), section 4.5.3.
+//
+// The tables below list the signals that are on along each kind of line, and make_prom() turns
+// them into the 256 bytes, the same ones as in the PROMs of the Lisa and of the Screen Kit.
+
+/// The signals, as the tables name them
+const END_OF_LINE: u8 = PROM_END_OF_LINE;
+const END_OF_FRAME: u8 = PROM_END_OF_FRAME;
+const VSYNC: u8 = PROM_NOT_VSYNC;
+const CSYNC: u8 = PROM_CSYNC;
+/// Vertical retrace interrupt
+const VINT: u8 = PROM_NOT_INTERRUPT;
+/// No picture, and the video address doesn't advance
+const BLANK: u8 = PROM_NOT_BLANK;
+/// Horizontal sync for the video board. Nothing in Snow needs it.
+const HSYNC: u8 = 1 << 6;
+
+/// The signals whose PROM output is 0 when they are on
+const ACTIVE_LOW: u8 = VSYNC | CSYNC | VINT | BLANK;
+
+/// States in a bank of the PROM. A bank describes one line.
+const BANK_SIZE: usize = 64;
+
+/// A part of a line: how many times it repeats, and the signals that are on in each of its states
+type Run = (usize, &'static [u8]);
+
+/// The 4 banks of a PROM, each with a kind of line.
+///
+/// 6 of the 8 address lines of the PROM come from a counter, the position in the line. The other
+/// two are bits 8 and 14 of the video address, which counts the words of the frame. They tell
+/// the PROM how far down the frame it is, as nothing counts the lines:
+///
+/// | Bit 14 | Bit 8 | Bank | Line                                  |
+/// |--------|-------|------|---------------------------------------|
+/// | 0      | 0     | 0    | Picture                               |
+/// | 0      | 1     | 1    | Picture                               |
+/// | 1      | 0     | 2    | The picture is over: vertical sync    |
+/// | 1      | 1     | 3    | Vertical sync is over: ends the frame |
+///
+/// In the picture, bit 8 changes every 256 words and means nothing, so banks 0 and 1 are the
+/// same. The picture has just under 16384 words, so bit 14 goes on right after it. Bit 8 goes
+/// on 256 words later, partway through the last line: bank 3 only gives the rest of that line,
+/// and its first states are never reached.
+type Lines = [&'static [Run]; 4];
+
+/// What the PROM has after the end of a line. The counter never gets there.
+const NOT_REACHED: u8 = END_OF_LINE | END_OF_FRAME | BLANK;
+
+/// The Lisa's own monitor, 720x364: 56 states a line, of which 45 are picture
+const LINES_STANDARD: Lines = [
+    PICTURE_STANDARD,      // Bit 14 = 0, bit 8 = 0
+    PICTURE_STANDARD,      // Bit 14 = 0, bit 8 = 1: the same line
+    VSYNC_STANDARD,        // Bit 14 = 1, bit 8 = 0
+    END_OF_FRAME_STANDARD, // Bit 14 = 1, bit 8 = 1
+];
+
+const PICTURE_STANDARD: &[Run] = &[
+    // The picture, 45 words of 16 dots
+    (7, &[HSYNC]),
+    (36, &[0]),
+    (2, &[HSYNC]),
+    // Horizontal retrace
+    (1, &[HSYNC | BLANK]),
+    (5, &[HSYNC | BLANK | CSYNC]),
+    (4, &[HSYNC | BLANK]),
+    (1, &[HSYNC | BLANK | END_OF_LINE]),
+    (8, &[NOT_REACHED]),
+];
+
+const VSYNC_STANDARD: &[Run] = &[
+    // The video address advances every other state
+    (
+        3,
+        &[
+            HSYNC | VSYNC | VINT | CSYNC,
+            HSYNC | VSYNC | VINT | CSYNC | BLANK,
+        ],
+    ),
+    (1, &[HSYNC | VSYNC | VINT | CSYNC]),
+    (34, &[VSYNC | VINT | CSYNC]),
+    // Composite sync goes off before each horizontal sync
+    (2, &[VSYNC | VINT]),
+    (2, &[HSYNC | VSYNC | VINT]),
+    (1, &[HSYNC | VSYNC | VINT | BLANK]),
+    (9, &[HSYNC | VSYNC | VINT | CSYNC | BLANK]),
+    (1, &[HSYNC | VSYNC | VINT | CSYNC | BLANK | END_OF_LINE]),
+    (8, &[NOT_REACHED]),
+];
+
+/// The rest of the last line of the frame, after vertical sync
+const END_OF_FRAME_STANDARD: &[Run] = &[
+    (3, &[HSYNC | VINT, HSYNC | VINT | BLANK]),
+    (1, &[HSYNC | VINT]),
+    (12, &[VINT | BLANK, VINT]),
+    (12, &[VINT | BLANK]),
+    (3, &[HSYNC | VINT | BLANK]),
+    (5, &[HSYNC | VINT | BLANK | CSYNC]),
+    (4, &[HSYNC | VINT | BLANK]),
+    (1, &[HSYNC | VINT | BLANK | END_OF_LINE | END_OF_FRAME]),
+    (8, &[NOT_REACHED]),
+];
+
+/// The Screen Kit, 608x431: 48 states a line, of which 38 are picture. That has no room for a
+/// serial number, which takes 56.
+const LINES_SCREEN_KIT: Lines = [
+    PICTURE_SCREEN_KIT,      // Bit 14 = 0, bit 8 = 0
+    PICTURE_SCREEN_KIT,      // Bit 14 = 0, bit 8 = 1: the same line
+    VSYNC_SCREEN_KIT,        // Bit 14 = 1, bit 8 = 0
+    END_OF_FRAME_SCREEN_KIT, // Bit 14 = 1, bit 8 = 1
+];
+
+const PICTURE_SCREEN_KIT: &[Run] = &[
+    // The picture, 38 words of 16 dots
+    (7, &[HSYNC]),
+    (30, &[0]),
+    (1, &[HSYNC]),
+    // Horizontal retrace
+    (1, &[HSYNC | BLANK]),
+    (4, &[HSYNC | BLANK | CSYNC]),
+    (4, &[HSYNC | BLANK]),
+    (1, &[HSYNC | BLANK | END_OF_LINE]),
+    (16, &[NOT_REACHED]),
+];
+
+const VSYNC_SCREEN_KIT: &[Run] = &[
+    (8, &[HSYNC | VSYNC | VINT | CSYNC]),
+    (27, &[VSYNC | VINT | CSYNC]),
+    // Composite sync goes off before each horizontal sync
+    (2, &[VSYNC | VINT]),
+    (2, &[HSYNC | VSYNC | VINT]),
+    (6, &[HSYNC | VSYNC | VINT | CSYNC]),
+    (2, &[HSYNC | VSYNC | VINT | CSYNC | BLANK]),
+    (1, &[HSYNC | VSYNC | VINT | CSYNC | BLANK | END_OF_LINE]),
+    (16, &[NOT_REACHED]),
+];
+
+/// The rest of the last line of the frame, after vertical sync
+const END_OF_FRAME_SCREEN_KIT: &[Run] = &[
+    (7, &[HSYNC | VINT | BLANK]),
+    (1, &[VINT | BLANK]),
+    (10, &[VINT]),
+    (19, &[VINT | BLANK]),
+    (2, &[HSYNC | VINT | BLANK]),
+    (4, &[HSYNC | VINT | BLANK | CSYNC]),
+    (4, &[HSYNC | VINT | BLANK]),
+    (1, &[HSYNC | VINT | BLANK | END_OF_LINE | END_OF_FRAME]),
+    (15, &[NOT_REACHED]),
+    // Not reached either, but the last byte differs
+    (1, &[PROM_SERIAL | HSYNC | END_OF_LINE | END_OF_FRAME]),
+];
+
+/// States of every line of the Screen Kit's PROM with the serial number bit on. They don't make
+/// a serial number, and what they are for isn't known. Software can read them.
+const SERIAL_STATES_SCREEN_KIT: [usize; 2] = [16, 40];
+
+/// Makes the PROM of the Screen Kit
+fn make_screen_kit_prom() -> Vec<u8> {
+    let mut prom = make_prom(&LINES_SCREEN_KIT);
+    for line in prom.chunks_mut(BANK_SIZE) {
+        for state in SERIAL_STATES_SCREEN_KIT {
+            line[state] |= PROM_SERIAL;
+        }
+    }
+    prom
+}
+
+/// Makes the bytes of a PROM from its lines, without a serial number
+fn make_prom(lines: &Lines) -> Vec<u8> {
+    let mut prom = Vec::with_capacity(PROM_SIZE);
+    for line in lines {
+        for (times, signals) in *line {
+            prom.extend(signals.repeat(*times));
+        }
+    }
+    for outputs in &mut prom {
+        *outputs ^= ACTIVE_LOW;
+    }
+    prom
+}
+
+/// Digits of the serial number, without its checksum
+pub const SERIAL_DIGITS: usize = 20;
+
+/// Built-in serial number. Installed software is tied to it, don't change it.
+pub const DEFAULT_SERIAL: &str = "05832580232000106916";
+
+/// Sync byte of a block of the serial number
+const SERIAL_SYNC: u8 = 0xFF;
+
+/// PROM banks, each 64 bytes, selected by A14 of the video address
+const SERIAL_BLOCK_BANKS: [[usize; 2]; 2] = [[2, 3], [0, 1]];
+
+/// Checks a serial number as typed, and gives its digits
+pub fn parse_serial(serial: &str) -> Result<[u8; SERIAL_DIGITS]> {
+    let digits = serial
+        .chars()
+        .map(|c| c.to_digit(10).map(|d| d as u8))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| anyhow!("A Lisa serial number has only digits"))?;
+    digits
+        .try_into()
+        .map_err(|_| anyhow!("A Lisa serial number has {} digits", SERIAL_DIGITS))
+}
+
+/// Lays out a serial number as the boot ROM reads it: two blocks of a sync byte
+/// and 6 bytes. In 4-bit digits: F F d0..d11 F F d12..d19 c2 c1 c0 0, with the
+/// sum of all but the checksum, less the Fs, as the decimal number c2 c1 c0.
+fn serial_blocks(digits: &[u8; SERIAL_DIGITS]) -> [[u8; 7]; 2] {
+    let sum: u32 = digits.iter().map(|&d| u32::from(d)).sum();
+    let check = [
+        (sum / 100) as u8,
+        (sum / 10 % 10) as u8,
+        (sum % 10) as u8,
+        0,
+    ];
+    let byte = |pair: &[u8]| (pair[0] << 4) | pair[1];
+
+    let mut blocks = [[SERIAL_SYNC; 7]; 2];
+    for (to, from) in blocks[0][1..].iter_mut().zip(digits[..12].chunks(2)) {
+        *to = byte(from);
+    }
+    let rest: Vec<u8> = digits[12..].iter().chain(&check).copied().collect();
+    for (to, from) in blocks[1][1..].iter_mut().zip(rest.chunks(2)) {
+        *to = byte(from);
+    }
+    blocks
+}
+
+/// The video PROM of a monitor. A serial number only goes in the standard one.
+pub fn build_prom(screen_kit: bool, serial: Option<&str>) -> Result<Vec<u8>> {
+    if screen_kit {
+        return Ok(make_screen_kit_prom());
+    }
+    let digits = parse_serial(serial.unwrap_or(DEFAULT_SERIAL))?;
+    let mut prom = make_prom(&LINES_STANDARD);
+    for (block, banks) in serial_blocks(&digits).iter().zip(SERIAL_BLOCK_BANKS) {
+        for bank in banks {
+            for (i, byte) in block.iter().enumerate() {
+                for bit in 0..8 {
+                    if byte & (0x80 >> bit) != 0 {
+                        prom[bank * BANK_SIZE + i * 8 + bit] |= PROM_SERIAL;
+                    }
+                }
+            }
+        }
+    }
+    Ok(prom)
+}
+
 /// A state of the video PROM, in a frame
 #[derive(Clone, Copy)]
 struct State {
@@ -59,8 +312,10 @@ pub struct LisaVideo {
     renderer: ChannelRenderer,
 
     prom: Vec<u8>,
-    /// The file the PROM came from
+    /// The file the PROM came from. None: it is built in.
     prom_path: Option<PathBuf>,
+    /// The monitor chosen for the PROM built in
+    monitor: Option<MacMonitor>,
     #[serde(skip)]
     states: Vec<State>,
     /// Display size from the PROM
@@ -84,11 +339,19 @@ pub struct LisaVideo {
 }
 
 impl LisaVideo {
-    /// The video of a Lisa, with the PROM file that its device config names
-    pub fn with_config(config: Option<&DeviceConfig>) -> Result<Self> {
-        let path = config
-            .and_then(|config| config.rom.as_ref())
-            .with_context(|| format!("The {} needs its PROM file", INFO.name))?;
+    /// The video of a Lisa, with the PROM file that its device config names, or else the PROM
+    /// built in for its monitor and the machine's serial number
+    pub fn with_config(config: Option<&DeviceConfig>, serial: Option<&str>) -> Result<Self> {
+        let monitor = match config.map(|config| &config.function) {
+            Some(FunctionConfig::Display(display)) => display.monitor,
+            _ => None,
+        };
+        let Some(path) = config.and_then(|config| config.rom.as_ref()) else {
+            let screen_kit = monitor == Some(MacMonitor::LisaScreenKit);
+            let mut video = Self::new(&build_prom(screen_kit, serial)?);
+            video.monitor = monitor;
+            return Ok(video);
+        };
         let prom =
             std::fs::read(path).with_context(|| format!("Cannot read '{}'", path.display()))?;
         if prom.len() != PROM_SIZE {
@@ -96,6 +359,7 @@ impl LisaVideo {
         }
         let mut video = Self::new(&prom);
         video.prom_path = Some(path.clone());
+        video.monitor = monitor;
         Ok(video)
     }
 
@@ -104,6 +368,7 @@ impl LisaVideo {
             renderer: ChannelRenderer::default(),
             prom: prom.to_vec(),
             prom_path: None,
+            monitor: None,
             states: vec![],
             width: 0,
             height: 0,
@@ -313,7 +578,8 @@ pub const INFO: ModelInfo = ModelInfo {
         label: "Lisa video state PROM",
         // Checked by verify_prom()
         digests: &[],
-        optional: false,
+        // Built in when there is none
+        optional: true,
         verify: Some(verify_prom),
     }),
     ..ModelInfo::base(
@@ -321,8 +587,9 @@ pub const INFO: ModelInfo = ModelInfo {
         "Built-in video",
         BusKind::BuiltIn,
         FunctionInfo::Display(DisplayInfo {
-            // The screen is the machine's own
-            monitors: &[],
+            // For the PROM built in
+            monitors: &[MacMonitor::Lisa, MacMonitor::LisaScreenKit],
+            // MacMonitor::Lisa
             default_monitor: 0,
             vram_sizes: &[],
             default_vram_size: 0,
@@ -340,7 +607,10 @@ impl DeviceOps for LisaVideo {
     }
 
     fn config(&self) -> FunctionConfig {
-        FunctionConfig::Display(DisplayConfig::default())
+        FunctionConfig::Display(DisplayConfig {
+            monitor: self.monitor,
+            vram_size: None,
+        })
     }
 
     fn function(&mut self) -> FunctionMut<'_> {
@@ -431,5 +701,103 @@ mod tests {
         assert!(video.tick(1, &ram).unwrap());
         assert!(!video.tick(period - 1, &ram).unwrap());
         assert!(video.tick(period, &ram).unwrap());
+    }
+    fn bank_serial_bits(prom: &[u8], bank: usize) -> String {
+        prom[bank * 64..bank * 64 + 56]
+            .iter()
+            .map(|b| if b & PROM_SERIAL != 0 { '1' } else { '0' })
+            .collect()
+    }
+
+    /// As in the dump of 341-0229-A
+    #[test]
+    fn default_serial_as_in_the_dump() {
+        let prom = build_prom(false, None).unwrap();
+        for bank in [0, 1] {
+            assert_eq!(
+                bank_serial_bits(&prom, bank),
+                "11111111000000000001000001101001000101100000011000010000"
+            );
+        }
+        for bank in [2, 3] {
+            assert_eq!(
+                bank_serial_bits(&prom, bank),
+                "11111111000001011000001100100101100000000010001100100000"
+            );
+        }
+    }
+
+    /// The checksum of a serial number
+    #[test]
+    fn serial_checksum() {
+        let digits = parse_serial("12345678901234567890").unwrap();
+        let blocks = serial_blocks(&digits);
+        let nibbles: Vec<u8> = blocks
+            .iter()
+            .flatten()
+            .flat_map(|b| [b >> 4, b & 0x0F])
+            .collect();
+        assert_eq!(nibbles.len(), 28);
+        let sum: u32 = nibbles[..24].iter().map(|&n| u32::from(n)).sum();
+        let check =
+            100 * u32::from(nibbles[24]) + 10 * u32::from(nibbles[25]) + u32::from(nibbles[26]);
+        assert_eq!(sum + u32::from(nibbles[27]) - 4 * 0xF, check);
+    }
+
+    #[test]
+    fn serial_must_be_20_digits() {
+        assert!(parse_serial("123").is_err());
+        assert!(parse_serial("0583258023200010691X").is_err());
+        assert!(parse_serial(DEFAULT_SERIAL).is_ok());
+    }
+
+    fn frame(prom: &[u8]) -> (usize, usize, usize) {
+        let video = LisaVideo::new(prom);
+        (video.states.len(), video.width, video.height)
+    }
+
+    #[test]
+    fn each_line_fills_a_bank() {
+        for line in LINES_STANDARD.iter().chain(&LINES_SCREEN_KIT) {
+            let states: usize = line.iter().map(|(times, run)| times * run.len()).sum();
+            assert_eq!(states, BANK_SIZE);
+        }
+    }
+
+    #[test]
+    fn built_in_frames() {
+        assert_eq!(frame(&build_prom(false, None).unwrap()), (20776, 720, 364));
+        assert_eq!(frame(&build_prom(true, None).unwrap()), (20976, 608, 431));
+    }
+
+    #[test]
+    fn built_in_proms_pass_as_dumps_whatever_the_serial() {
+        assert!(verify_prom(&build_prom(false, None).unwrap()));
+        assert!(verify_prom(
+            &build_prom(false, Some("12345678901234567890")).unwrap()
+        ));
+        assert!(verify_prom(&build_prom(true, None).unwrap()));
+        assert!(!verify_prom(&[0; 256]));
+    }
+
+    #[test]
+    fn the_monitor_chooses_the_prom_built_in() {
+        let config = |monitor| DeviceConfig {
+            bus: crate::devices::bus_id::BUILT_IN.into(),
+            slot: crate::devices::built_in::VIDEO.into(),
+            model: Some(DeviceModel::LisaVideo),
+            rom: None,
+            function: FunctionConfig::Display(DisplayConfig {
+                monitor,
+                vram_size: None,
+            }),
+        };
+        let video = LisaVideo::with_config(None, None).unwrap();
+        assert!(!video.is_screen_kit());
+        let kit = config(Some(MacMonitor::LisaScreenKit));
+        let video = LisaVideo::with_config(Some(&kit), None).unwrap();
+        assert!(video.is_screen_kit());
+        assert_eq!(video.config(), kit.function);
+        assert!(LisaVideo::with_config(None, Some("123")).is_err());
     }
 }
