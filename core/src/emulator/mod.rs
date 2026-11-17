@@ -438,6 +438,9 @@ pub struct MachineConfig<'a> {
     pub fpu_enabled: bool,
     /// The network of the NAT gateway
     pub nat: crate::devices::NatConfig,
+    /// The serial number of the machine, for a machine that has one in a ROM that the core
+    /// makes. None: the core's own.
+    pub serial_number: Option<&'a str>,
 }
 
 impl<'a> MachineConfig<'a> {
@@ -452,6 +455,7 @@ impl<'a> MachineConfig<'a> {
             pmmu_enabled: false,
             fpu_enabled: false,
             nat: crate::devices::NatConfig::default(),
+            serial_number: None,
         }
     }
 }
