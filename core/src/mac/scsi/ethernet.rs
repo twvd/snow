@@ -9,10 +9,12 @@ use crate::mac::scsi::STATUS_CHECK_CONDITION;
 use crate::mac::scsi::STATUS_GOOD;
 use crate::mac::scsi::ScsiCmdResult;
 use crate::mac::scsi::target::{ScsiTarget, ScsiTargetCommon, ScsiTargetEvent};
-use crate::net::EthernetPort;
+use crate::net::{EthAdapterPort, EthRxPush, EthRxQueue, EthRxSink, EthernetPort};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use std::sync::RwLock;
 
 #[cfg(feature = "savestates")]
 use std::path::Path;
@@ -22,8 +24,8 @@ use std::path::Path;
 pub(crate) struct ScsiTargetEthernet {
     common: ScsiTargetCommon,
 
-    /// Host network connection
-    port: EthernetPort,
+    /// Host network connection, and the receive side, which its links push into
+    net: EthAdapterPort<DaynaSink>,
 
     /// Interface enabled
     enabled: bool,
@@ -32,10 +34,49 @@ pub(crate) struct ScsiTargetEthernet {
 impl ScsiTargetEthernet {
     /// An adapter with the Ethernet address `macaddress`, and its link down
     fn new(macaddress: [u8; 6]) -> Self {
+        let sink = DaynaSink {
+            mac: macaddress,
+            ..Default::default()
+        };
         Self {
             common: Default::default(),
-            port: EthernetPort::new(macaddress),
+            net: EthAdapterPort::new(EthernetPort::new(macaddress), sink),
             enabled: false,
+        }
+    }
+}
+
+/// The receive side of the adapter: its receive filter and its queue. A save state has the
+/// filter; the queue of a restored adapter is empty.
+#[derive(Default, Serialize, Deserialize)]
+struct DaynaSink {
+    /// The adapter's Ethernet address
+    mac: [u8; 6],
+    /// Subscribed layer 2 multicast groups
+    multicast_groups: RwLock<Vec<[u8; 6]>>,
+    #[serde(skip)]
+    queue: EthRxQueue<()>,
+}
+
+impl EthRxSink for DaynaSink {
+    /// Takes the frames for the adapter's address, broadcasts and the multicast groups it
+    /// subscribed to
+    fn push_packet(&self, frame: Vec<u8>) -> EthRxPush {
+        let wanted = frame.len() >= 14 && {
+            let dest = &frame[0..6];
+            dest == self.mac
+                || dest == [0xFF; 6]
+                || self
+                    .multicast_groups
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .any(|g| g == dest)
+        };
+        if wanted {
+            self.queue.push(frame, ())
+        } else {
+            self.queue.filtered()
         }
     }
 }
@@ -141,16 +182,18 @@ impl ScsiTarget for ScsiTargetEthernet {
                     return Ok(ScsiCmdResult::Status(STATUS_CHECK_CONDITION));
                 }
 
-                if !self.port.rx_pending() {
+                if self.net.sink().queue.is_empty() {
                     // Link down or no data
                     return Ok(ScsiCmdResult::DataIn(vec![0; 6]));
                 }
 
                 let mut response = vec![];
                 let mut packet_count = 0;
-                while let Some(packet) = self.port.recv() {
+                while let Some((packet, ())) = self.net.sink().queue.pop() {
+                    self.net.port_mut().received(&packet);
                     packet_count += 1;
-                    let more = self.port.rx_pending() && packet_count < MAX_PACKETS_PER_READ;
+                    let more =
+                        !self.net.sink().queue.is_empty() && packet_count < MAX_PACKETS_PER_READ;
                     let packet_len = packet.len().max(64);
                     let frame_len = packet_len + 4; // FCS
                     let resp_len = 6 + frame_len;
@@ -187,7 +230,7 @@ impl ScsiTarget for ScsiTargetEthernet {
                 // (SCSI-2 7.2.6)
                 let alloc_len = ((cmd[3] as usize) << 8) | (cmd[4] as usize);
                 let mut result = vec![0; 18];
-                result[0..6].copy_from_slice(&self.port.mac());
+                result[0..6].copy_from_slice(&self.net.port().mac());
                 result.truncate(alloc_len);
                 Ok(ScsiCmdResult::DataIn(result))
             }
@@ -202,7 +245,7 @@ impl ScsiTarget for ScsiTargetEthernet {
                         } else {
                             // Packet + 4 byte next header
                             let packet_len = od.len() - 4;
-                            self.port.send(&od[0..packet_len]);
+                            self.net.port_mut().send(&od[0..packet_len]);
 
                             ((od[packet_len] as usize) << 8) | (od[packet_len + 1] as usize)
                         };
@@ -214,7 +257,7 @@ impl ScsiTarget for ScsiTargetEthernet {
                             Ok(ScsiCmdResult::DataOut(next_len + 4))
                         }
                     } else {
-                        self.port.send(od);
+                        self.net.port_mut().send(od);
                         Ok(ScsiCmdResult::Status(STATUS_GOOD))
                     }
                 } else {
@@ -246,7 +289,12 @@ impl ScsiTarget for ScsiTargetEthernet {
                         mac[5]
                     );
 
-                    self.port.add_multicast(mac);
+                    {
+                        let mut groups = self.net.sink().multicast_groups.write().unwrap();
+                        if !groups.contains(&mac) {
+                            groups.push(mac);
+                        }
+                    }
 
                     Ok(ScsiCmdResult::Status(STATUS_GOOD))
                 } else {
@@ -260,7 +308,7 @@ impl ScsiTarget for ScsiTargetEthernet {
 
                 if !self.enabled && enable {
                     // Drain RX queue
-                    self.port.flush_rx();
+                    self.net.sink().queue.flush();
                 }
 
                 self.enabled = enable;
@@ -306,7 +354,7 @@ impl DeviceOps for ScsiTargetEthernet {
     }
 
     fn config(&self) -> FunctionConfig {
-        FunctionConfig::Ethernet(self.port.config())
+        FunctionConfig::Ethernet(self.net.port().config())
     }
 
     fn name(&self) -> Option<String> {
@@ -315,7 +363,7 @@ impl DeviceOps for ScsiTargetEthernet {
 
     fn function(&mut self) -> FunctionMut<'_> {
         // The Ethernet function of an adapter is that of its port
-        FunctionMut::Ethernet(&mut self.port)
+        FunctionMut::Ethernet(self.net.port_mut())
     }
 
     fn debug_properties(&self) -> crate::debuggable::DebuggableProperties {
@@ -326,9 +374,9 @@ impl DeviceOps for ScsiTargetEthernet {
 impl Debuggable for ScsiTargetEthernet {
     fn get_debug_properties(&self) -> DebuggableProperties {
         use crate::debuggable::*;
-        use crate::{dbgprop_bool, dbgprop_string};
+        use crate::{dbgprop_bool, dbgprop_group, dbgprop_string};
 
-        let mac = self.port.mac();
+        let mac = self.net.port().mac();
         let mut result = vec![
             dbgprop_string!(
                 "MAC address",
@@ -338,8 +386,21 @@ impl Debuggable for ScsiTargetEthernet {
                 )
             ),
             dbgprop_bool!("Interface enabled", self.enabled),
+            dbgprop_group!(
+                "Multicast groups",
+                Vec::from_iter(self.net.sink().multicast_groups.read().unwrap().iter().map(
+                    |mac| dbgprop_string!(
+                        "Member of",
+                        format!(
+                            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                        )
+                    )
+                ))
+            ),
         ];
-        result.extend(self.port.debug_properties());
+        result.extend(self.net.sink().queue.debug_properties());
+        result.extend(self.net.port().debug_properties());
         result
     }
 }
@@ -352,7 +413,7 @@ mod tests {
     #[test]
     fn link_shows_in_the_status() {
         let mut adapter = ScsiTargetEthernet::new([0, 0x80, 0x19, 1, 2, 3]);
-        let mac = adapter.port.mac();
+        let mac = adapter.net.port().mac();
         let FunctionMut::Ethernet(ethernet) = adapter.function() else {
             panic!("An Ethernet adapter has the Ethernet function");
         };
@@ -368,12 +429,41 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_adapter_takes_what_it_took_before() {
+        const GROUP: [u8; 6] = [0x09, 0x00, 0x07, 0xFF, 0xFF, 0xFF];
+        let mac = [0, 0x80, 0x19, 1, 2, 3];
+        let mut eth = ScsiTargetEthernet::new(mac);
+        eth.specific_cmd(&[0x0D, 0, 0, 0, 6, 0], Some(&GROUP))
+            .unwrap();
+
+        let saved = serde_json::to_string(&eth).unwrap();
+        let eth: ScsiTargetEthernet = serde_json::from_str(&saved).unwrap();
+        let frame = |dest: [u8; 6]| {
+            let mut frame = vec![0; 60];
+            frame[0..6].copy_from_slice(&dest);
+            frame
+        };
+        assert_eq!(eth.net.port().test_push(frame(mac)), EthRxPush::Taken);
+        assert_eq!(eth.net.port().test_push(frame(GROUP)), EthRxPush::Taken);
+        assert_eq!(
+            eth.net.port().test_push(frame([0, 0x80, 0x19, 9, 9, 9])),
+            EthRxPush::Filtered
+        );
+    }
+
+    #[test]
+    fn frames_for_others_never_reach_the_queue() {
+        let eth = ScsiTargetEthernet::new([0, 0x80, 0x19, 1, 2, 3]);
+        let mut frame = vec![0; 60];
+        frame[0..6].copy_from_slice(&[0, 0x80, 0x19, 9, 9, 9]);
+        assert_eq!(eth.net.port().test_push(frame), EthRxPush::Filtered);
+        assert!(eth.net.sink().queue.is_empty());
+    }
+
+    #[test]
     fn test_read_max_8_packets() {
         // Create a ScsiTargetEthernet instance
         let mut eth = ScsiTargetEthernet::new([0, 0x80, 0x19, 1, 2, 3]);
-
-        // Create channels for testing
-        let tx = eth.port.connect_test_rx();
 
         // Send 10 test packets to the RX queue
         for i in 0..10 {
@@ -383,7 +473,7 @@ mod tests {
                 0x08, 0x00, // EtherType (IP)
                 i,
             ]; // payload with packet number
-            tx.send(packet).unwrap();
+            eth.net.port().test_push(packet);
         }
 
         // Create READ(6) command with sufficient buffer size
@@ -442,7 +532,7 @@ mod tests {
 
             // Verify 2 packets remain in the queue
             assert_eq!(
-                eth.port.rx_len(),
+                eth.net.sink().queue.len(),
                 2,
                 "Expected 2 packets remaining in queue"
             );
