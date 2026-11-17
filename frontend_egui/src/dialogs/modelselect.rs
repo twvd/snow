@@ -440,6 +440,20 @@ impl ModelSelectionDialog {
         self.screens() > 0
     }
 
+    /// The machine can have the absolute mouse. The Lisa's mouse only reports motion.
+    fn has_absolute_mouse(&self) -> bool {
+        !self.selected_model.is_lisa()
+    }
+
+    /// The mouse mode the machine runs with: the one chosen, or the relative mouse for a machine
+    /// that can't have the absolute one. The choice stays, for the next model selected.
+    fn get_mouse_mode(&self) -> MouseMode {
+        match self.init_args.mouse_mode {
+            MouseMode::Absolute if !self.has_absolute_mouse() => MouseMode::RelativeHw,
+            mode => mode,
+        }
+    }
+
     /// The device configs of the machine as it is described: those of the list that aren't
     /// what the Mac model has without being asked
     fn result_devices(&self) -> Vec<DeviceConfig> {
@@ -663,18 +677,29 @@ impl ModelSelectionDialog {
             }
 
             ui.separator();
+            let mouse_mode = self.get_mouse_mode();
             egui::Grid::new("model_grid_mouse").show(ui, |ui| {
                 ui.label("Mouse emulation:");
                 egui::ComboBox::new(egui::Id::new("mouse_mode"), "")
-                    .selected_text(format!("{}", self.init_args.mouse_mode))
+                    .selected_text(mouse_mode.to_string())
                     .show_ui(ui, |ui| {
                         for v in MouseMode::iter() {
-                            ui.selectable_value(&mut self.init_args.mouse_mode, v, v.to_string());
+                            let possible =
+                                v != MouseMode::Absolute || self.has_absolute_mouse();
+                            ui.add_enabled_ui(possible, |ui| {
+                                if ui
+                                    .selectable_label(v == mouse_mode, v.to_string())
+                                    .on_disabled_hover_text("The Lisa's mouse only reports motion")
+                                    .clicked()
+                                {
+                                    self.init_args.mouse_mode = v;
+                                }
+                            });
                         }
                     });
                 ui.end_row();
             });
-            if self.init_args.mouse_mode == MouseMode::Absolute {
+            if self.get_mouse_mode() == MouseMode::Absolute {
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(25, 38, 55))
@@ -845,6 +870,8 @@ impl ModelSelectionDialog {
                         ) {
                             self.init_args.fpu_enabled = false;
                         }
+
+                        self.init_args.mouse_mode = self.get_mouse_mode();
 
                         self.result = Some(ModelSelectionResult {
                             model: self.selected_model,
@@ -1481,6 +1508,17 @@ impl ModelSelectionDialog {
 mod tests {
     use super::*;
     use snow_core::devices::{CdromConfig, DisplayConfig, built_in, bus_id};
+
+    #[test]
+    fn a_machine_without_absolute_mouse_leaves_the_choice_for_the_others() {
+        let mut dialog = dialog(MacModel::Lisa25, &[]);
+        assert_eq!(dialog.get_mouse_mode(), MouseMode::RelativeHw);
+        dialog.selected_model = MacModel::Plus;
+        assert_eq!(dialog.get_mouse_mode(), MouseMode::Absolute);
+        dialog.init_args.mouse_mode = MouseMode::Disabled;
+        dialog.selected_model = MacModel::Lisa25;
+        assert_eq!(dialog.get_mouse_mode(), MouseMode::Disabled);
+    }
 
     #[test]
     fn a_built_in_ethernet_gets_an_ethernet_config() {
