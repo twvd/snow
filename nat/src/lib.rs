@@ -28,7 +28,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::udp;
@@ -65,10 +65,36 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// together with the channel, so they are polled at this interval.
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
+/// What became of a packet handed to the emulated adapter
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestDelivery {
+    /// The adapter took it
+    Taken,
+    /// The adapter's filter dropped it: not for the adapter, or its receiver is off
+    Filtered,
+    /// The adapter's queue is full: dropped
+    Full,
+}
+
+/// How the NAT hands a packet to the emulated adapter
+pub type GuestDeliver = dyn Fn(Packet) -> GuestDelivery + Send + Sync;
+
+/// The way to the emulator
+#[derive(Clone)]
+struct GuestTx {
+    deliver: Arc<GuestDeliver>,
+}
+
+impl GuestTx {
+    fn try_send(&self, packet: Packet) -> GuestDelivery {
+        (self.deliver)(packet)
+    }
+}
+
 /// Virtual network device that bridges crossbeam channels with smoltcp
 struct VirtualDevice {
     rx: Receiver<Packet>,
-    tx: Sender<Packet>,
+    tx: GuestTx,
     stats: Arc<NatEngineStats>,
     /// Queue for routed UDP/TCP packets that need NAT handling (intercepted before smoltcp)
     intercepted_packets: Vec<Packet>,
@@ -89,7 +115,7 @@ struct VirtualDevice {
 
 impl VirtualDevice {
     fn new(
-        tx: Sender<Packet>,
+        tx: GuestTx,
         rx: Receiver<Packet>,
         stats: Arc<NatEngineStats>,
         gateway_ip: Ipv4Address,
@@ -412,7 +438,7 @@ impl RxToken for VirtualRxToken {
 }
 
 struct VirtualTxToken {
-    tx: Sender<Packet>,
+    tx: GuestTx,
     stats: Arc<NatEngineStats>,
 }
 
@@ -431,17 +457,14 @@ impl TxToken for VirtualTxToken {
         // Send the packet back to the emulator
         let send_len = buffer.len();
         match self.tx.try_send(buffer) {
-            Ok(()) => {
+            GuestDelivery::Taken => {
                 self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                 self.stats.tx_bytes.fetch_add(send_len, Ordering::Relaxed);
             }
-            Err(TrySendError::Full(_)) => {
+            GuestDelivery::Full => {
                 self.stats.tx_dropped.fetch_add(1, Ordering::Relaxed);
             }
-            Err(TrySendError::Disconnected(_)) => {
-                // Ignore errors, if the channel closes the next time we try to
-                // read from rx the thread will terminate.
-            }
+            GuestDelivery::Filtered => {}
         }
 
         result
@@ -575,14 +598,14 @@ pub struct NatEngine {
 impl NatEngine {
     /// Creates a new NAT engine instance with the given TX/RX channels
     ///
-    /// * `tx` - Sender channel for packets going to the emulator
+    /// * `deliver` - Hands a packet to the emulated adapter
     /// * `rx` - Receiver channel for packets coming from the emulator
     /// * `gateway_mac` - MAC address of the NAT gateway
     /// * `gateway_ip` - IP address of the NAT gateway
     /// * `gateway_subnet` - NAT gateway subnet mask (CIDR)
     /// * `https_stripping` - Whether to enable HTTPS stripping
     pub fn new(
-        tx: Sender<Packet>,
+        deliver: impl Fn(Packet) -> GuestDelivery + Send + Sync + 'static,
         rx: Receiver<Packet>,
         gateway_mac: [u8; 6],
         gateway_ip: [u8; 4],
@@ -595,6 +618,9 @@ impl NatEngine {
             IpAddress::v4(gateway_ip[0], gateway_ip[1], gateway_ip[2], gateway_ip[3]);
 
         let gateway_ipv4 = Ipv4Address::from(gateway_ip);
+        let tx = GuestTx {
+            deliver: Arc::new(deliver),
+        };
         let mut device = VirtualDevice::new(tx, rx, stats.clone(), gateway_ipv4);
 
         let config = Config::new(gateway_mac_addr.into());
@@ -798,7 +824,7 @@ impl NatEngine {
                         self.gateway_subnet,
                     ) {
                         Ok(Some(buf)) => {
-                            self.device.tx.try_send(buf).ok();
+                            self.device.tx.try_send(buf);
                         }
                         Ok(None) => {}
                         Err(e) => log::error!("Failed to handle ICMP address mask: {}", e),
@@ -824,14 +850,14 @@ impl NatEngine {
         };
 
         match self.device.tx.try_send(buf) {
-            Ok(()) => {
+            GuestDelivery::Taken => {
                 self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                 self.stats.tx_bytes.fetch_add(42, Ordering::Relaxed);
             }
-            Err(TrySendError::Full(_)) => {
+            GuestDelivery::Full => {
                 self.stats.tx_dropped.fetch_add(1, Ordering::Relaxed);
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            GuestDelivery::Filtered => {}
         }
 
         Ok(())
@@ -1044,7 +1070,7 @@ impl NatEngine {
                         src_port,
                         ack_num,
                     );
-                    self.device.tx.try_send(buf).ok();
+                    self.device.tx.try_send(buf);
                     log::debug!(
                         "NAT: Sent TCP RST to {}:{} for {}:{}",
                         src_ip,

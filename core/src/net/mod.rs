@@ -1,17 +1,18 @@
 //! Host side of the emulated Ethernet adapters
 //!
 //! An [`EthernetPort`] connects an adapter model to the host network
-//! (NAT, TAP, raw bridge) and carries the packet capture.
+//! (NAT, TAP, raw bridge) and carries the packet capture. The frames from the network go to
+//! the adapter's sink (see [`rx`]).
 
 mod pcap;
 #[cfg(feature = "ethernet_raw")]
 mod raw;
+mod rx;
 #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
 mod tap;
 
 use crate::debuggable::DebuggableProperties;
 use crate::devices::{EthernetConfig, EthernetFunction, EthernetLinkType, EthernetStatus};
-use crate::util::{deserialize_arc_rwlock, serialize_arc_rwlock};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -19,28 +20,27 @@ use serde::{Deserialize, Serialize};
 use snow_nat::NatEngineStats;
 
 use std::path::{Path, PathBuf};
-#[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+use std::sync::Arc;
+#[cfg(any(
+    feature = "ethernet_raw",
+    all(feature = "ethernet_tap", target_os = "linux")
+))]
 use std::sync::atomic::AtomicBool;
 #[cfg(any(
     feature = "ethernet_nat",
     all(feature = "ethernet_tap", target_os = "linux")
 ))]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
 
 use pcap::PcapCaptureState;
 #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
 use tap::BridgeStats;
 
+pub use rx::{EthAdapterPort, EthRxPush, EthRxQueue, EthRxSink};
+
 type BasicPacket = Vec<u8>;
 
 /// Maximum amount of packets to buffer in the RX/TX queues
-#[cfg(any(
-    test,
-    feature = "ethernet_nat",
-    feature = "ethernet_raw",
-    all(feature = "ethernet_tap", target_os = "linux")
-))]
 const PACKET_QUEUE_SIZE: usize = 512;
 
 /// Locally administered MAC address of the NAT gateway visible from the emulated Mac.
@@ -57,9 +57,10 @@ pub struct EthernetPort {
     #[serde(skip)]
     tx: Option<crossbeam_channel::Sender<BasicPacket>>,
 
-    /// Receive queue (network -> Mac)
+    /// The adapter's sink, where the links push the frames from the network. The adapter's
+    /// [`EthAdapterPort`] gives it, again after a restore.
     #[serde(skip)]
-    rx: Option<crossbeam_channel::Receiver<BasicPacket>>,
+    sink: Option<Arc<dyn EthRxSink>>,
 
     /// Link type
     #[serde(skip)]
@@ -75,6 +76,11 @@ pub struct EthernetPort {
     #[serde(skip)]
     tap_stats: Option<Arc<BridgeStats>>,
 
+    /// Raw bridge stop signal
+    #[cfg(feature = "ethernet_raw")]
+    #[serde(skip)]
+    raw_stop: Arc<AtomicBool>,
+
     /// TAP stop signal
     #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
     #[serde(skip)]
@@ -85,13 +91,6 @@ pub struct EthernetPort {
     #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
     #[serde(skip)]
     tap_threads: Vec<std::thread::JoinHandle<()>>,
-
-    /// Subscribed layer 2 multicast groups
-    #[serde(
-        serialize_with = "serialize_arc_rwlock",
-        deserialize_with = "deserialize_arc_rwlock"
-    )]
-    multicast_groups: Arc<RwLock<Vec<[u8; 6]>>>,
 
     /// Pcap capture state
     #[serde(skip)]
@@ -108,17 +107,18 @@ impl EthernetPort {
         Self {
             mac,
             tx: None,
-            rx: None,
+            sink: None,
             link: EthernetLinkType::Down,
             #[cfg(feature = "ethernet_nat")]
             nat_stats: None,
+            #[cfg(feature = "ethernet_raw")]
+            raw_stop: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
             tap_stop: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
             tap_threads: Vec::new(),
             #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
             tap_stats: None,
-            multicast_groups: Default::default(),
             pcap_capture: None,
             pcap_tx: None,
         }
@@ -131,7 +131,7 @@ impl EthernetPort {
 
     /// Sends a frame to the network
     pub fn send(&mut self, packet: &[u8]) {
-        if self.rx.is_none() && self.tx.is_none() && self.link != EthernetLinkType::Down {
+        if self.tx.is_none() && self.link != EthernetLinkType::Down {
             // Initialize link
             let link = self.link.clone();
             if let Err(e) = self.set_link(link) {
@@ -150,37 +150,14 @@ impl EthernetPort {
         }
     }
 
-    /// Whether the link is up (receive queue present)
-    pub fn connected(&self) -> bool {
-        self.rx.is_some()
+    /// Gives the port the adapter's sink, where the links push the frames from the network
+    fn set_sink(&mut self, sink: Arc<dyn EthRxSink>) {
+        self.sink = Some(sink);
     }
 
-    /// Whether a received frame is waiting
-    pub fn rx_pending(&self) -> bool {
-        self.rx.as_ref().is_some_and(|rx| !rx.is_empty())
-    }
-
-    /// Takes the next received frame, if any
-    pub fn recv(&mut self) -> Option<Vec<u8>> {
-        let packet = self.rx.as_ref()?.try_recv().ok()?;
-        // Capture received packet
-        self.capture_packet(&packet);
-        Some(packet)
-    }
-
-    /// Drops all received frames
-    pub fn flush_rx(&mut self) {
-        if let Some(rx) = &self.rx {
-            while rx.try_recv().is_ok() {}
-        }
-    }
-
-    /// Subscribes to a layer 2 multicast group
-    pub fn add_multicast(&mut self, mac: [u8; 6]) {
-        let mut groups = self.multicast_groups.write().unwrap();
-        if !groups.contains(&mac) {
-            groups.push(mac);
-        }
+    /// Notes a frame the adapter took from its queue, for the capture
+    pub fn received(&mut self, frame: &[u8]) {
+        self.capture_packet(frame);
     }
 
     pub fn link(&self) -> EthernetLinkType {
@@ -197,14 +174,14 @@ impl EthernetPort {
     }
 
     pub fn set_link(&mut self, link: EthernetLinkType) -> Result<()> {
-        // Terminate active links
-        // Dropping the senders will cause the channel to close and the receiver threads to terminate
-        self.rx = None;
+        // Terminate active links: dropping the sender closes the channel
         self.tx = None;
         #[cfg(feature = "ethernet_nat")]
         {
             self.nat_stats = None;
         }
+        #[cfg(feature = "ethernet_raw")]
+        self.stop_bridge();
         #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
         self.stop_tap_bridge();
         // Stays down if the new link fails to start, so that send() does not retry it on every
@@ -219,20 +196,22 @@ impl EthernetPort {
             #[cfg(feature = "ethernet_raw")]
             EthernetLinkType::Bridge(i) => {
                 log::info!("Ethernet link bridge to interface {}", i);
-                self.start_bridge(*i)
+                let sink = self.link_sink()?;
+                self.start_bridge(*i, sink)
             }
             #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
             EthernetLinkType::TapBridge(name) => {
                 log::info!("Ethernet link TAP bridge: {}", name);
-                self.start_tap_bridge(name)
+                let sink = self.link_sink()?;
+                self.start_tap_bridge(name, sink)
             }
             #[cfg(feature = "ethernet_nat")]
             EthernetLinkType::NAT => {
-                let (nat_tx, emulator_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
+                let sink = self.link_sink()?;
                 let (emulator_tx, nat_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
 
                 let mut nat = snow_nat::NatEngine::new(
-                    nat_tx,
+                    nat_deliver(sink),
                     nat_rx,
                     NAT_MAC_ADDRESS,
                     [10, 0, 0, 1],
@@ -240,7 +219,6 @@ impl EthernetPort {
                     #[cfg(feature = "ethernet_nat_https_stripping")]
                     false,
                 );
-                self.rx = Some(emulator_rx);
                 self.tx = Some(emulator_tx);
                 self.nat_stats = Some(nat.stats());
                 std::thread::spawn(move || {
@@ -250,18 +228,17 @@ impl EthernetPort {
             }
             #[cfg(feature = "ethernet_nat_https_stripping")]
             EthernetLinkType::NATHttpsStripping => {
-                let (nat_tx, emulator_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
+                let sink = self.link_sink()?;
                 let (emulator_tx, nat_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
 
                 let mut nat = snow_nat::NatEngine::new(
-                    nat_tx,
+                    nat_deliver(sink),
                     nat_rx,
                     NAT_MAC_ADDRESS,
                     [10, 0, 0, 1],
                     8,
                     true, // Enable HTTPS stripping
                 );
-                self.rx = Some(emulator_rx);
                 self.tx = Some(emulator_tx);
                 self.nat_stats = Some(nat.stats());
                 std::thread::spawn(move || {
@@ -276,7 +253,6 @@ impl EthernetPort {
         if let Err(e) = started {
             // A link that fails to start may have set its channels already, and frames sent to
             // them would go nowhere
-            self.rx = None;
             self.tx = None;
             return Err(e);
         }
@@ -284,35 +260,38 @@ impl EthernetPort {
         Ok(())
     }
 
+    /// The adapter's sink, for a link that starts
+    #[cfg(any(
+        feature = "ethernet_nat",
+        feature = "ethernet_raw",
+        all(feature = "ethernet_tap", target_os = "linux")
+    ))]
+    fn link_sink(&self) -> Result<Arc<dyn EthRxSink>> {
+        use anyhow::Context;
+        self.sink
+            .clone()
+            .context("The adapter has given its port no sink")
+    }
+
     pub fn debug_properties(&self) -> DebuggableProperties {
         #[cfg(any(
             feature = "ethernet_nat",
             all(feature = "ethernet_tap", target_os = "linux")
         ))]
+        use crate::dbgprop_group;
+        #[cfg(any(
+            feature = "ethernet_nat",
+            all(feature = "ethernet_tap", target_os = "linux")
+        ))]
         use crate::dbgprop_str;
+        use crate::dbgprop_udec;
         use crate::debuggable::*;
-        use crate::{dbgprop_group, dbgprop_string, dbgprop_udec};
 
         let mut result = vec![];
 
         if let Some(tx) = &self.tx {
             result.push(dbgprop_udec!("TX queue length", tx.len()));
         }
-        if let Some(rx) = &self.rx {
-            result.push(dbgprop_udec!("RX queue length", rx.len()));
-        }
-        result.push(dbgprop_group!(
-            "Multicast groups",
-            Vec::from_iter(self.multicast_groups.read().unwrap().iter().map(
-                |mac| dbgprop_string!(
-                    "Member of",
-                    format!(
-                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                    )
-                )
-            ))
-        ));
         #[cfg(feature = "ethernet_nat")]
         if let Some(stats) = &self.nat_stats {
             result.push(dbgprop_group!(
@@ -388,20 +367,8 @@ impl EthernetPort {
                         stats.rx_total_bytes.load(Ordering::Relaxed)
                     ),
                     dbgprop_udec!(
-                        "RX accepted: unicast",
-                        stats.rx_unicast.load(Ordering::Relaxed)
-                    ),
-                    dbgprop_udec!(
-                        "RX accepted: multicast",
-                        stats.rx_multicast.load(Ordering::Relaxed)
-                    ),
-                    dbgprop_udec!(
-                        "RX accepted: broadcast",
-                        stats.rx_broadcast.load(Ordering::Relaxed)
-                    ),
-                    dbgprop_udec!(
-                        "RX dropped: filtered",
-                        stats.rx_dropped_filtered.load(Ordering::Relaxed)
+                        "RX dropped: echo",
+                        stats.rx_dropped_echo.load(Ordering::Relaxed)
                     ),
                     dbgprop_udec!(
                         "RX dropped: too large",
@@ -428,16 +395,37 @@ impl EthernetPort {
         result
     }
 
+    /// Pushes a frame into the adapter's sink, as a link would
     #[cfg(test)]
-    pub(crate) fn connect_test_rx(&mut self) -> crossbeam_channel::Sender<BasicPacket> {
-        let (tx, rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
-        self.rx = Some(rx);
-        tx
+    pub(crate) fn test_push(&self, frame: Vec<u8>) -> EthRxPush {
+        self.sink
+            .as_ref()
+            .expect("The adapter gives its port a sink")
+            .push_packet(frame)
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn rx_len(&self) -> usize {
-        self.rx.as_ref().map_or(0, |rx| rx.len())
+/// Stops the link when the port goes away, as when Load ROM replaces the machine: the TAP device
+/// closes, so that the new machine can open it
+impl Drop for EthernetPort {
+    fn drop(&mut self) {
+        #[cfg(feature = "ethernet_raw")]
+        self.stop_bridge();
+        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+        self.stop_tap_bridge();
+    }
+}
+
+/// The NAT engine's way to the adapter: what the sink says, as the NAT counts it
+#[cfg(feature = "ethernet_nat")]
+fn nat_deliver(
+    sink: Arc<dyn EthRxSink>,
+) -> impl Fn(BasicPacket) -> snow_nat::GuestDelivery + Send + Sync + 'static {
+    use snow_nat::GuestDelivery;
+    move |frame| match sink.push_packet(frame) {
+        EthRxPush::Taken => GuestDelivery::Taken,
+        EthRxPush::Filtered => GuestDelivery::Filtered,
+        EthRxPush::Full => GuestDelivery::Full,
     }
 }
 

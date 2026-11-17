@@ -1,12 +1,18 @@
 //! Raw socket bridge
 
-use super::{EthernetPort, PACKET_QUEUE_SIZE};
+use super::{EthRxPush, EthRxSink, EthernetPort, PACKET_QUEUE_SIZE};
 
 use anyhow::Result;
-use crossbeam_channel::TrySendError;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How often the receive thread looks at the stop signal when no frame comes
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl EthernetPort {
-    pub(super) fn start_bridge(&mut self, ifidx: u32) -> Result<()> {
+    pub(super) fn start_bridge(&mut self, ifidx: u32, sink: Arc<dyn EthRxSink>) -> Result<()> {
         // This all doesn't work very well:
         //  - without MAC rewrite enabled, it doesn't work on some (all?) adapters
         //  - on modern adapters with TSO, GSO, etc, the Mac receives way too large packets
@@ -26,15 +32,16 @@ impl EthernetPort {
             bail!("Cannot find interface index {}", ifidx)
         };
 
-        let (bridge_tx, emulator_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
         let (emulator_tx, bridge_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
         self.tx = Some(emulator_tx);
-        self.rx = Some(emulator_rx);
 
         let bridge_config = pnet::datalink::Config {
             promiscuous: true,
+            read_timeout: Some(STOP_POLL_INTERVAL),
             ..Default::default()
         };
+        self.raw_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.raw_stop.clone();
 
         match pnet::datalink::channel(&interface, bridge_config) {
             Ok(pnet::datalink::Channel::Ethernet(mut physical_tx, mut physical_rx)) => {
@@ -52,9 +59,13 @@ impl EthernetPort {
                 };
                 std::thread::spawn(move || {
                     loop {
+                        if stop.load(Ordering::Relaxed) {
+                            log::info!("Bridge terminated (stopped)");
+                            return;
+                        }
                         match physical_rx.next() {
                             Ok(packet) => {
-                                // Squelch echos and filter on packets destined for us
+                                // Squelch echos
                                 let mut packet = packet.to_vec();
                                 let Some(mut ethpacket) =
                                     pnet::packet::ethernet::MutableEthernetPacket::new(&mut packet)
@@ -64,9 +75,7 @@ impl EthernetPort {
                                 };
                                 let dest = ethpacket.get_destination();
                                 let src = ethpacket.get_source();
-                                if (dest != t_physical_mac && !dest.is_broadcast())
-                                    || src == t_physical_mac
-                                {
+                                if src == t_physical_mac {
                                     continue;
                                 }
 
@@ -77,17 +86,14 @@ impl EthernetPort {
 
                                 //log::debug!("Physical RX: {:?} {:02X?}", &ethpacket, &packet);
 
-                                match bridge_tx.try_send(packet.to_vec()) {
-                                    Ok(_) => {}
-                                    Err(TrySendError::Disconnected(_)) => {
-                                        log::info!("Bridge terminated (bridge_tx closed)");
-                                        return;
-                                    }
-                                    Err(TrySendError::Full(_)) => {
-                                        log::error!("bridge_tx queue overflow");
+                                match sink.push_packet(packet.to_vec()) {
+                                    EthRxPush::Taken | EthRxPush::Filtered => {}
+                                    EthRxPush::Full => {
+                                        log::error!("RX queue overflow");
                                     }
                                 }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                             Err(e) => {
                                 log::info!("Bridge terminated (physical_rx closed: {})", e);
                                 return;
@@ -155,5 +161,11 @@ impl EthernetPort {
         }
 
         Ok(())
+    }
+
+    /// Stops the raw bridge. Its receive thread sees the stop signal within
+    /// STOP_POLL_INTERVAL, its transmit thread when the transmit queue closes.
+    pub(super) fn stop_bridge(&self) {
+        self.raw_stop.store(true, Ordering::Relaxed);
     }
 }

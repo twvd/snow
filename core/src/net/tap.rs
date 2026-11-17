@@ -1,9 +1,8 @@
 //! TAP interface bridge (Linux)
 
-use super::{EthernetPort, PACKET_QUEUE_SIZE};
+use super::{EthRxPush, EthRxSink, EthernetPort, PACKET_QUEUE_SIZE};
 
 use anyhow::{Result, bail};
-use crossbeam_channel::TrySendError;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,10 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(super) struct BridgeStats {
     pub(super) rx_total: AtomicUsize,
     pub(super) rx_total_bytes: AtomicUsize,
-    pub(super) rx_unicast: AtomicUsize,
-    pub(super) rx_multicast: AtomicUsize,
-    pub(super) rx_broadcast: AtomicUsize,
-    pub(super) rx_dropped_filtered: AtomicUsize,
+    pub(super) rx_dropped_echo: AtomicUsize,
     pub(super) rx_dropped_too_large: AtomicUsize,
     pub(super) rx_dropped_invalid: AtomicUsize,
     pub(super) rx_dropped_full: AtomicUsize,
@@ -26,7 +22,11 @@ pub(super) struct BridgeStats {
 }
 
 impl EthernetPort {
-    pub(super) fn start_tap_bridge(&mut self, tap_name: &str) -> Result<()> {
+    pub(super) fn start_tap_bridge(
+        &mut self,
+        tap_name: &str,
+        sink: Arc<dyn EthRxSink>,
+    ) -> Result<()> {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
 
@@ -53,10 +53,8 @@ impl EthernetPort {
 
         log::info!("TAP device '{}' opened successfully", tap_name);
 
-        let (bridge_tx, emulator_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
         let (emulator_tx, bridge_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
         self.tx = Some(emulator_tx);
-        self.rx = Some(emulator_rx);
 
         let (mut reader, mut writer) = dev.split();
 
@@ -65,7 +63,6 @@ impl EthernetPort {
         let tx_stats = tap_stats.clone();
         let rx_stats = tap_stats;
         let t_mac = self.mac;
-        let t_multicast_groups = Arc::clone(&self.multicast_groups);
 
         // TAP RX -> Emulator RX (Physical -> Virtual)
         let rx_thread = std::thread::spawn(move || {
@@ -106,44 +103,24 @@ impl EthernetPort {
                             }
 
                             let Some(ethpacket) =
-                                pnet::packet::ethernet::EthernetPacket::new(&buffer)
+                                pnet::packet::ethernet::EthernetPacket::new(&buffer[..size])
                             else {
                                 log::warn!("Dropped RX invalid packet: {:02X?}", &buffer);
                                 rx_stats.rx_dropped_invalid.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-
-                            let dest = ethpacket.get_destination();
-                            let src = ethpacket.get_source();
-                            let multicast_sub =
-                                t_multicast_groups.read().unwrap().contains(&dest.octets());
-                            if (dest != t_mac && !dest.is_broadcast() && !multicast_sub)
-                                || src == t_mac
-                            {
-                                // Not for us or echo (filtered)
-                                rx_stats.rx_dropped_filtered.fetch_add(1, Ordering::Relaxed);
+                            if ethpacket.get_source().octets() == t_mac {
+                                // Echo of our own frame
+                                rx_stats.rx_dropped_echo.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
 
-                            // Packet accepted
-                            if multicast_sub {
-                                rx_stats.rx_multicast.fetch_add(1, Ordering::Relaxed);
-                            } else if dest.is_broadcast() {
-                                rx_stats.rx_broadcast.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                rx_stats.rx_unicast.fetch_add(1, Ordering::Relaxed);
-                            }
-
                             // Send to emulator
-                            match bridge_tx.try_send(buffer[..size].to_vec()) {
-                                Ok(_) => {}
-                                Err(TrySendError::Disconnected(_)) => {
-                                    log::info!("TAP bridge terminated (bridge_tx closed)");
-                                    return;
-                                }
-                                Err(TrySendError::Full(_)) => {
+                            match sink.push_packet(buffer[..size].to_vec()) {
+                                EthRxPush::Taken | EthRxPush::Filtered => {}
+                                EthRxPush::Full => {
                                     rx_stats.rx_dropped_full.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("bridge_tx queue overflow");
+                                    log::error!("RX queue overflow");
                                 }
                             }
                         }
@@ -207,13 +184,5 @@ impl EthernetPort {
                 log::error!("A thread of the TAP bridge panicked");
             }
         }
-    }
-}
-
-/// Closes the TAP device when the port goes away, as when Load ROM replaces the machine, so that
-/// the new machine can open it
-impl Drop for EthernetPort {
-    fn drop(&mut self) {
-        self.stop_tap_bridge();
     }
 }
