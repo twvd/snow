@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
 use crate::debuggable::DebuggableProperties;
+use crate::lisa;
 use crate::mac::MacModel;
 use crate::mac::compact;
 #[cfg(feature = "ethernet")]
@@ -321,6 +322,7 @@ pub enum DeviceModel {
     DaynaPortEsi30,
     UniDisk35,
     Apple525Drive,
+    LisaVideo,
 }
 
 impl DeviceModel {
@@ -359,6 +361,7 @@ impl DeviceModel {
             Self::DaynaPortEsi30 => &ethernet::dayna_si30::INFO,
             Self::UniDisk35 => &pds_iie::unidisk::INFO,
             Self::Apple525Drive => &pds_iie::disk::INFO,
+            Self::LisaVideo => &lisa::video::INFO,
         }
     }
 }
