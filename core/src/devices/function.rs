@@ -84,6 +84,12 @@ pub trait HardDiskFunction {
     fn load(&mut self, _path: &Path) -> Result<()> {
         bail!("The image of this disk can't be replaced")
     }
+    /// Takes the image out of a drive that can't be removed while the machine runs, which is
+    /// left with none. Called when the user detaches the image of such a drive. Refused by
+    /// default: a disk that can be removed is detached instead.
+    fn unload(&mut self) -> Result<()> {
+        bail!("The image of this disk can't be taken out")
+    }
 }
 
 pub trait CdromFunction {
