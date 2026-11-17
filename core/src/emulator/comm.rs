@@ -42,7 +42,8 @@ pub enum EmulatorCommand {
     /// hard disk that takes another image while the machine runs. The last argument asks for
     /// the image to be write-protected, for a floppy drive that can write.
     LoadMedia(String, String, PathBuf, bool),
-    /// Ejects the disk of the drive in a slot
+    /// Ejects the disk of the drive in a slot, or takes the image out of a hard disk that can't
+    /// be removed while the machine runs
     EjectMedia(String, String),
     /// Inserts a floppy image, passing the image as boxed object.
     /// Parameters: bus id, slot id, image, write-protect

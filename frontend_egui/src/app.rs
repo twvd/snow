@@ -1751,8 +1751,9 @@ impl SnowGui {
     }
 
     /// The items of the Devices menu for a hard disk, whatever its bus. A disk whose device
-    /// model is `fixed` can't be removed while the machine runs: it only takes another image.
-    /// The others are detached, and branched off to a copy of their image.
+    /// model is `fixed` can't be removed while the machine runs: it takes another image, or its
+    /// image is detached. The others are detached. Either is branched off to a copy of its
+    /// image.
     fn draw_hard_disk_items(
         &mut self,
         ui: &mut egui::Ui,
@@ -1771,13 +1772,23 @@ impl SnowGui {
                 self.hdd_dialog_target = (bus.to_string(), slot.to_string());
                 self.hdd_dialog.pick_file(self.settings.native_file_dialogs);
             }
-            return;
-        }
-        if ui.button("Detach hard drive").clicked() {
+            if ui
+                .add_enabled(disk.media.is_some(), egui::Button::new("Detach image"))
+                .clicked()
+            {
+                self.emu.force_eject(bus, slot);
+            }
+        } else if ui.button("Detach hard drive").clicked() {
             self.emu.remove_device(bus, slot);
         }
         ui.separator();
-        if ui.button("Branch off image...").clicked() {
+        if ui
+            .add_enabled(
+                !fixed || disk.media.is_some(),
+                egui::Button::new("Branch off image..."),
+            )
+            .clicked()
+        {
             self.hdd_dialog_target = (bus.to_string(), slot.to_string());
             self.hdd_dialog.save_file(self.settings.native_file_dialogs);
         }
@@ -4543,7 +4554,11 @@ impl eframe::App for SnowGui {
         if let Some(path) = self.hdd_dialog.take_picked() {
             match self.hdd_dialog.mode() {
                 DialogMode::PickFile => {
-                    if let Some(s) = crate::util::mac::hdd_sanitycheck(&path) {
+                    let (bus, slot) = &self.hdd_dialog_target;
+                    // An HD20 takes a volume image; a SCSI disk doesn't
+                    if bus == bus_id::SCSI
+                        && let Some(s) = crate::util::mac::hdd_sanitycheck(&path)
+                    {
                         self.toasts.add(
                             Toast::default()
                                 .text(s)
@@ -4551,7 +4566,6 @@ impl eframe::App for SnowGui {
                                 .kind(ToastKind::Warning),
                         );
                     }
-                    let (bus, slot) = &self.hdd_dialog_target;
                     if self.emu.device_status(bus, slot).is_some() {
                         // A disk that takes another image
                         self.emu.load_hard_disk(bus, slot, &path);
