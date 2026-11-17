@@ -11,9 +11,10 @@ use sha2::{Digest, Sha256};
 use snow_core::cpu_m68k::{M68000, M68040};
 use snow_core::devices::{
     Bus, BusKind, Device, DeviceConfig, DeviceModel, DisplayInfo, FunctionConfig, FunctionInfo,
-    ModelInfo, RomInfo, bus_id, device_configs, models_for,
+    ModelInfo, RomInfo, built_in, bus_id, device_configs, models_for,
 };
 use snow_core::emulator::MouseMode;
+use snow_core::lisa::video::{DEFAULT_SERIAL, parse_serial};
 use snow_core::mac::maclc::pds_iie::IieDiskDevice;
 use snow_core::mac::{MacModel, MacMonitor};
 use strum::IntoEnumIterator;
@@ -73,6 +74,8 @@ pub struct ModelSelectionDialog {
     // Main ROM selection
     main_rom_path: String,
     main_rom_valid: bool,
+    /// The main ROM is the Lisa Screen Kit's boot ROM, rev 3A
+    main_rom_screen_kit: bool,
     main_rom_dialog: SnowFileDialog,
 
     // ROM of a device, and the bus and slot of the device that the file is being picked for
@@ -140,6 +143,7 @@ impl Default for ModelSelectionDialog {
 
             main_rom_path: String::new(),
             main_rom_valid: false,
+            main_rom_screen_kit: false,
             main_rom_dialog: SnowFileDialog::new()
                 .add_filter("ROM files", &["rom", "bin"])
                 .show_pinned_folders(false)
@@ -386,6 +390,66 @@ impl ModelSelectionDialog {
     }
 
     /// Where the device config of a slot is in the list, if the slot has a device
+    /// The serial number of the Lisa, in the PROM built in
+    fn lisa_serial_group(&mut self, ui: &mut egui::Ui) {
+        let error = self.lisa_serial_error();
+        // A PROM file has its own, and the Screen Kit's PROM none
+        let video = self
+            .config_index(bus_id::BUILT_IN, built_in::VIDEO)
+            .map(|index| &self.devices[index]);
+        let enabled = !self.lisa_screen_kit() && video.is_none_or(|config| config.rom.is_none());
+        let mut serial = self.init_args.serial_number.clone().unwrap_or_default();
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Serial number:");
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut serial).hint_text(DEFAULT_SERIAL),
+                )
+                .on_hover_text(
+                    "20 digits. Software installed on a disk only runs with the number it was \
+                     installed under. Not used with a PROM file, which has its own, or the \
+                     Screen Kit, which has none.",
+                );
+                if let Some(error) = error {
+                    ui.label(
+                        egui::RichText::new(egui_material_icons::icons::ICON_ERROR)
+                            .color(egui::Color32::DARK_RED),
+                    )
+                    .on_hover_text(error);
+                }
+            });
+        });
+        self.init_args.serial_number = Some(serial).filter(|serial| !serial.is_empty());
+    }
+
+    /// Whether the Screen Kit is the monitor of the Lisa's video
+    fn lisa_screen_kit(&self) -> bool {
+        self.config_index(bus_id::BUILT_IN, built_in::VIDEO)
+            .is_some_and(|index| {
+                matches!(&self.devices[index].function, FunctionConfig::Display(display)
+                    if display.monitor == Some(MacMonitor::LisaScreenKit))
+            })
+    }
+
+    /// A boot ROM and a monitor no real Lisa had together: the Screen Kit replaced the boot
+    /// ROM with rev 3A, which came only with the kit. The machine still runs.
+    fn lisa_screen_kit_warning(&self) -> Option<&'static str> {
+        if !self.selected_model.is_lisa() || !self.main_rom_valid {
+            return None;
+        }
+        match (self.main_rom_screen_kit, self.lisa_screen_kit()) {
+            (true, false) => Some("A real Lisa cannot have boot ROM 3A without the Screen Kit"),
+            (false, true) => Some("A real Lisa cannot have the Screen Kit without boot ROM 3A"),
+            _ => None,
+        }
+    }
+
+    fn lisa_serial_error(&self) -> Option<String> {
+        let serial = self.init_args.serial_number.as_ref()?;
+        parse_serial(serial).err().map(|e| e.to_string())
+    }
+
     fn config_index(&self, bus: &str, slot: &str) -> Option<usize> {
         self.devices
             .iter()
@@ -465,6 +529,7 @@ impl ModelSelectionDialog {
 
     fn validate_main_rom(&mut self) -> Result<()> {
         self.main_rom_valid = false;
+        self.main_rom_screen_kit = false;
         if self.main_rom_path.is_empty() {
             return Ok(());
         }
@@ -472,12 +537,14 @@ impl ModelSelectionDialog {
         // Skip validation if disabled
         if self.disable_rom_validation {
             // Just check if the file exists and is readable
-            let _rom_data = fs::read(&self.main_rom_path)?;
+            let rom_data = fs::read(&self.main_rom_path)?;
+            self.main_rom_screen_kit = MacModel::is_lisa_screen_kit_rom(&rom_data);
             self.main_rom_valid = true;
             return Ok(());
         }
 
         let rom_data = fs::read(&self.main_rom_path)?;
+        self.main_rom_screen_kit = MacModel::is_lisa_screen_kit_rom(&rom_data);
 
         // Check ROM checksum
         if self.selected_model.is_valid_rom(&rom_data) {
@@ -708,6 +775,9 @@ impl ModelSelectionDialog {
             }
 
             ui.collapsing("Advanced", |ui| {
+                if self.selected_model.is_lisa() {
+                    self.lisa_serial_group(ui);
+                }
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.pram_enabled, "Persist PRAM");
@@ -839,7 +909,8 @@ impl ModelSelectionDialog {
                 |ui| {
                     let can_proceed = self.main_rom_valid
                         && self.rom_checks.values().all(|check| check.valid)
-                        && self.has_screen();
+                        && self.has_screen()
+                        && (!self.selected_model.is_lisa() || self.lisa_serial_error().is_none());
 
                     if ui
                         .add_enabled(can_proceed, egui::Button::new("Load and run"))
@@ -956,6 +1027,18 @@ impl ModelSelectionDialog {
             for slot in &bus.slots {
                 self.display_rows(ui, &bus.id, &slot.id);
             }
+        }
+        if let Some(warning) = self.lisa_screen_kit_warning() {
+            ui.label("");
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    egui_material_icons::icons::ICON_WARNING,
+                    warning
+                ))
+                .color(ui.visuals().warn_fg_color),
+            );
+            ui.end_row();
         }
 
         // Each NuBus slot, with the ROM file, the monitor and the video RAM of its card
@@ -1489,7 +1572,7 @@ impl ModelSelectionDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snow_core::devices::{CdromConfig, DisplayConfig, built_in, bus_id};
+    use snow_core::devices::{CdromConfig, DisplayConfig};
 
     #[test]
     fn a_built_in_ethernet_gets_an_ethernet_config() {
