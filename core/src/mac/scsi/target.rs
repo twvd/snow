@@ -363,6 +363,9 @@ pub(crate) trait ScsiTarget: Send + Debuggable + DeviceOps {
                             result.extend_from_slice(&pagedata);
                         }
                     }
+                } else if page == 0x00 {
+                    // The vendor-specific page needs no page format (SCSI-2 8.3.3): the header
+                    // and block descriptor alone. The NeXT kernel reads it for write protection.
                 } else if let Some(pagedata) = self.mode_sense(page) {
                     result.push(page);
                     result.push(pagedata.len() as u8);
@@ -541,6 +544,9 @@ pub(crate) trait ScsiTarget: Send + Debuggable + DeviceOps {
                             result.extend_from_slice(&pagedata);
                         }
                     }
+                } else if page == 0x00 {
+                    // The vendor-specific page needs no page format (SCSI-2 8.3.3): the header
+                    // and block descriptor alone. The NeXT kernel reads it for write protection.
                 } else if let Some(pagedata) = self.mode_sense(page) {
                     result.push(page);
                     result.push(pagedata.len() as u8);
