@@ -11,8 +11,8 @@ use crate::devices::{
     DisplayStatus, FunctionConfig, FunctionInfo, FunctionMut, MadeDevice, ModelInfo, RomInfo,
 };
 use crate::emulator::EmuContext;
-use crate::mac::MacMonitor;
 use crate::mac::dma::DmaOps;
+use crate::mac::{MacMonitor, VideoTiming};
 use crate::renderer::channel::ChannelRenderer;
 use crate::renderer::{DisplayBuffer, FrameReceiver, render_packed};
 use crate::tickable::Ticks;
@@ -61,6 +61,9 @@ impl Toby {
     const H_VISIBLE: usize = 640;
     /// Visible lines in one frame
     const V_VISIBLE: usize = 480;
+    /// The card drives Apple's 640x480 monitors only: 864 x 525 dots at
+    /// 30.24 MHz (66.67 Hz)
+    const TIMING: VideoTiming = VideoTiming::new(864, 525, 30_240_000);
     /// Amount of VRAM present
     const VRAM_SIZE: usize = 0x8_0000;
     /// Default framebuffer base offset
@@ -304,17 +307,19 @@ impl NubusSlot for Toby {
     }
 
     fn tick(&mut self, ticks: Ticks, ctx: &dyn EmuContext, _dma: &mut dyn DmaOps) -> Result<()> {
+        let period = Self::TIMING.frame_period(ctx.bus_frequency());
         self.vblank_ticks += ticks;
-        if self.vblank_ticks >= ctx.bus_frequency() / 60 {
+        if self.vblank_ticks >= period {
             if self.renderer.frame_wanted() {
                 self.render()?;
             }
-            self.vblank_ticks -= ctx.bus_frequency() / 60;
+            self.vblank_ticks -= period;
             if self.vblank_enable {
                 self.vblank_irq = true;
             }
         }
-        self.in_vblank = self.vblank_ticks >= ctx.bus_frequency() / 60 * 480 / 525;
+        self.in_vblank =
+            self.vblank_ticks >= period * Self::V_VISIBLE as Ticks / Self::TIMING.v_total;
         Ok(())
     }
 
