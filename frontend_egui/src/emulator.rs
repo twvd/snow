@@ -425,6 +425,8 @@ impl EmulatorState {
         }
 
         self.eventrecv = Some(emulator.create_event_recv());
+        // With VRR, each frame is drawn as it comes
+        snow_core::renderer::channel::set_frame_notify(crate::vrr::frame_ready);
 
         // Spin up emulator thread
         let emuthread = thread::spawn(move || {

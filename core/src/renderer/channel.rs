@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
@@ -20,6 +21,23 @@ thread_local! {
 /// tests, a frame held by one only ends the runs of instructions of the others early.
 static ANY_HELD: AtomicBool = AtomicBool::new(false);
 
+/// Called from the emulator's thread each time a display's new frame is handed over
+static FRAME_NOTIFY: RwLock<Option<fn()>> = RwLock::new(None);
+
+/// Has the frontend told of each new frame of any display from now on, so it can draw it
+/// right away rather than at its next redraw
+pub fn set_frame_notify(notify: fn()) {
+    *FRAME_NOTIFY.write().unwrap() = Some(notify);
+}
+
+/// Tells the frontend that a new frame was handed over
+fn notify_frame() {
+    let notify = *FRAME_NOTIFY.read().unwrap();
+    if let Some(notify) = notify {
+        notify();
+    }
+}
+
 /// Holds the frames rendered on this thread from now on, until [`release_frames`].
 ///
 /// A frame is due on screen when the machine's time reaches it. The emulator runs ahead of
@@ -34,9 +52,14 @@ pub fn hold_frames() {
 pub fn release_frames() {
     HOLDING.set(false);
     ANY_HELD.store(false, Ordering::Relaxed);
-    for (channel, buffer) in HELD.take() {
+    let held = HELD.take();
+    if held.is_empty() {
+        return;
+    }
+    for (channel, buffer) in held {
         *channel.lock().unwrap() = Some(buffer);
     }
+    notify_frame();
 }
 
 /// Whether a frame is held on this thread
@@ -85,6 +108,7 @@ impl ChannelRenderer {
             ANY_HELD.store(true, Ordering::Relaxed);
         } else {
             *self.channel.lock().unwrap() = Some(buffer);
+            notify_frame();
         }
         Ok(())
     }
