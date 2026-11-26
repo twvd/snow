@@ -66,6 +66,11 @@ pub struct EthernetPort {
     #[serde(skip)]
     link: EthernetLinkType,
 
+    /// The port's place on the network of its NAT gateway
+    #[cfg(feature = "ethernet_nat")]
+    #[serde(skip)]
+    nat_attachment: Option<snow_nat::NatAttachment>,
+
     /// NAT engine statistics
     #[cfg(feature = "ethernet_nat")]
     #[serde(skip)]
@@ -109,6 +114,8 @@ impl EthernetPort {
             tx: None,
             sink: None,
             link: EthernetLinkType::Down,
+            #[cfg(feature = "ethernet_nat")]
+            nat_attachment: None,
             #[cfg(feature = "ethernet_nat")]
             nat_stats: None,
             #[cfg(feature = "ethernet_raw")]
@@ -178,6 +185,7 @@ impl EthernetPort {
         self.tx = None;
         #[cfg(feature = "ethernet_nat")]
         {
+            self.nat_attachment = None;
             self.nat_stats = None;
         }
         #[cfg(feature = "ethernet_raw")]
@@ -206,46 +214,9 @@ impl EthernetPort {
                 self.start_tap_bridge(name, sink)
             }
             #[cfg(feature = "ethernet_nat")]
-            EthernetLinkType::NAT => {
-                let sink = self.link_sink()?;
-                let (emulator_tx, nat_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
-
-                let mut nat = snow_nat::NatEngine::new(
-                    nat_deliver(sink),
-                    nat_rx,
-                    NAT_MAC_ADDRESS,
-                    [10, 0, 0, 1],
-                    8,
-                    #[cfg(feature = "ethernet_nat_https_stripping")]
-                    false,
-                );
-                self.tx = Some(emulator_tx);
-                self.nat_stats = Some(nat.stats());
-                std::thread::spawn(move || {
-                    nat.run();
-                });
-                Ok(())
-            }
+            EthernetLinkType::NAT => self.start_nat(false),
             #[cfg(feature = "ethernet_nat_https_stripping")]
-            EthernetLinkType::NATHttpsStripping => {
-                let sink = self.link_sink()?;
-                let (emulator_tx, nat_rx) = crossbeam_channel::bounded(PACKET_QUEUE_SIZE);
-
-                let mut nat = snow_nat::NatEngine::new(
-                    nat_deliver(sink),
-                    nat_rx,
-                    NAT_MAC_ADDRESS,
-                    [10, 0, 0, 1],
-                    8,
-                    true, // Enable HTTPS stripping
-                );
-                self.tx = Some(emulator_tx);
-                self.nat_stats = Some(nat.stats());
-                std::thread::spawn(move || {
-                    nat.run();
-                });
-                Ok(())
-            }
+            EthernetLinkType::NATHttpsStripping => self.start_nat(true),
             // A link this build has no support for
             #[allow(unreachable_patterns)]
             _ => Err(anyhow::anyhow!("This build has no support for this link")),
@@ -271,6 +242,25 @@ impl EthernetPort {
         self.sink
             .clone()
             .context("The adapter has given its port no sink")
+    }
+
+    /// Attaches the port to a NAT gateway of its own
+    #[cfg(feature = "ethernet_nat")]
+    fn start_nat(&mut self, https_stripping: bool) -> Result<()> {
+        let sink = self.link_sink()?;
+        let nat = snow_nat::NatNetwork::start(NAT_MAC_ADDRESS, [10, 0, 0, 1], 8, PACKET_QUEUE_SIZE);
+        let (tx, attachment) = nat.attach(
+            self.mac,
+            nat_deliver(sink),
+            #[cfg(feature = "ethernet_nat_https_stripping")]
+            https_stripping,
+        );
+        #[cfg(not(feature = "ethernet_nat_https_stripping"))]
+        let _ = https_stripping;
+        self.tx = Some(tx);
+        self.nat_attachment = Some(attachment);
+        self.nat_stats = Some(nat.stats());
+        Ok(())
     }
 
     pub fn debug_properties(&self) -> DebuggableProperties {
