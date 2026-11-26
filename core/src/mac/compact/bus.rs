@@ -1,7 +1,6 @@
 use std::ops::Range;
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::video::{H_DOTS, Video};
 use crate::bus::access::{Bus68000, BusAccess, BusResponse, bus_access_byte_lane, bus_access_word};
@@ -15,6 +14,7 @@ use crate::emulator::comm::EmulatorSpeed;
 use crate::emulator::{EmuContext, MachineConfig, MouseMode};
 use crate::keymap::KeyEvent;
 use crate::mac::adb::{AdbEvent, AdbKeyboard, AdbMouse};
+use crate::mac::pace_frame;
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
 use crate::mac::scsi::controller::ScsiController;
@@ -904,27 +904,7 @@ impl Tickable for CompactMacBus {
             if self.video.get_clr_vblank() {
                 self.via.set_line(ViaLine::CA1, LineState::Pulse);
 
-                match self.speed {
-                    EmulatorSpeed::Video => {
-                        // Sync to 60 fps video
-                        let frametime = self.vblank_time.elapsed().as_micros() as u64;
-                        const DESIRED_FRAMETIME: u64 = 1_000_000 / 60;
-                        self.vblank_time = Instant::now();
-                        if frametime < DESIRED_FRAMETIME {
-                            thread::sleep(Duration::from_micros(DESIRED_FRAMETIME - frametime));
-                        }
-                    }
-                    EmulatorSpeed::FastForward(max_speed) => {
-                        // Cap to the requested speedup multiplier
-                        let frametime = self.vblank_time.elapsed().as_micros() as u64;
-                        let desired_frametime = (1_000_000.0 / (60.0 * max_speed)) as u64;
-                        self.vblank_time = Instant::now();
-                        if frametime < desired_frametime {
-                            thread::sleep(Duration::from_micros(desired_frametime - frametime));
-                        }
-                    }
-                    _ => {}
-                }
+                pace_frame(self.speed, &mut self.vblank_time);
             }
 
             // HBlank
