@@ -340,7 +340,12 @@ impl Scc {
             return self.read_data_sdlc(chi);
         }
 
-        self.ch[chi].rx_queue.pop_front().unwrap_or(0)
+        self.ch[chi].first_char = false;
+        let val = self.ch[chi].rx_queue.pop_front().unwrap_or(0);
+        if self.ch[chi].rx_queue.is_empty() {
+            self.ch[chi].rx_ip = false;
+        }
+        val
     }
 
     /// Read data byte in SDLC mode (LocalTalk)
@@ -455,8 +460,8 @@ impl Scc {
             return Some(SccIrqPending::BTxEmpty);
         }
 
-        // Channel B special receive (EndOfFrame)
-        if self.has_rx_available(0) && self.ch[0].rx_int_mode != 0 {
+        // Channel A receive interrupt (based on RxIntMode)
+        if self.check_rx_interrupt(0) {
             return Some(SccIrqPending::ARxAvailable);
         }
 
@@ -474,13 +479,7 @@ impl Scc {
     /// Check if a receive interrupt should fire based on RxIntMode
     fn check_rx_interrupt(&self, chi: usize) -> bool {
         let ch = &self.ch[chi];
-
-        // For SDLC/LocalTalk, use lt_rx_chr_avail
-        let rx_chr_avail = if ch.sdlc {
-            ch.lt_rx_chr_avail
-        } else {
-            !ch.rx_queue.is_empty()
-        };
+        let rx_chr_avail = self.has_rx_available(chi);
 
         match ch.rx_int_mode {
             0 => false, // disabled
@@ -745,15 +744,33 @@ impl Scc {
             9 => {
                 self.mic.0 = val;
                 // Bits 7-6: 01 resets channel B, 10 channel A, 11 both.
-                // Z8530 manual, Table 2-7: either reset sets WR4 bit 2,
-                // which is asynchronous mode, and clears WR3 bit 0, the
-                // receiver enable, so what it had received is gone. Only
-                // the mode and the receive queue are reset here: the
-                // receiver enable and the other bits keep their value.
+                // Z8530 manual, Table 2-7: channel reset clears WR1 interrupt
+                // enables, WR3 rx_enable, WR5 tx_enable, pending interrupts,
+                // returns WR4 to async mode, and flushes receive/transmit state.
                 for (reset, chi) in [(0x40, 1), (0x80, 0)] {
                     if val & reset != 0 {
-                        self.ch[chi].sdlc = false;
-                        self.ch[chi].rx_queue.clear();
+                        let ch = &mut self.ch[chi];
+                        ch.sdlc = false;
+                        ch.rx_enable = false;
+                        ch.tx_enable = false;
+                        ch.rx_int_mode = 0;
+                        ch.first_char = false;
+                        ch.tx_ie = false;
+                        ch.ext_ie = false;
+                        ch.rx_ip = false;
+                        ch.tx_ip = false;
+                        ch.ext_ip = false;
+                        ch.loopback = false;
+                        ch.tx_underrun = true;
+                        ch.rx_queue.clear();
+                        ch.tx_queue.clear();
+                        ch.lt_rx_frame = None;
+                        ch.lt_rx_offset = 0;
+                        ch.lt_end_of_frame = false;
+                        ch.lt_rx_chr_avail = false;
+                        ch.lt_tx_frame.clear();
+                        ch.lt_rx_unread = None;
+                        ch.localtalk_poll_needed = false;
                     }
                 }
             }
