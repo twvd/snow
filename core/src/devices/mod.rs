@@ -17,6 +17,8 @@ use strum::IntoEnumIterator;
 use crate::debuggable::DebuggableProperties;
 use crate::mac::MacModel;
 use crate::mac::compact;
+#[cfg(feature = "ethernet")]
+use crate::mac::ethernet;
 use crate::mac::maclc;
 use crate::mac::maclc::pds_iie;
 use crate::mac::nubus;
@@ -290,6 +292,8 @@ pub enum DeviceModel {
     ScsiCdrom,
     #[cfg(feature = "ethernet")]
     DaynaPortScsiLink,
+    #[cfg(feature = "ethernet")]
+    BuiltInSonic,
     #[cfg(feature = "printer")]
     LaserWriterIISC,
     Mac400KDrive,
@@ -298,6 +302,8 @@ pub enum DeviceModel {
     MacSuperDrive,
     DisplayCard824,
     MacIIVideoCard,
+    #[cfg(feature = "ethernet")]
+    AppleEthernetNbTp,
     SE30Video,
     CompactVideo,
     PortableVideo,
@@ -307,6 +313,12 @@ pub enum DeviceModel {
     MemcJrVideo,
     DjMemcVideo,
     AppleIIePdsCard,
+    #[cfg(feature = "ethernet")]
+    AppleEthernetLc,
+    #[cfg(feature = "ethernet")]
+    AppleEthernetLcTp,
+    #[cfg(feature = "ethernet")]
+    DaynaPortEsi30,
     UniDisk35,
     Apple525Drive,
 }
@@ -318,6 +330,8 @@ impl DeviceModel {
             Self::ScsiCdrom => &scsi::cdrom::INFO,
             #[cfg(feature = "ethernet")]
             Self::DaynaPortScsiLink => &scsi::ethernet::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::BuiltInSonic => &ethernet::built_in::INFO,
             #[cfg(feature = "printer")]
             Self::LaserWriterIISC => &scsi::printer::INFO,
             Self::Mac400KDrive => &swim::drive::INFO_400K,
@@ -326,6 +340,8 @@ impl DeviceModel {
             Self::MacSuperDrive => &swim::drive::INFO_SUPERDRIVE,
             Self::DisplayCard824 => &nubus::mdc12::INFO,
             Self::MacIIVideoCard => &nubus::toby::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::AppleEthernetNbTp => &ethernet::appl_nb_sonic_tp::INFO,
             Self::SE30Video => &nubus::se30video::INFO,
             Self::CompactVideo => &compact::video::INFO,
             Self::PortableVideo => &portable::video::INFO,
@@ -335,6 +351,12 @@ impl DeviceModel {
             Self::MemcJrVideo => &quadra::dafb::INFO_MEMCJR,
             Self::DjMemcVideo => &quadra::dafb::INFO_DJMEMC,
             Self::AppleIIePdsCard => &pds_iie::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::AppleEthernetLc => &ethernet::appl_lc_sonic::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::AppleEthernetLcTp => &ethernet::appl_lc_sonic::INFO_TP,
+            #[cfg(feature = "ethernet")]
+            Self::DaynaPortEsi30 => &ethernet::dayna_si30::INFO,
             Self::UniDisk35 => &pds_iie::unidisk::INFO,
             Self::Apple525Drive => &pds_iie::disk::INFO,
         }

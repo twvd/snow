@@ -22,9 +22,12 @@ use scsi::bus::ScsiBus;
 pub mod adb;
 pub mod compact;
 pub mod cuda;
+pub mod declrom;
 pub mod dma;
 pub mod egret;
 pub mod egret_common;
+#[cfg(feature = "ethernet")]
+pub mod ethernet;
 pub mod iic;
 pub mod localtalk_bridge;
 pub mod machine_bus;
@@ -419,7 +422,6 @@ impl MacModel {
                 "PDS Slot",
                 &Pds::SLOT_IDS,
             )),
-            // No card fits it yet
             Self::SE30 => buses.push(Bus::new(
                 BusKind::Se30Pds,
                 bus_id::PDS_SE30,

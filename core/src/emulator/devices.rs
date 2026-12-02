@@ -141,6 +141,20 @@ impl Emulator {
         Ok(device.function())
     }
 
+    /// Gives every Ethernet adapter of the machine its NAT gateway
+    #[cfg(feature = "ethernet")]
+    pub(super) fn share_nat(&mut self) {
+        let nat = self.nat.clone();
+        for bus in self.buses() {
+            for slot in &bus.slots {
+                if let Ok(FunctionMut::Ethernet(ethernet)) = self.device_function(&bus.id, &slot.id)
+                {
+                    ethernet.set_shared_nat(nat.clone());
+                }
+            }
+        }
+    }
+
     /// The buses of the machine, their slots and the devices in them, as they are now: the
     /// buses of the Mac model, then those that devices add
     pub fn buses(&mut self) -> Vec<Bus> {
@@ -474,6 +488,17 @@ impl Emulator {
             printer.set_default_dir(&dir);
         }
 
+        // An Ethernet adapter shares the machine's NAT gateway
+        #[cfg(feature = "ethernet")]
+        {
+            let nat = self.nat.clone();
+            if let FunctionMut::Ethernet(ethernet) =
+                self.device_function(&config.bus, &config.slot)?
+            {
+                ethernet.set_shared_nat(nat);
+            }
+        }
+
         self.configure_device(config)
     }
 
@@ -762,6 +787,11 @@ mod tests {
                     None,
                 )]
             }
+            // An address for its built-in Ethernet, which would otherwise get a random one
+            #[cfg(feature = "ethernet")]
+            MacModel::Quadra700 | MacModel::Quadra800 => {
+                vec![crate::mac::ethernet::built_in::test_config()]
+            }
             _ => vec![],
         }
     }
@@ -809,7 +839,8 @@ mod tests {
                     model: config.model.unwrap(),
                     rom: config.rom.clone(),
                     function: config.function.clone(),
-                    name: None,
+                    // The built-in Ethernet has a name for the menus
+                    name: (config.slot == built_in::ETHERNET).then(|| "Built-in Ethernet".into()),
                 });
             }
             for bus in &buses {
@@ -895,11 +926,10 @@ mod tests {
         for (mac, model, vram_size) in cases {
             let monitor = Some(MacMonitor::RGB12);
             let mut emu = machine_with_video(mac, monitor, Some(vram_size)).unwrap();
-            assert_eq!(
-                emu.devices(),
-                [video(model, monitor, Some(vram_size))],
-                "{mac}"
-            );
+            let mut devices = emu.devices();
+            // The built-in Ethernet of a Quadra is reported too, with the random address it got
+            devices.retain(|c| c.slot != built_in::ETHERNET);
+            assert_eq!(devices, [video(model, monitor, Some(vram_size))], "{mac}");
             let status = emu
                 .device_function(bus_id::BUILT_IN, built_in::VIDEO)
                 .unwrap()
@@ -913,10 +943,9 @@ mod tests {
         // The Quadra 700 has one size of VRAM
         let monitor = Some(MacMonitor::RGB16);
         let mut emu = machine_with_video(MacModel::Quadra700, monitor, None).unwrap();
-        assert_eq!(
-            emu.devices(),
-            [video(DeviceModel::DafbVideo, monitor, None)]
-        );
+        let mut devices = emu.devices();
+        devices.retain(|c| c.slot != built_in::ETHERNET);
+        assert_eq!(devices, [video(DeviceModel::DafbVideo, monitor, None)]);
 
         // With nothing chosen, the video is the one the Mac model has: it isn't reported
         let mut emu = machine_with_video(MacModel::LC, None, None).unwrap();
@@ -1762,6 +1791,196 @@ mod tests {
             panic!("An Ethernet adapter has an Ethernet Config");
         };
         assert_eq!(config.mac, Some(random.mac));
+    }
+
+    #[cfg(feature = "ethernet")]
+    #[test]
+    fn the_quadra_700_and_800_have_built_in_ethernet() {
+        use crate::devices::built_in;
+
+        fn ethernet(emu: &mut Emulator) -> crate::devices::EthernetStatus {
+            let function = emu.device_function(bus_id::BUILT_IN, built_in::ETHERNET);
+            match function.unwrap().status() {
+                FunctionStatus::Ethernet(ethernet) => ethernet,
+                _ => panic!("The built-in Ethernet has the Ethernet function"),
+            }
+        }
+
+        for model in [MacModel::Quadra700, MacModel::Quadra800] {
+            // With no device config, it has a random address with Apple's prefix and its link down
+            let mut emu = make(model, vec![]).unwrap();
+            let status = ethernet(&mut emu);
+            assert_eq!(status.mac[..3], [0x08, 0x00, 0x07]);
+            assert_eq!(status.link, EthernetLinkType::Down);
+            // It has a name for the menus
+            let device = device_in(&mut emu, bus_id::BUILT_IN, built_in::ETHERNET).unwrap();
+            assert_eq!(device.name.as_deref(), Some("Built-in Ethernet"));
+
+            // It has the address of its device config, which is reported with its device model
+            let mac = new_ethernet_address([0x08, 0x00, 0x07], &[]);
+            let config = |link| DeviceConfig {
+                bus: bus_id::BUILT_IN.into(),
+                slot: built_in::ETHERNET.into(),
+                model: None,
+                rom: None,
+                function: FunctionConfig::Ethernet(EthernetConfig {
+                    mac: Some(mac),
+                    link,
+                }),
+            };
+            let mut emu = make(model, vec![config(EthernetLinkType::Down)]).unwrap();
+            assert_eq!(ethernet(&mut emu).mac, mac);
+            let reported = DeviceConfig {
+                model: Some(DeviceModel::BuiltInSonic),
+                ..config(EthernetLinkType::Down)
+            };
+            assert_eq!(emu.devices(), [reported]);
+
+            // No interface of the host has this index. The machine is made all the same, with
+            // the link of its Ethernet down, and the failure is reported.
+            let rom = vec![0; 1024 * 1024];
+            let machine = MachineConfig::new(&rom, model);
+            let devices = vec![config(EthernetLinkType::Bridge(u32::MAX))];
+            let (mut emu, _, refused) = Emulator::new(&machine, devices).unwrap();
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].config.slot, built_in::ETHERNET);
+            assert_eq!(
+                (ethernet(&mut emu).mac, ethernet(&mut emu).link),
+                (mac, EthernetLinkType::Down)
+            );
+        }
+    }
+
+    #[cfg(feature = "ethernet")]
+    #[test]
+    fn an_ethernet_card_goes_in_a_nubus_slot() {
+        let dir = TestDir::new("nubus_ethernet");
+        let rom = dir.file("video.rom", 0);
+        let mac = new_ethernet_address([0x08, 0x00, 0x07], &[]);
+        let card = DeviceConfig {
+            bus: bus_id::NUBUS.into(),
+            slot: "C".into(),
+            model: Some(DeviceModel::AppleEthernetNbTp),
+            rom: None,
+            function: FunctionConfig::Ethernet(EthernetConfig {
+                mac: Some(mac),
+                link: EthernetLinkType::Down,
+            }),
+        };
+        let mut devices = video_configs(MacModel::MacIIx, &rom);
+        devices.push(card.clone());
+        let mut emu = make(MacModel::MacIIx, devices.clone()).unwrap();
+        assert_eq!(emu.devices(), devices);
+        let device = device_in(&mut emu, bus_id::NUBUS, "C").unwrap();
+        assert_eq!(
+            device.name.as_deref(),
+            Some("Apple Ethernet NB Twisted-Pair Card")
+        );
+        let function = emu.device_function(bus_id::NUBUS, "C").unwrap();
+        let FunctionStatus::Ethernet(ethernet) = function.status() else {
+            panic!("An Ethernet card has the Ethernet function");
+        };
+        assert_eq!(ethernet.mac, mac);
+
+        // With no address in its config, it gets one with Apple's prefix
+        let mut devices = video_configs(MacModel::MacIIx, &rom);
+        let mut no_address = card.clone();
+        no_address.function = FunctionConfig::Ethernet(EthernetConfig {
+            mac: None,
+            link: EthernetLinkType::Down,
+        });
+        devices.push(no_address);
+        let mut emu = make(MacModel::MacIIx, devices).unwrap();
+        let function = emu.device_function(bus_id::NUBUS, "C").unwrap();
+        let FunctionStatus::Ethernet(ethernet) = function.status() else {
+            panic!("An Ethernet card has the Ethernet function");
+        };
+        assert_eq!(ethernet.mac[..3], [0x08, 0x00, 0x07]);
+
+        // It shows no screen: a Macintosh II needs a video card too
+        assert!(make(MacModel::MacIIx, vec![card]).is_err());
+    }
+
+    #[cfg(feature = "ethernet")]
+    #[test]
+    fn a_daynaport_goes_in_the_pds_of_an_se30() {
+        let dir = TestDir::new("se30_ethernet");
+        let rom = dir.file("video.rom", 0);
+        let mac = new_ethernet_address([0x00, 0x80, 0x19], &[]);
+        let card = DeviceConfig {
+            bus: bus_id::PDS_SE30.into(),
+            slot: "0".into(),
+            model: Some(DeviceModel::DaynaPortEsi30),
+            rom: None,
+            function: FunctionConfig::Ethernet(EthernetConfig {
+                mac: Some(mac),
+                link: EthernetLinkType::Down,
+            }),
+        };
+        let mut devices = video_configs(MacModel::SE30, &rom);
+        devices.push(card.clone());
+        let mut emu = make(MacModel::SE30, devices.clone()).unwrap();
+        assert_eq!(emu.devices(), devices);
+        let device = device_in(&mut emu, bus_id::PDS_SE30, "0").unwrap();
+        assert_eq!(device.name.as_deref(), Some("DaynaPORT E/si30"));
+        let function = emu.device_function(bus_id::PDS_SE30, "0").unwrap();
+        let FunctionStatus::Ethernet(ethernet) = function.status() else {
+            panic!("An Ethernet card has the Ethernet function");
+        };
+        assert_eq!(ethernet.mac, mac);
+
+        // It fits no LC
+        let lc = DeviceConfig {
+            bus: bus_id::PDS_LC.into(),
+            ..card
+        };
+        assert!(machine(MacModel::LC).add_device_to(&lc, true).is_err());
+    }
+
+    #[cfg(feature = "ethernet")]
+    #[test]
+    fn an_ethernet_card_goes_in_the_pds_slot_of_an_lc() {
+        let mac = new_ethernet_address([0x08, 0x00, 0x07], &[]);
+        let card = |model, rom: Option<&Path>| DeviceConfig {
+            bus: bus_id::PDS_LC.into(),
+            slot: "0".into(),
+            model: Some(model),
+            rom: rom.map(Path::to_path_buf),
+            function: FunctionConfig::Ethernet(EthernetConfig {
+                mac: Some(mac),
+                link: EthernetLinkType::Down,
+            }),
+        };
+        let twisted_pair = card(DeviceModel::AppleEthernetLcTp, None);
+        for model in [
+            MacModel::LC,
+            MacModel::LCII,
+            MacModel::LCIII,
+            MacModel::LC475,
+        ] {
+            let mut emu = make(model, vec![twisted_pair.clone()]).unwrap();
+            assert_eq!(emu.devices(), vec![twisted_pair.clone()]);
+            let device = device_in(&mut emu, bus_id::PDS_LC, "0").unwrap();
+            assert_eq!(
+                device.name.as_deref(),
+                Some("Apple Ethernet LC Twisted-Pair Card")
+            );
+            let function = emu.device_function(bus_id::PDS_LC, "0").unwrap();
+            let FunctionStatus::Ethernet(ethernet) = function.status() else {
+                panic!("An Ethernet card has the Ethernet function");
+            };
+            assert_eq!(ethernet.mac, mac);
+        }
+
+        // The Ethernet LC Card needs the image of its declaration ROM
+        let dir = TestDir::new("lc_ethernet");
+        let not_a_rom = dir.file("card.rom", 0x8000);
+        for rom in [None, Some(not_a_rom.as_path())] {
+            let machine = MachineConfig::new(&[0; 1024 * 1024], MacModel::LC);
+            let devices = vec![card(DeviceModel::AppleEthernetLc, rom)];
+            let (_, _, refused) = Emulator::new(&machine, devices).unwrap();
+            assert_eq!(refused.len(), 1);
+        }
     }
 
     #[cfg(feature = "printer")]

@@ -106,6 +106,10 @@ pub trait EthernetFunction {
     fn status(&self) -> EthernetStatus;
     /// Connects the adapter to something else on the host. Called when the user picks a link.
     fn set_link(&mut self, link: EthernetLinkType) -> Result<()>;
+    /// Gives the adapter the machine's NAT gateway, which every adapter on a NAT link shares.
+    /// Called when the machine is made or restored, and when the adapter is added.
+    #[cfg(feature = "ethernet")]
+    fn set_shared_nat(&mut self, nat: crate::net::SharedNat);
     // Packet capture to a pcap file. Legacy interfaces: will be removed when Ethernet support
     // is split out of the DaynaPORT.
     fn start_capture(&mut self, filename: &Path) -> Result<()>;
@@ -320,6 +324,59 @@ pub struct EthernetConfig {
     pub mac: Option<[u8; 6]>,
     /// What it is connected to on the host
     pub link: EthernetLinkType,
+}
+
+/// The network of the machine's NAT gateway, and its DNS server
+///
+/// The adapters on a NAT link get the addresses after the gateway's. The gateway passes the DNS
+/// queries sent to it on to the DNS server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatConfig {
+    /// The gateway's address
+    pub gateway: [u8; 4],
+    /// The length of the network prefix, in bits: 8 for a class A network, 16 for class B,
+    /// 24 for class C
+    pub prefix_len: u8,
+    /// The DNS server that DNS queries to the gateway go to. None: the host's (the first one
+    /// in /etc/resolv.conf, or on Windows the first one of the adapter the host's traffic goes
+    /// out through).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<std::net::IpAddr>,
+}
+
+impl Default for NatConfig {
+    /// The gateway at 10.0.0.1, on 10.0.0.0/8, and the host's DNS server
+    fn default() -> Self {
+        Self {
+            gateway: [10, 0, 0, 1],
+            prefix_len: 8,
+            dns: None,
+        }
+    }
+}
+
+impl NatConfig {
+    /// The network mask
+    pub fn netmask(&self) -> [u8; 4] {
+        u32::MAX
+            .checked_shl(32 - u32::from(self.prefix_len))
+            .unwrap_or(0)
+            .to_be_bytes()
+    }
+
+    /// Checks that it is a network with room for adapters: a prefix of 8 to 30 bits, and the
+    /// gateway neither the network's own address nor its broadcast address
+    pub fn check(&self) -> Result<()> {
+        if !(8..=30).contains(&self.prefix_len) {
+            bail!("The network prefix must be 8 to 30 bits long");
+        }
+        let mask = u32::from_be_bytes(self.netmask());
+        let gateway = u32::from_be_bytes(self.gateway);
+        if gateway & !mask == 0 || gateway & !mask == !mask {
+            bail!("The gateway can't be the network's own address or its broadcast address");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
