@@ -351,6 +351,8 @@ pub enum DeviceModel {
     LisaVideo,
     LisaParallelCard,
     NextMonoVideo,
+    #[cfg(feature = "ethernet")]
+    NextEthernet,
     NextFloppyDrive,
 }
 
@@ -399,6 +401,8 @@ impl DeviceModel {
             Self::LisaVideo => &lisa::video::INFO,
             Self::LisaParallelCard => &lisa::parallel_card::INFO,
             Self::NextMonoVideo => &crate::next::video::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::NextEthernet => &crate::next::enet::INFO,
             Self::NextFloppyDrive => &crate::next::floppy::INFO,
         }
     }
