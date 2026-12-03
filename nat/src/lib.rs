@@ -12,16 +12,18 @@
 //! The remote connectivity is implemented fully through userland (OS) sockets.
 //!
 //! Currently only supports TCP and UDP. The gateway also answers BOOTP and DHCP requests
-//! (dhcp.rs), and passes DNS queries sent to it on to the host's DNS server. Broadcasts and
-//! multicast stay on the emulated network, and the host's own addresses (127.0.0.0/8,
-//! 0.0.0.0/8) can't be reached through it. As an option, the other TCP and UDP traffic to the
-//! gateway's address goes to the host's 127.0.0.1.
+//! (dhcp.rs) and the BOOTPARAM "whoami" call (bootparam.rs), and passes DNS queries sent to
+//! it on to the host's DNS server. Broadcasts and multicast stay on the emulated network, and
+//! the host's own addresses (127.0.0.0/8, 0.0.0.0/8) can't be reached through it. As an
+//! option, the other TCP and UDP traffic to the gateway's address goes to the host's
+//! 127.0.0.1.
 //!
 //! The MacOS TCP/IP stack seems to struggle with ARP requests during already
 //! active TCP sessions which can stall connections and leave smoltcp in a
 //! 'neighbor discovery pending' state. To avoid this, we send unsolicited ARP
 //! replies to smoltcp regularly to keep the neighbor cache entry from being evicted.
 
+mod bootparam;
 mod dhcp;
 #[cfg(feature = "https_stripping")]
 mod https_stripping;
@@ -605,6 +607,18 @@ impl VirtualDevice {
         filtered
     }
 
+    /// Whether an IPv4 packet is for the gateway or a broadcast on the emulated network
+    fn is_local(&self, packet: &[u8]) -> bool {
+        let Ok(eth) = EthernetFrame::new_checked(packet) else {
+            return false;
+        };
+        let Ok(ip) = smoltcp::wire::Ipv4Packet::new_checked(eth.payload()) else {
+            return false;
+        };
+        let dst = ip.dst_addr();
+        dst == self.gateway_ip || dst == self.subnet_broadcast || dst == Ipv4Address::BROADCAST
+    }
+
     /// Check if a packet needs NAT (routed UDP or TCP SYN packet where destination IP != gateway IP)
     fn needs_nat(&self, packet: &[u8]) -> bool {
         use smoltcp::wire::{EthernetFrame, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
@@ -755,8 +769,9 @@ impl Device for VirtualDevice {
             return None;
         }
 
-        // BOOTP and DHCP requests are for the gateway's own server
-        if dhcp::is_request(&packet) {
+        // BOOTP and DHCP requests are for the gateway's own server, and so are calls to the
+        // portmapper on the emulated network
+        if dhcp::is_request(&packet) || (bootparam::is_portmap(&packet) && self.is_local(&packet)) {
             self.intercepted_packets.push(packet);
             return None;
         }
@@ -1452,6 +1467,12 @@ impl NatEngine {
                         self.handle_dhcp(&packet);
                         continue;
                     }
+                    if udp_packet.dst_port() == bootparam::PORTMAP_PORT
+                        && self.device.is_local(&packet)
+                    {
+                        self.handle_portmap(&packet);
+                        continue;
+                    }
                     if let Err(e) = self.handle_outbound_udp(&ipv4_packet, &udp_packet) {
                         log::error!("Failed to handle outbound UDP: {}", e);
                     }
@@ -1525,6 +1546,23 @@ impl NatEngine {
         Ok(())
     }
 
+    /// Answer a call to the portmapper on the emulated network: only BOOTPARAM's "whoami"
+    /// gets an answer
+    fn handle_portmap(&self, packet: &[u8]) {
+        let name = dhcp::host_name(EthernetAddress::from_bytes(&packet[6..12]));
+        let whoami = bootparam::Whoami {
+            host_name: &name,
+            router: self.lease.gateway_ip,
+            gateway_ip: self.lease.gateway_ip,
+            gateway_mac: self.lease.gateway_mac,
+        };
+        let Some(buf) = bootparam::reply(packet, &whoami) else {
+            return;
+        };
+        log::info!("BOOTPARAM: whoami is {}", name);
+        self.send_to_emulator(buf);
+    }
+
     /// Answer a BOOTP or DHCP request, with the address of the adapter that asks
     fn handle_dhcp(&mut self, packet: &[u8]) {
         let Some(mac) = dhcp::client_hardware_address(packet) else {
@@ -1547,6 +1585,11 @@ impl NatEngine {
             return;
         };
         log::info!("DHCP: {} for {}", client_ip, mac);
+        self.send_to_emulator(buf);
+    }
+
+    /// Send a frame the gateway made itself to the emulated system
+    fn send_to_emulator(&self, buf: Vec<u8>) {
         let len = buf.len();
         match self.device.tx.try_send(buf) {
             GuestDelivery::Taken => {
