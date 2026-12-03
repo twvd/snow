@@ -1233,8 +1233,10 @@ mod tests {
                 devices.push(cdrom("3", None));
             }
             // A Mac with 400K drives takes an 800K drive
-            let drive = model.buses()[0].slots[0].device.as_ref().unwrap().model;
-            if drive == DeviceModel::Mac400KDrive {
+            let buses = model.buses();
+            let floppy = buses.iter().find(|bus| bus.kind == BusKind::Swim);
+            let drive = floppy.and_then(|bus| bus.slots[0].device.as_ref());
+            if drive.is_some_and(|drive| drive.model == DeviceModel::Mac400KDrive) {
                 devices.push(DeviceConfig {
                     bus: bus_id::SWIM.into(),
                     slot: "1".into(),
