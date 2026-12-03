@@ -231,6 +231,15 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
 
 The 5.25" disk isn't in save states: the user inserts it again after loading a state.
 
+### The NeXT's drive
+
+The NeXT's floppy controller, an Intel 82077, reads and writes whole sectors, so its drive
+(`core/src/next/floppy.rs`) holds a `FloppyDisk<FloppySectorData>`: a 720K, 1.44MB or 2.88MB
+disk, from the same images as a Mac drive. Its `FloppyInfo` lists the three types in
+`short_images`: NeXT's own boot floppy images can be shorter than a disk. Each write sets the
+disk's `dirty` and `written`; a writeback is due a second after the last write, or when the disk
+leaves the drive. The guest ejects the disk.
+
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,

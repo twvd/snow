@@ -1680,8 +1680,7 @@ mod tests {
                 | MacModel::LCII
                 | MacModel::Quadra700 => (MacSuperDrive, 2),
                 MacModel::LCIII | MacModel::LC475 | MacModel::Quadra800 => (MacSuperDrive, 1),
-                // No floppy drive
-                MacModel::NeXTstation => continue,
+                MacModel::NeXTstation => (DeviceModel::NextFloppyDrive, 1),
             };
             let mut emu = machine(model);
             assert_eq!(floppy_drives(&mut emu), vec![drive; count], "{model}");

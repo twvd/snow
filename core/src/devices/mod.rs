@@ -326,6 +326,7 @@ pub enum DeviceModel {
     UniDisk35,
     Apple525Drive,
     NextMonoVideo,
+    NextFloppyDrive,
 }
 
 impl DeviceModel {
@@ -366,6 +367,7 @@ impl DeviceModel {
             Self::UniDisk35 => &pds_iie::unidisk::INFO,
             Self::Apple525Drive => &pds_iie::disk::INFO,
             Self::NextMonoVideo => &crate::next::video::INFO,
+            Self::NextFloppyDrive => &crate::next::floppy::INFO,
         }
     }
 }
@@ -399,6 +401,8 @@ pub(crate) enum MadeDevice {
     Nubus(Box<dyn NubusSlot>),
     /// A card for a processor-direct slot
     Pds(Box<dyn PdsSlot>),
+    /// The floppy drive of a NeXT
+    NextFloppy(Box<crate::next::floppy::NextFloppyDrive>),
 }
 
 /// The ROM file a device model needs, which the user provides
