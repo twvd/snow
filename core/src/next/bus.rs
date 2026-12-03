@@ -11,13 +11,15 @@ use log::*;
 use serde::{Deserialize, Serialize};
 
 use crate::bus::access::{Bus68040, BusAccess, BusResponse, bus_access_long};
-use crate::bus::{Address, Bus, InspectRun, InspectableBus, IrqSource, inspect_read_bytes};
+use crate::bus::{
+    Address, Bus, BusMember, InspectRun, InspectableBus, IrqSource, inspect_read_bytes,
+};
 use crate::debuggable::Debuggable;
 use crate::devices::{BusOps, DeviceConfig, DeviceModel, DeviceOps, built_in, bus_id};
 use crate::emulator::comm::EmulatorSpeed;
 use crate::emulator::{MachineConfig, MouseMode};
 use crate::keymap::KeyEvent;
-use crate::mac::scc::Scc;
+use crate::mac::scc::{Scc, SccCh};
 use crate::mac::scsi::esp::Esp;
 use crate::mac::sound::audiopath::{AudioPath, Panning};
 use crate::mac::{AbsoluteMouse, MacModel};
@@ -50,6 +52,7 @@ const INT_ENETX_DMA: u32 = 1 << 28;
 const INT_ENETR_DMA: u32 = 1 << 27;
 const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
+const INT_SCC: u32 = 1 << 17;
 const INT_VIDEO: u32 = 1 << 5;
 const INT_KBD: u32 = 1 << 3;
 const INT_POWER: u32 = 1 << 2;
@@ -69,8 +72,6 @@ const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
     0x14000..=0x14021,
     // 82077 floppy
     0x14100..=0x1410F,
-    // Z85C30 SCC, and its clock select
-    0x18000..=0x18007,
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -94,6 +95,7 @@ pub struct NextStationBus {
     int_mask: u32,
     bmap: [u32; 16],
     memtiming: [u8; 5],
+    scc_clksel: u32,
 
     // Hardclock
     hc_latch: u16,
@@ -188,6 +190,7 @@ impl NextStationBus {
             int_mask: 0,
             bmap: [0; 16],
             memtiming: [0; 5],
+            scc_clksel: 0,
             hc_latch: 0,
             hc_count: 0xFFFF,
             hc_enable: false,
@@ -375,7 +378,7 @@ impl NextStationBus {
         Some(())
     }
 
-    fn int_status(&self) -> u32 {
+    fn int_status(&mut self) -> u32 {
         let mut s = 0;
         if self.kms.nmi() {
             s |= INT_NMI;
@@ -408,6 +411,9 @@ impl NextStationBus {
                 s |= 1 << bit;
             }
         }
+        if self.scc.get_irq() {
+            s |= INT_SCC;
+        }
         if self.dma.irq(CH_VIDEO) {
             s |= INT_VIDEO;
         }
@@ -434,7 +440,7 @@ impl NextStationBus {
         v
     }
 
-    fn io_read_reg32(&self, off: u32) -> Option<u32> {
+    fn io_read_reg32(&mut self, off: u32) -> Option<u32> {
         Some(match off {
             0x00000..=0x001FF if off & 0xF == 0 => self.dma.ch[(off >> 4) as usize].csr,
             0x04000..=0x041FF => self.dma.ptr[((off - 0x4000) >> 2) as usize],
@@ -444,6 +450,7 @@ impl NextStationBus {
             0x0C000 | 0x0C800 => SCR1,
             0x0D000 => self.scr2_read(),
             0x0D800 => 0,
+            0x18004 => self.scc_clksel,
             _ => return None,
         })
     }
@@ -484,6 +491,7 @@ impl NextStationBus {
                     self.rtc.write_scr2(self.scr2);
                 }
             }
+            0x18004 => self.scc_clksel = merge(self.scc_clksel),
             _ => return false,
         }
         true
@@ -504,6 +512,7 @@ impl NextStationBus {
                 if self.hc_enable { 0x80 } else { 0 }
             }
             0x16002..=0x16007 => 0,
+            0x18000..=0x18003 => self.scc.read(off & 3).unwrap_or(0),
             0x1A000 => {
                 self.eventc = (self.usec() & 0xFFFFF) as u32;
                 (self.eventc >> 24) as u8
@@ -548,6 +557,9 @@ impl NextStationBus {
                 self.hc_irq = false;
             }
             0x16002..=0x16007 => (),
+            0x18000..=0x18003 => {
+                self.scc.write(off & 3, val);
+            }
             0x1A000..=0x1A003 => (),
             _ if STAND_INS.iter().any(|r| r.contains(&off)) => {
                 self.stand_in.insert(off, val);
@@ -757,7 +769,7 @@ impl NextStationBus {
         self.rtc.set_datetime(dt);
     }
 
-    fn compute_irq(&self) -> Option<u8> {
+    fn compute_irq(&mut self) -> Option<u8> {
         let status = self.int_status();
         let pending = status & (self.int_mask | INT_NMI | (1 << 30));
         if pending == 0 {
@@ -836,6 +848,7 @@ impl Bus<Address, Byte> for NextStationBus {
         self.hc_enable = false;
         self.hc_irq = false;
         self.hc_count = 0xFFFF;
+        self.scc = Scc::new(3_686_400);
         self.kms = Kms::new();
         self.rtc.power_off = false;
         Ok(false)
@@ -843,6 +856,10 @@ impl Bus<Address, Byte> for NextStationBus {
 
     fn take_reset_request(&mut self) -> bool {
         std::mem::take(&mut self.reset_request)
+    }
+
+    fn localtalk_poll_needed(&self) -> bool {
+        self.scc.localtalk_poll_needed(SccCh::B)
     }
 }
 
@@ -864,6 +881,7 @@ impl Tickable for NextStationBus {
             self.hc_count = self.hc_latch;
         }
 
+        self.scc.tick(ticks, BUS_FREQUENCY);
         self.sound_tick(ticks)?;
 
         if self.kms.nmi_reset_request {
