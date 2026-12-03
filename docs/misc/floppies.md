@@ -262,6 +262,16 @@ for the 68000 through a shared RAM. Snow simulates the controller at that level
 - The guest ejects the disk; the manager then keeps it as any ejected disk. A Twiggy drive
   has an eject button: the menu's eject presses it, and the guest then ejects the disk.
 
+### The NeXT's drive
+
+The NeXT's floppy controller, an Intel 82077, reads and writes whole sectors, so its drive
+(`core/src/next/floppy.rs`) holds a `FloppyDisk<FloppySectorData>`: a 720K, 1.44MB or 2.88MB
+disk, from the same images as a Mac drive. Its `FloppyInfo` lists the three types in
+`short_images`: NeXT's own boot floppy images can be shorter than a disk. On an unformatted track,
+the controller finds no address mark: the guest formats the disk track by track. Each write sets the
+disk's `dirty` and `written`; a writeback is due a second after the last write, or when the disk
+leaves the drive. The guest ejects the disk.
+
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,
@@ -291,12 +301,12 @@ is loaded without questions, with writeback only if the setting is always.
 
 ## Save states
 
-A Mac drive, a UniDisk 3.5 and a Lisa's drive are in a save state with their disks: the
-floppy data, the title, and whether the disk is write-protected and has unsaved writes. The image
-file isn't: the state may be loaded on another machine, or after the file has changed. So a
-restored disk has no file, as a blank disk, and no writeback: a restored state never writes to an
-image the user didn't name. "Save as..." gives the disk a new file. A DiskCopy 4.2 or
-2IMG file is then written with a new header.
+A Mac drive, a UniDisk 3.5, a Lisa's drive and the NeXT's drive are in a save state with their
+disks: the floppy data, the title, and whether the disk is write-protected and has unsaved writes.
+The image file isn't: the state may be loaded on another machine, or after the file has changed. So
+a restored disk has no file, as a blank disk, and no writeback: a restored state never writes to an
+image the user didn't name. "Save as..." gives the disk a new file. A DiskCopy 4.2 or 2IMG file is
+then written with a new header.
 
 The disks out of their drives with unsaved writes are in the save state too
 (`FloppyManager::list_kept_disks()`): the kept list, and the last ejected disks with writes.

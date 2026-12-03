@@ -2,6 +2,7 @@
 
 pub mod bus;
 pub mod dma;
+pub mod floppy;
 pub mod kms;
 pub mod rtc;
 pub mod video;

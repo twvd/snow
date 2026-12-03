@@ -390,7 +390,7 @@ impl MacModel {
             | Self::Quadra700 => &[("1", MacSuperDrive), ("2", MacSuperDrive)],
             Self::LCIII | Self::LC475 | Self::Quadra800 => &[("1", MacSuperDrive)],
             Self::Lisa1 | Self::Lisa25 | Self::Lisa210 => &[],
-            Self::NeXTstation => &[],
+            Self::NeXTstation => &[("1", DeviceModel::NextFloppyDrive)],
         }
     }
 
@@ -535,9 +535,9 @@ impl MacModel {
     }
 
     /// Whether the machine has the floppy controller of the `SWIM` bus, an IWM or a SWIM.
-    /// Every Mac has one; the NeXTstation has no floppy drive yet.
+    /// Every Mac has one.
     pub const fn has_swim(self) -> bool {
-        !self.is_lisa() && !matches!(self, Self::NeXTstation)
+        !self.is_lisa()
     }
 
     /// The devices on the logic board of this model, by the id of their slot on the `Built-in`
