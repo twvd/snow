@@ -674,7 +674,7 @@ impl Emulator {
                 let bus = LisaBus::new(machine, &devices)?;
                 EmulatorConfig::Lisa(Box::new(CpuM68000::new(bus, FPU_NONE)))
             }
-            MacModel::NeXTstation => {
+            MacModel::NeXTstation | MacModel::NeXTstationColor => {
                 let bus = crate::next::bus::NextStationBus::new(machine, &devices);
                 let cpu = CpuM68040::new(MachineBus040::NeXTstation(bus), FPU_M68040);
                 EmulatorConfig::NeXTstation(Box::new(cpu))
