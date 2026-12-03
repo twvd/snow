@@ -20,6 +20,7 @@ use crate::keymap::KeyEvent;
 use crate::mac::scc::Scc;
 use crate::mac::scsi::esp::Esp;
 use crate::mac::{AbsoluteMouse, MacModel};
+use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, Dma};
 use crate::next::video::{NextMonoVideo, VRAM_SIZE};
 use crate::renderer::AudioProvider;
 use crate::tickable::{Tickable, Ticks};
@@ -39,15 +40,17 @@ const MASK_FORCED: u32 = 0x8002_7640;
 
 const INT_NMI: u32 = 1 << 31;
 const INT_TIMER: u32 = 1 << 29;
+const INT_ENETX_DMA: u32 = 1 << 28;
+const INT_ENETR_DMA: u32 = 1 << 27;
+const INT_SCSI_DMA: u32 = 1 << 26;
+const INT_SOUNDOUT_DMA: u32 = 1 << 23;
+const INT_VIDEO: u32 = 1 << 5;
 const INT_SOFT1: u32 = 1 << 1;
 const INT_SOFT0: u32 = 1 << 0;
 
 /// The registers of the chips that this board does not emulate yet are only stored and read
 /// back, so that the ROM gets past them
 const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
-    // DMA channels: control and status, then the pointers
-    0x00000..=0x001FF,
-    0x04000..=0x043FF,
     // MB8795 Ethernet
     0x06000..=0x0600F,
     // KMS: keyboard, mouse and sound
@@ -73,6 +76,7 @@ pub struct NextStationBus {
     pub(crate) video: NextMonoVideo,
     pub(crate) scc: Scc,
     pub(crate) scsi: Esp,
+    dma: Dma,
 
     scr2: u32,
     int_mask: u32,
@@ -152,6 +156,7 @@ impl NextStationBus {
             video: NextMonoVideo::default(),
             scc: Scc::new(3_686_400),
             scsi: Esp::new(false),
+            dma: Dma::default(),
             scr2: 0,
             int_mask: 0,
             bmap: [0; 16],
@@ -342,6 +347,34 @@ impl NextStationBus {
         if self.hc_irq {
             s |= INT_TIMER;
         }
+        if self.dma.irq(CH_ENETTX) {
+            s |= INT_ENETX_DMA;
+        }
+        if self.dma.irq(dma::CH_ENETRX) {
+            s |= INT_ENETR_DMA;
+        }
+        if self.dma.irq(CH_SCSI) {
+            s |= INT_SCSI_DMA;
+        }
+        if self.dma.irq(CH_SOUNDOUT) {
+            s |= INT_SOUNDOUT_DMA;
+        }
+        for (c, bit) in [
+            (0x05, 25),
+            (0x09, 24),
+            (0x08, 22),
+            (0x0C, 21),
+            (0x0D, 20),
+            (0x1D, 19),
+            (0x1C, 18),
+        ] {
+            if self.dma.irq(c) {
+                s |= 1 << bit;
+            }
+        }
+        if self.dma.irq(CH_VIDEO) {
+            s |= INT_VIDEO;
+        }
         if self.scr2 & SCR2_SOFTINT2 != 0 {
             s |= INT_SOFT1;
         }
@@ -353,6 +386,9 @@ impl NextStationBus {
 
     fn io_read_reg32(&self, off: u32) -> Option<u32> {
         Some(match off {
+            0x00000..=0x001FF if off & 0xF == 0 => self.dma.ch[(off >> 4) as usize].csr,
+            0x04000..=0x041FF => self.dma.ptr[((off - 0x4000) >> 2) as usize],
+            0x04200..=0x043FF => self.dma.ptr[((off - 0x4200) >> 2) as usize],
             0x07000 => self.int_status(),
             0x07800 => self.int_mask,
             0x0C000 | 0x0C800 => SCR1,
@@ -374,6 +410,20 @@ impl NextStationBus {
             }
         };
         match base {
+            0x00000..=0x001FF if base & 0xF == 0 => {
+                let v = merge(0);
+                self.dma.write_csr((base >> 4) as usize, v);
+            }
+            0x04000..=0x041FF => {
+                let i = ((base - 0x4000) >> 2) as usize;
+                let v = merge(self.dma.ptr[i]);
+                self.dma.write_ptr(i, v, false);
+            }
+            0x04200..=0x043FF => {
+                let i = ((base - 0x4200) >> 2) as usize;
+                let v = merge(self.dma.ptr[i]);
+                self.dma.write_ptr(i, v, true);
+            }
             0x07000 => (),
             0x07800 => self.int_mask = merge(self.int_mask) | MASK_FORCED,
             0x0C000 | 0x0C800 | 0x0D800 => (),
@@ -605,6 +655,7 @@ impl Bus<Address, Byte> for NextStationBus {
         self.scr2 = 0;
         self.int_mask = 0;
         self.bmap = [0; 16];
+        self.dma = Dma::default();
         self.hc_enable = false;
         self.hc_irq = false;
         self.hc_count = 0xFFFF;
@@ -633,6 +684,9 @@ impl Tickable for NextStationBus {
         self.vbl_clock += ticks;
         if self.vbl_clock >= VBL_PERIOD {
             self.vbl_clock -= VBL_PERIOD;
+            if self.dma.limit(CH_VIDEO) == 0xEA {
+                self.dma.ch[CH_VIDEO].csr |= dma::CSR_COMPLETE;
+            }
             if self.video.frame_wanted() {
                 self.video.render()?;
             }
