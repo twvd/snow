@@ -21,6 +21,7 @@ use crate::mac::scc::Scc;
 use crate::mac::scsi::esp::Esp;
 use crate::mac::{AbsoluteMouse, MacModel};
 use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, Dma};
+use crate::next::kms::Kms;
 use crate::next::rtc::{Rtc, SCR2_RTDATA};
 use crate::next::video::{NextMonoVideo, VRAM_SIZE};
 use crate::renderer::AudioProvider;
@@ -31,6 +32,9 @@ const BUS_FREQUENCY: Ticks = 25_000_000;
 const CYCLES_PER_US: Ticks = 25;
 /// 68.38 Hz
 const VBL_PERIOD: Ticks = BUS_FREQUENCY * 100 / 6838;
+/// The mouse event goes out this long before each VBL, so that NeXTSTEP has it when the VBL
+/// handler accelerates the motion
+const MOUSE_LEAD: Ticks = BUS_FREQUENCY / 1000;
 
 const SCR1: u32 = 0x0001_1002;
 const SCR2_SOFTINT1: u32 = 1 << 24;
@@ -46,6 +50,7 @@ const INT_ENETR_DMA: u32 = 1 << 27;
 const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
 const INT_VIDEO: u32 = 1 << 5;
+const INT_KBD: u32 = 1 << 3;
 const INT_SOFT1: u32 = 1 << 1;
 const INT_SOFT0: u32 = 1 << 0;
 
@@ -54,8 +59,6 @@ const INT_SOFT0: u32 = 1 << 0;
 const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
     // MB8795 Ethernet
     0x06000..=0x0600F,
-    // KMS: keyboard, mouse and sound
-    0x0E000..=0x0E00F,
     // NCR 53C90A SCSI, and the NeXT SCSI control and status
     0x14000..=0x14021,
     // 82077 floppy
@@ -78,6 +81,7 @@ pub struct NextStationBus {
     pub(crate) scc: Scc,
     pub(crate) scsi: Esp,
     rtc: Rtc,
+    kms: Kms,
     dma: Dma,
 
     scr2: u32,
@@ -112,6 +116,7 @@ pub struct NextStationBus {
     effective_speed: f64,
 
     mouse_mode: MouseMode,
+    reset_request: bool,
 }
 
 /// Memory write function of a 2-bit pixel: old, new -> stored (0 white, 3 black)
@@ -159,6 +164,7 @@ impl NextStationBus {
             scc: Scc::new(3_686_400),
             scsi: Esp::new(false),
             rtc: Rtc::new(),
+            kms: Kms::new(),
             dma: Dma::default(),
             scr2: 0,
             int_mask: 0,
@@ -181,6 +187,7 @@ impl NextStationBus {
             speed_cycles: 0,
             effective_speed: 1.0,
             mouse_mode: machine.mouse_mode,
+            reset_request: false,
         }
     }
 
@@ -347,6 +354,9 @@ impl NextStationBus {
 
     fn int_status(&self) -> u32 {
         let mut s = 0;
+        if self.kms.nmi() {
+            s |= INT_NMI;
+        }
         if self.hc_irq {
             s |= INT_TIMER;
         }
@@ -377,6 +387,9 @@ impl NextStationBus {
         }
         if self.dma.irq(CH_VIDEO) {
             s |= INT_VIDEO;
+        }
+        if self.kms.irq_kbd() {
+            s |= INT_KBD;
         }
         if self.scr2 & SCR2_SOFTINT2 != 0 {
             s |= INT_SOFT1;
@@ -454,6 +467,7 @@ impl NextStationBus {
         Some(match off {
             0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize],
             0x08000..=0x08007 => 0,
+            0x0E000..=0x0E00F => self.kms.read(off),
             0x0F000..=0x0F00F => self.printer[(off & 0xF) as usize],
             0x10000..=0x10003 => self.video.brightness,
             0x12000..=0x1201F => self.mo[(off & 0x1F) as usize],
@@ -485,6 +499,7 @@ impl NextStationBus {
         match off {
             0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize] = val,
             0x08000..=0x08007 => (),
+            0x0E000..=0x0E00F => self.kms.write(off, val),
             0x0F000..=0x0F00F => self.printer[(off & 0xF) as usize] = val,
             // Once powered off, the screen stays dark
             0x10000..=0x10003 if !self.rtc.power_off => self.video.brightness = val,
@@ -557,7 +572,9 @@ impl NextStationBus {
 
     pub fn set_overclock(&mut self, _bus_frequency: Option<u64>) {}
 
-    pub fn progkey(&mut self) {}
+    pub fn progkey(&mut self) {
+        self.kms.nmi_now();
+    }
 
     pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
         match bus {
@@ -575,7 +592,9 @@ impl NextStationBus {
         self.mouse_mode = mode;
     }
 
-    pub fn mouse_update_rel(&mut self, _relx: i16, _rely: i16, _button: Option<bool>) {}
+    pub fn mouse_update_rel(&mut self, relx: i16, rely: i16, button: Option<bool>) {
+        self.kms.mouse_event(relx.into(), rely.into(), button);
+    }
 
     pub fn mouse_update_abs(
         &mut self,
@@ -591,9 +610,13 @@ impl NextStationBus {
         None
     }
 
-    pub fn keyboard_event(&mut self, _ke: KeyEvent) {}
+    pub fn keyboard_event(&mut self, ke: KeyEvent) {
+        self.kms.key_event(ke);
+    }
 
-    pub fn input_release_all(&mut self) {}
+    pub fn input_release_all(&mut self) {
+        self.kms.release_all();
+    }
 
     pub fn persist_pram(&mut self, path: &Path) {
         self.rtc.load_pram(path);
@@ -682,8 +705,13 @@ impl Bus<Address, Byte> for NextStationBus {
         self.hc_enable = false;
         self.hc_irq = false;
         self.hc_count = 0xFFFF;
+        self.kms = Kms::new();
         self.rtc.power_off = false;
         Ok(false)
+    }
+
+    fn take_reset_request(&mut self) -> bool {
+        std::mem::take(&mut self.reset_request)
     }
 }
 
@@ -705,11 +733,23 @@ impl Tickable for NextStationBus {
             self.hc_count = self.hc_latch;
         }
 
+        if self.kms.nmi_reset_request {
+            self.kms.nmi_reset_request = false;
+            self.reset_request = true;
+        }
+
         // Powered off by the RTC: the screen goes dark, so the user knows it is safe to quit
         if self.rtc.power_off && self.video.brightness & 0x40 != 0 {
             info!("NeXT: powered off, blanking the screen");
             self.video.brightness = 0;
             self.video.render()?;
+        }
+
+        // The mouse event of this VBL, just before it (see kms.rs)
+        if self.vbl_clock < VBL_PERIOD - MOUSE_LEAD
+            && self.vbl_clock + ticks >= VBL_PERIOD - MOUSE_LEAD
+        {
+            self.kms.mouse_poll();
         }
 
         // VBL
