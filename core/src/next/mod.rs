@@ -6,4 +6,5 @@ pub mod enet;
 pub mod floppy;
 pub mod kms;
 pub mod rtc;
+pub mod tablet;
 pub mod video;

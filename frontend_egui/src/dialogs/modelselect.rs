@@ -658,18 +658,38 @@ impl ModelSelectionDialog {
             }
 
             ui.separator();
+            // A NeXT's absolute mode is the tablet, which can be left off
+            let next = self.selected_model.is_next();
+            let absolute_possible = !next || self.init_args.next_tablet;
+            if !absolute_possible && self.init_args.mouse_mode == MouseMode::Absolute {
+                self.init_args.mouse_mode = MouseMode::RelativeHw;
+            }
             egui::Grid::new("model_grid_mouse").show(ui, |ui| {
                 ui.label("Mouse emulation:");
                 egui::ComboBox::new(egui::Id::new("mouse_mode"), "")
-                    .selected_text(format!("{}", self.init_args.mouse_mode))
+                    .selected_text(self.init_args.mouse_mode.label(self.selected_model))
                     .show_ui(ui, |ui| {
                         for v in MouseMode::iter() {
-                            ui.selectable_value(&mut self.init_args.mouse_mode, v, v.to_string());
+                            let label = v.label(self.selected_model);
+                            let enabled = v != MouseMode::Absolute || absolute_possible;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.selectable_value(&mut self.init_args.mouse_mode, v, label);
+                            });
                         }
                     });
                 ui.end_row();
             });
             if self.init_args.mouse_mode == MouseMode::Absolute {
+                let note = if next {
+                    "Absolute mode drives the tablet on serial port B. It needs the guest's \
+                     tablet driver: in relative mode, run /NextAdmin/InstallTablet as root and \
+                     choose absolute, then switch Snow to absolute. Until then the pointer \
+                     doesn't move."
+                } else {
+                    "Absolute mode relies on memory patching and only works with standard \
+                     Macintosh System software. It will not work with A/UX or other \
+                     non-standard operating systems; use relative mode for those."
+                };
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(25, 38, 55))
@@ -682,10 +702,7 @@ impl ModelSelectionDialog {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} Absolute mode relies on memory patching and only works with \
-                                 standard Macintosh System software. It will not work with A/UX \
-                                 or other non-standard operating systems; use relative mode for \
-                                 those.",
+                                "{} {note}",
                                 egui_material_icons::icons::ICON_INFO
                             ))
                             .color(egui::Color32::from_rgb(150, 190, 230)),
@@ -913,6 +930,7 @@ impl ModelSelectionDialog {
                     | MacModel::LC475
                     | MacModel::MacII
                     | MacModel::MacIIFDHD
+                    | MacModel::NeXTstation
             )
     }
 
@@ -1005,6 +1023,23 @@ impl ModelSelectionDialog {
             ui.checkbox(&mut self.init_args.pmmu_enabled, "Enable 68851 PMMU");
             ui.end_row();
         }
+        if self.selected_model.is_next() {
+            self.next_rows(ui);
+        }
+    }
+
+    /// The tablet on serial port B of a NeXT
+    fn next_rows(&mut self, ui: &mut egui::Ui) {
+        ui.label("");
+        ui.checkbox(
+            &mut self.init_args.next_tablet,
+            "Attach a tablet to serial port B",
+        )
+        .on_hover_text(
+            "A SummaSketch tablet, for the absolute mouse mode. It needs the guest's driver \
+             (/NextAdmin/InstallTablet). Without it, port B is free for a serial bridge.",
+        );
+        ui.end_row();
     }
 
     /// The row where the card of a NuBus slot is chosen, among the cards that fit

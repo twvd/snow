@@ -30,7 +30,8 @@ use crate::next::enet::{self, Mb8795};
 use crate::next::floppy::Fdc82077;
 use crate::next::kms::Kms;
 use crate::next::rtc::{Rtc, SCR2_RTDATA};
-use crate::next::video::{NextMonoVideo, VRAM_SIZE};
+use crate::next::tablet::Tablet;
+use crate::next::video::{self, NextMonoVideo, VRAM_SIZE};
 use crate::renderer::{AUDIO_BUFFER_SAMPLES, AUDIO_CHANNELS, AudioProvider, null_audio_sink};
 use crate::tickable::{Tickable, Ticks};
 use crate::types::Byte;
@@ -90,6 +91,8 @@ pub struct NextStationBus {
 
     pub(crate) video: NextMonoVideo,
     pub(crate) scc: Scc,
+    /// The serial tablet on SCC channel B, the absolute pointer, if attached
+    tablet: Option<Tablet>,
     pub(crate) scsi: Esp,
     scsi_ctl: u8,
     scsi_stat: u8,
@@ -216,6 +219,7 @@ impl NextStationBus {
             banks,
             video: NextMonoVideo::default(),
             scc: Scc::new(3_686_400),
+            tablet: machine.next_tablet.then(Tablet::default),
             scsi: Esp::new(false),
             scsi_ctl: 0,
             scsi_stat: 0,
@@ -1046,16 +1050,29 @@ impl NextStationBus {
         self.mouse_mode = mode;
     }
 
+    /// In absolute mouse mode the tablet takes the pointer, once its driver has started it
+    fn tablet_in_use(&mut self) -> Option<&mut Tablet> {
+        if self.mouse_mode != MouseMode::Absolute {
+            return None;
+        }
+        self.tablet.as_mut().filter(|tablet| tablet.active())
+    }
+
     pub fn mouse_update_rel(&mut self, relx: i16, rely: i16, button: Option<bool>) {
+        if let Some(tablet) = self.tablet_in_use() {
+            if let Some(down) = button {
+                tablet.button(down);
+            }
+            return;
+        }
         self.kms.mouse_event(relx.into(), rely.into(), button);
     }
 
-    pub fn mouse_update_abs(
-        &mut self,
-        _x: u16,
-        _y: u16,
-        _raw: (u16, u16),
-    ) -> Option<AbsoluteMouse> {
+    /// Absolute mouse mode: the tablet's position. Nothing moves until its driver runs.
+    pub fn mouse_update_abs(&mut self, x: u16, y: u16, _raw: (u16, u16)) -> Option<AbsoluteMouse> {
+        if let Some(tablet) = self.tablet_in_use() {
+            tablet.move_to(x, y, video::WIDTH as u16, video::HEIGHT as u16);
+        }
         None
     }
 
@@ -1165,6 +1182,9 @@ impl Bus<Address, Byte> for NextStationBus {
         self.hc_irq = false;
         self.hc_count = 0xFFFF;
         self.scc = Scc::new(3_686_400);
+        if let Some(tablet) = self.tablet.as_mut() {
+            *tablet = Tablet::default();
+        }
         self.kms = Kms::new();
         self.enet.reset();
         self.enet_tx.clear();
@@ -1213,6 +1233,16 @@ impl Tickable for NextStationBus {
         }
 
         self.scc.tick(ticks, BUS_FREQUENCY);
+        if let Some(tablet) = self.tablet.as_mut() {
+            for val in self.scc.take_tx(SccCh::B) {
+                tablet.receive(val);
+            }
+            // A byte goes only to an idle receiver, so none is lost or overruns the guest
+            let ready = self.scc.rx_idle(SccCh::B);
+            if let Some(val) = tablet.tick(ticks, BUS_FREQUENCY, ready) {
+                self.scc.push_rx(SccCh::B, &[val]);
+            }
+        }
         self.scsi.tick(ticks, ctx)?;
         self.fdc.tick(ticks);
         self.scsi_dma();

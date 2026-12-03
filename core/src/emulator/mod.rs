@@ -83,6 +83,17 @@ impl fmt::Display for MouseMode {
     }
 }
 
+impl MouseMode {
+    /// The name of the mode on this model: on a NeXT, absolute is a serial tablet
+    pub fn label(self, model: MacModel) -> String {
+        if self == Self::Absolute && model.is_next() {
+            "Absolute (tablet emulation)".to_string()
+        } else {
+            self.to_string()
+        }
+    }
+}
+
 /// A target on the bus of the machine, or else on the CPU
 macro_rules! machine_target {
     ($cpu:ident, $get:ident, bus . $($rest:tt)*) => { $cpu.bus.$get().$($rest)* };
@@ -435,6 +446,8 @@ pub struct MachineConfig<'a> {
     pub fpu_enabled: bool,
     /// The network of the NAT gateway
     pub nat: crate::devices::NatConfig,
+    /// A serial tablet on a NeXT's port B, for the absolute mouse mode
+    pub next_tablet: bool,
 }
 
 impl<'a> MachineConfig<'a> {
@@ -449,6 +462,7 @@ impl<'a> MachineConfig<'a> {
             pmmu_enabled: false,
             fpu_enabled: false,
             nat: crate::devices::NatConfig::default(),
+            next_tablet: false,
         }
     }
 }

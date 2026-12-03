@@ -1001,8 +1001,17 @@ impl SnowGui {
                     ui.separator();
                     ui.menu_button("Mouse emulation", |ui| {
                         let current = self.emu.mouse_mode();
+                        let model = self.emu.get_model();
+                        // A NeXT's absolute mode is the tablet
+                        let next = model.is_some_and(|m| m.is_next());
+                        let absolute_possible = !next || self.emu.next_tablet();
                         for mode in MouseMode::iter() {
-                            if ui.radio(current == mode, mode.to_string()).clicked() {
+                            let label = model.map_or_else(|| mode.to_string(), |m| mode.label(m));
+                            let enabled = mode != MouseMode::Absolute || absolute_possible;
+                            if ui
+                                .add_enabled(enabled, egui::RadioButton::new(current == mode, label))
+                                .clicked()
+                            {
                                 self.emu.set_mouse_mode(mode);
                             }
                         }
@@ -1115,7 +1124,13 @@ impl SnowGui {
                         ui.set_min_width(Self::SUBMENU_WIDTH);
                         ui.checkbox(&mut self.workspace.terminal_open[1], "Terminal");
                         ui.separator();
-                        self.draw_serial_bridge_menu(ui, SccCh::B);
+                        // The NeXT's tablet holds port B
+                        let tablet = self.emu.next_tablet();
+                        ui.add_enabled_ui(!tablet, |ui| {
+                            self.draw_serial_bridge_menu(ui, SccCh::B);
+                        })
+                        .response
+                        .on_disabled_hover_text("The tablet is attached to this port");
                     },
                 );
             });

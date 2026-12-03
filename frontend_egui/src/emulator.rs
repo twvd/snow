@@ -158,6 +158,9 @@ pub struct EmulatorInitArgs {
 
     /// A user-mode PFLUSH flushes the ATCs (68040)
     pub vm_pflush_workaround: bool,
+
+    /// A serial tablet on a NeXT's port B, which the absolute mouse mode drives
+    pub next_tablet: bool,
 }
 
 impl Default for EmulatorInitArgs {
@@ -174,6 +177,7 @@ impl Default for EmulatorInitArgs {
             overclock: Default::default(),
             cache_flush_workaround: Default::default(),
             vm_pflush_workaround: Default::default(),
+            next_tablet: true,
         }
     }
 }
@@ -217,6 +221,8 @@ pub struct EmulatorState {
     peripheral_debug: DebuggableProperties,
     scc_tx: [VecDeque<u8>; 2],
     mouse_mode: MouseMode,
+    /// A NeXT's serial port B has the tablet
+    next_tablet: bool,
     /// The list of buses, as the emulator last sent it
     buses: Arc<Vec<Bus>>,
     /// The status last received of the device in each slot, by the ids of its bus and slot
@@ -311,6 +317,7 @@ impl EmulatorState {
             args.mouse_mode
         };
         self.mouse_mode = mouse_mode;
+        self.next_tablet = model.is_next() && args.next_tablet;
 
         let machine = MachineConfig {
             model,
@@ -321,6 +328,7 @@ impl EmulatorState {
             pmmu_enabled: args.pmmu_enabled,
             fpu_enabled: args.fpu_enabled,
             nat,
+            next_tablet: args.next_tablet,
         };
         let (mut emulator, displays, refused) = Emulator::new(&machine, devices)?;
 
@@ -1588,6 +1596,11 @@ impl EmulatorState {
 
     pub fn mouse_mode(&self) -> MouseMode {
         self.mouse_mode
+    }
+
+    /// Whether the running machine is a NeXT with the tablet on port B
+    pub fn next_tablet(&self) -> bool {
+        self.next_tablet
     }
 
     pub fn set_mouse_mode(&mut self, mode: MouseMode) {

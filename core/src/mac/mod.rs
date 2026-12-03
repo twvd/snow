@@ -481,6 +481,11 @@ impl MacModel {
         }
     }
 
+    /// Whether this is one of the NeXT models
+    pub fn is_next(self) -> bool {
+        matches!(self, Self::NeXTstation)
+    }
+
     /// Whether this model has a device of a device model on its logic board
     pub fn has_built_in(self, model: DeviceModel) -> bool {
         self.built_in().iter().any(|(_, m)| *m == model)
