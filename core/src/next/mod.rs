@@ -2,4 +2,5 @@
 
 pub mod bus;
 pub mod dma;
+pub mod rtc;
 pub mod video;

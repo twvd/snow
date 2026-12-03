@@ -21,6 +21,7 @@ use crate::mac::scc::Scc;
 use crate::mac::scsi::esp::Esp;
 use crate::mac::{AbsoluteMouse, MacModel};
 use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, Dma};
+use crate::next::rtc::{Rtc, SCR2_RTDATA};
 use crate::next::video::{NextMonoVideo, VRAM_SIZE};
 use crate::renderer::AudioProvider;
 use crate::tickable::{Tickable, Ticks};
@@ -76,6 +77,7 @@ pub struct NextStationBus {
     pub(crate) video: NextMonoVideo,
     pub(crate) scc: Scc,
     pub(crate) scsi: Esp,
+    rtc: Rtc,
     dma: Dma,
 
     scr2: u32,
@@ -156,6 +158,7 @@ impl NextStationBus {
             video: NextMonoVideo::default(),
             scc: Scc::new(3_686_400),
             scsi: Esp::new(false),
+            rtc: Rtc::new(),
             dma: Dma::default(),
             scr2: 0,
             int_mask: 0,
@@ -384,6 +387,14 @@ impl NextStationBus {
         s
     }
 
+    fn scr2_read(&self) -> u32 {
+        let mut v = self.scr2 & !SCR2_RTDATA;
+        if self.rtc.data_out() {
+            v |= SCR2_RTDATA;
+        }
+        v
+    }
+
     fn io_read_reg32(&self, off: u32) -> Option<u32> {
         Some(match off {
             0x00000..=0x001FF if off & 0xF == 0 => self.dma.ch[(off >> 4) as usize].csr,
@@ -392,7 +403,7 @@ impl NextStationBus {
             0x07000 => self.int_status(),
             0x07800 => self.int_mask,
             0x0C000 | 0x0C800 => SCR1,
-            0x0D000 => self.scr2,
+            0x0D000 => self.scr2_read(),
             0x0D800 => 0,
             _ => return None,
         })
@@ -427,7 +438,13 @@ impl NextStationBus {
             0x07000 => (),
             0x07800 => self.int_mask = merge(self.int_mask) | MASK_FORCED,
             0x0C000 | 0x0C800 | 0x0D800 => (),
-            0x0D000 => self.scr2 = merge(self.scr2),
+            0x0D000 => {
+                let old = self.scr2;
+                self.scr2 = merge(self.scr2);
+                if (old ^ self.scr2) & 0x0700 != 0 {
+                    self.rtc.write_scr2(self.scr2);
+                }
+            }
             _ => return false,
         }
         true
@@ -469,7 +486,9 @@ impl NextStationBus {
             0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize] = val,
             0x08000..=0x08007 => (),
             0x0F000..=0x0F00F => self.printer[(off & 0xF) as usize] = val,
-            0x10000..=0x10003 => self.video.brightness = val,
+            // Once powered off, the screen stays dark
+            0x10000..=0x10003 if !self.rtc.power_off => self.video.brightness = val,
+            0x10000..=0x10003 => (),
             0x12000..=0x1201F => self.mo[(off & 0x1F) as usize] = val,
             0x16000 => self.hc_latch = (self.hc_latch & 0xFF) | (u16::from(val) << 8),
             0x16001 => self.hc_latch = (self.hc_latch & 0xFF00) | u16::from(val),
@@ -576,9 +595,13 @@ impl NextStationBus {
 
     pub fn input_release_all(&mut self) {}
 
-    pub fn persist_pram(&mut self, _path: &Path) {}
+    pub fn persist_pram(&mut self, path: &Path) {
+        self.rtc.load_pram(path);
+    }
 
-    pub fn set_datetime(&mut self, _dt: chrono::NaiveDateTime) {}
+    pub fn set_datetime(&mut self, dt: chrono::NaiveDateTime) {
+        self.rtc.set_datetime(dt);
+    }
 
     fn compute_irq(&self) -> Option<u8> {
         let status = self.int_status();
@@ -659,6 +682,7 @@ impl Bus<Address, Byte> for NextStationBus {
         self.hc_enable = false;
         self.hc_irq = false;
         self.hc_count = 0xFFFF;
+        self.rtc.power_off = false;
         Ok(false)
     }
 }
@@ -667,6 +691,7 @@ impl Tickable for NextStationBus {
     fn tick(&mut self, ticks: Ticks, _: ()) -> Result<Ticks> {
         self.cycles += ticks;
         let now = self.usec();
+        self.rtc.emu_seconds = self.cycles / BUS_FREQUENCY;
 
         // Hardclock
         while self.hc_enable && self.hc_count > 0 {
@@ -678,6 +703,13 @@ impl Tickable for NextStationBus {
             self.hc_irq = true;
             self.hc_period_start = expiry;
             self.hc_count = self.hc_latch;
+        }
+
+        // Powered off by the RTC: the screen goes dark, so the user knows it is safe to quit
+        if self.rtc.power_off && self.video.brightness & 0x40 != 0 {
+            info!("NeXT: powered off, blanking the screen");
+            self.video.brightness = 0;
+            self.video.render()?;
         }
 
         // VBL
