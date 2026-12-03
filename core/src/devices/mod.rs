@@ -326,6 +326,8 @@ pub enum DeviceModel {
     UniDisk35,
     Apple525Drive,
     NextMonoVideo,
+    #[cfg(feature = "ethernet")]
+    NextEthernet,
     NextFloppyDrive,
 }
 
@@ -367,6 +369,8 @@ impl DeviceModel {
             Self::UniDisk35 => &pds_iie::unidisk::INFO,
             Self::Apple525Drive => &pds_iie::disk::INFO,
             Self::NextMonoVideo => &crate::next::video::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::NextEthernet => &crate::next::enet::INFO,
             Self::NextFloppyDrive => &crate::next::floppy::INFO,
         }
     }

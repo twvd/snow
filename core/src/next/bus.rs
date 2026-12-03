@@ -23,7 +23,10 @@ use crate::mac::scc::{Scc, SccCh};
 use crate::mac::scsi::esp::Esp;
 use crate::mac::sound::audiopath::{AudioPath, Panning};
 use crate::mac::{AbsoluteMouse, MacModel};
-use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, CSR_BUSEXC, Dma};
+use crate::next::dma::{
+    self, CH_ENETRX, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, CSR_BUSEXC, Dma,
+};
+use crate::next::enet::{self, Mb8795};
 use crate::next::floppy::Fdc82077;
 use crate::next::kms::Kms;
 use crate::next::rtc::{Rtc, SCR2_RTDATA};
@@ -57,6 +60,8 @@ const INT_SCC: u32 = 1 << 17;
 const INT_SCSI: u32 = 1 << 12;
 /// The 82077 ("phone" in NetBSD's table)
 const INT_FLOPPY: u32 = 1 << 7;
+const INT_ENETX: u32 = 1 << 10;
+const INT_ENETR: u32 = 1 << 9;
 const INT_VIDEO: u32 = 1 << 5;
 const INT_KBD: u32 = 1 << 3;
 const INT_POWER: u32 = 1 << 2;
@@ -72,13 +77,6 @@ const SCSICTL_INTENB: u8 = 0x20;
 const SCSICTL_DMAMOD: u8 = 0x10;
 const SCSICTL_FLUSH: u8 = 0x04;
 const SCSICTL_RESET: u8 = 0x02;
-
-/// The registers of the chips that this board does not emulate yet are only stored and read
-/// back, so that the ROM gets past them
-const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
-    // MB8795 Ethernet
-    0x06000..=0x0600F,
-];
 
 #[derive(Serialize, Deserialize)]
 pub struct NextStationBus {
@@ -114,12 +112,14 @@ pub struct NextStationBus {
     /// Event counter latch
     eventc: u32,
 
+    enet: Mb8795,
+    /// Bytes of a transmitted frame whose buffer had no end-of-packet flag
+    #[serde(default)]
+    enet_tx: Vec<u8>,
     #[serde(default)]
     fdc: Fdc82077,
     printer: [u8; 16],
     mo: [u8; 32],
-    /// The registers of the `STAND_INS`
-    stand_in: std::collections::BTreeMap<u32, u8>,
 
     /// CPU cycles
     cycles: Ticks,
@@ -171,7 +171,11 @@ fn mwf_byte(f: u32, old: u8, new: u8) -> u8 {
 }
 
 impl NextStationBus {
-    pub const BUILT_IN: &[(&str, DeviceModel)] = &[(built_in::VIDEO, DeviceModel::NextMonoVideo)];
+    pub const BUILT_IN: &[(&str, DeviceModel)] = &[
+        (built_in::VIDEO, DeviceModel::NextMonoVideo),
+        #[cfg(feature = "ethernet")]
+        (built_in::ETHERNET, DeviceModel::NextEthernet),
+    ];
 
     pub fn new(machine: &MachineConfig, _devices: &[DeviceConfig]) -> Self {
         let ram_size = machine
@@ -179,6 +183,26 @@ impl NextStationBus {
             .unwrap_or_else(|| machine.model.ram_size_default());
         let mut rom = machine.rom.to_vec();
         rom.resize(0x20000, 0xFF);
+        #[cfg(feature = "ethernet")]
+        let enet = {
+            use crate::devices::{FunctionConfig, built_in_config};
+            let mac = match built_in_config(_devices, built_in::ETHERNET) {
+                Some(DeviceConfig {
+                    function: FunctionConfig::Ethernet(e),
+                    ..
+                }) => e.mac,
+                _ => None,
+            };
+            // The station address is in the ROM, under a CRC the ROM checks: give the guest
+            // the adapter's address as Previous does (specs/ethernet.md 8)
+            let mac = mac.unwrap_or_else(|| rom[8..14].try_into().unwrap());
+            rom[8..14].copy_from_slice(&mac);
+            let crc = enet::crc32(&rom[0..22]);
+            rom[22..26].copy_from_slice(&crc.to_be_bytes());
+            Mb8795::new(crate::net::EthernetPort::new(mac))
+        };
+        #[cfg(not(feature = "ethernet"))]
+        let enet = Mb8795::new();
         let (bank_size, banks) = if ram_size > 32 << 20 {
             (ram_size / 4, 4)
         } else {
@@ -209,10 +233,11 @@ impl NextStationBus {
             hc_period_start: 0,
             hc_irq: false,
             eventc: 0,
+            enet,
+            enet_tx: vec![],
             fdc: Fdc82077::default(),
             printer: [0; 16],
             mo: [0; 32],
-            stand_in: Default::default(),
             cycles: 0,
             vbl_clock: 0,
             sound_clock: 0,
@@ -338,6 +363,11 @@ impl NextStationBus {
                 // No parity: the probe bit reads back 0
                 r &= !0x8000_0000;
             }
+            if reg == 13 {
+                // DATA bit 29: twisted-pair link, active low. None: software stays on thin
+                // wire, which is the live path here (specs/ethernet.md 7)
+                r |= 0x2000_0000;
+            }
             v = (v << 8) | ((r >> (8 * (3 - (a & 3)))) & 0xFF);
         }
         Some(v)
@@ -430,6 +460,12 @@ impl NextStationBus {
         if self.scsi.get_irq() && self.scsi_ctl & SCSICTL_INTENB != 0 {
             s |= INT_SCSI;
         }
+        if self.enet.tint() {
+            s |= INT_ENETX;
+        }
+        if self.enet.rint() {
+            s |= INT_ENETR;
+        }
         if self.dma.irq(CH_VIDEO) {
             s |= INT_VIDEO;
         }
@@ -518,6 +554,7 @@ impl NextStationBus {
 
     fn io_read_byte(&mut self, off: u32) -> Option<u8> {
         Some(match off {
+            0x06000..=0x0600F => self.enet.read((off & 0xF) as usize),
             0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize],
             0x08000..=0x08007 => 0,
             0x0E000..=0x0E00F => self.kms.read(off),
@@ -545,11 +582,6 @@ impl NextStationBus {
                 (self.eventc >> 24) as u8
             }
             0x1A001..=0x1A003 => (self.eventc >> (8 * (3 - (off & 3)))) as u8,
-            _ if STAND_INS.iter().any(|r| r.contains(&off)) => {
-                let v = self.stand_in.get(&off).copied().unwrap_or(0);
-                // MB8795 transmitter status: ready, as if a frame left at once
-                if off == 0x06000 { v | 0x80 } else { v }
-            }
             _ => {
                 warn!("NeXT: read of unknown I/O {:05X}", off);
                 return None;
@@ -559,6 +591,7 @@ impl NextStationBus {
 
     fn io_write_byte(&mut self, off: u32, val: u8) -> Option<()> {
         match off {
+            0x06000..=0x0600F => self.enet.write((off & 0xF) as usize, val),
             0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize] = val,
             0x08000..=0x08007 => (),
             0x0E000..=0x0E00F => self.kms.write(off, val),
@@ -605,9 +638,6 @@ impl NextStationBus {
                 self.scc.write(off & 3, val);
             }
             0x1A000..=0x1A003 => (),
-            _ if STAND_INS.iter().any(|r| r.contains(&off)) => {
-                self.stand_in.insert(off, val);
-            }
             _ => {
                 warn!("NeXT: write of unknown I/O {:05X} {:02X}", off, val);
                 return None;
@@ -871,6 +901,94 @@ impl NextStationBus {
         Ok(())
     }
 
+    /// BMAP DATA bits 31 and 28 clear: thin wire
+    fn enet_thin(&self) -> bool {
+        self.bmap[13] & 0x9000_0000 == 0
+    }
+
+    fn enet_dma(&mut self, ticks: Ticks) {
+        self.enet_tx_dma();
+        self.enet_rx_dma(ticks);
+    }
+
+    /// Receive: one frame per buffer, its end byte exact in SAVED_LIMIT, then RXSTAT OK
+    /// (specs/ethernet.md 6.2). A frame takes its wire time before the next one comes.
+    fn enet_rx_dma(&mut self, ticks: Ticks) {
+        let c = CH_ENETRX;
+        self.enet.rx_busy = self.enet.rx_busy.saturating_sub(ticks);
+        if self.enet.rx_busy > 0 || !self.dma.enabled(c) || !self.dma.dev_to_mem(c) {
+            return;
+        }
+        let Some(frame) = self.enet.next_frame(self.enet_thin()) else {
+            return;
+        };
+        self.enet.rx_busy = frame.len() as Ticks * enet::TICKS_PER_BYTE;
+        let mut start = self.dma.next(c);
+        let mut at = start;
+        let mut rest = &frame[..];
+        while !rest.is_empty() {
+            let limit = self.dma.limit(c);
+            let n = (limit.saturating_sub(at) as usize).min(rest.len());
+            if !self.dma_mem_write(at, &rest[..n]) {
+                self.dma_bus_error(c);
+                return;
+            }
+            at += n as u32;
+            rest = &rest[n..];
+            if !rest.is_empty() {
+                // The buffer is full before the end of the frame: chain, or overflow
+                self.dma.set_next(c, at);
+                if self.dma.ch[c].csr & dma::CSR_SUPDATE == 0 {
+                    self.dma.ch[c].csr &= !dma::CSR_ENABLE;
+                    self.dma.ch[c].csr |= dma::CSR_COMPLETE;
+                    self.enet.regs[enet::RXSTAT] |= enet::RXSTAT_OVERFLOW;
+                    return;
+                }
+                self.dma.buffer_end(c, start);
+                start = self.dma.next(c);
+                at = start;
+            }
+        }
+        self.dma.set_next(c, at);
+        self.dma.buffer_end(c, start);
+        self.enet.regs[enet::RXSTAT] |= enet::RXSTAT_OK;
+    }
+
+    /// Transmit: the frame ends 15 bytes before a LIMIT flagged with bit 31 (end of packet);
+    /// a buffer without the flag holds the start of a frame (specs/ethernet.md 5.2)
+    fn enet_tx_dma(&mut self) {
+        let c = CH_ENETTX;
+        if self.dma.enabled(c) {
+            let next = self.dma.next(c);
+            let eop = self.dma.limit(c) & 0x8000_0000 != 0;
+            let limit = self.dma.limit(c) & 0x7FFF_FFFF;
+            let end = if eop { limit.wrapping_sub(15) } else { limit }.max(next);
+            let mut data = vec![0; (end - next) as usize];
+            if !self.dma_mem_read(next, &mut data) {
+                self.dma_bus_error(c);
+                return;
+            }
+            self.enet_tx.extend_from_slice(&data);
+            if eop {
+                let frame = std::mem::take(&mut self.enet_tx);
+                let thin = self.enet_thin();
+                self.enet.transmit(frame, thin);
+            }
+            self.dma.set_next(c, end);
+            self.dma.ptr[c * 4 - 3] = self.dma.limit(c);
+            self.dma.ptr[c * 4 - 4] = next;
+            let ch = &mut self.dma.ch[c];
+            if ch.csr & dma::CSR_SUPDATE != 0 {
+                self.dma.ptr[c * 4] = self.dma.ptr[c * 4 + 2];
+                self.dma.ptr[c * 4 + 1] = self.dma.ptr[c * 4 + 3];
+                self.dma.ch[c].csr &= !dma::CSR_SUPDATE;
+            } else {
+                ch.csr &= !dma::CSR_ENABLE;
+            }
+            self.dma.ch[c].csr |= dma::CSR_COMPLETE;
+        }
+    }
+
     // --- Interface to the emulator ---
 
     pub fn after_deserialize(&mut self) {}
@@ -986,6 +1104,8 @@ impl BusOps for NextStationBus {
     fn device(&mut self, slot: &str) -> Option<&mut dyn DeviceOps> {
         match slot {
             built_in::VIDEO => Some(&mut self.video),
+            #[cfg(feature = "ethernet")]
+            built_in::ETHERNET => Some(&mut self.enet),
             _ => None,
         }
     }
@@ -1046,6 +1166,8 @@ impl Bus<Address, Byte> for NextStationBus {
         self.hc_count = 0xFFFF;
         self.scc = Scc::new(3_686_400);
         self.kms = Kms::new();
+        self.enet.reset();
+        self.enet_tx.clear();
         self.rtc.power_off = false;
         Ok(false)
     }
@@ -1095,6 +1217,7 @@ impl Tickable for NextStationBus {
         self.fdc.tick(ticks);
         self.scsi_dma();
         self.sound_tick(ticks)?;
+        self.enet_dma(ticks);
 
         if self.kms.nmi_reset_request {
             self.kms.nmi_reset_request = false;

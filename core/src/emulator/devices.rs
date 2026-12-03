@@ -960,6 +960,17 @@ mod tests {
             MacModel::Quadra700 | MacModel::Quadra800 => {
                 vec![crate::mac::ethernet::built_in::test_config()]
             }
+            #[cfg(feature = "ethernet")]
+            MacModel::NeXTstation => vec![DeviceConfig {
+                bus: bus_id::BUILT_IN.into(),
+                slot: built_in::ETHERNET.into(),
+                model: Some(DeviceModel::NextEthernet),
+                rom: None,
+                function: FunctionConfig::Ethernet(crate::devices::EthernetConfig {
+                    mac: Some([0x00, 0x00, 0x0F, 0x12, 0x34, 0x56]),
+                    link: crate::devices::EthernetLinkType::Down,
+                }),
+            }],
             _ => vec![],
         }
     }
