@@ -17,7 +17,7 @@ use crate::bus::{
 use crate::debuggable::Debuggable;
 use crate::devices::{BusOps, DeviceConfig, DeviceModel, DeviceOps, built_in, bus_id};
 use crate::emulator::comm::EmulatorSpeed;
-use crate::emulator::{MachineConfig, MouseMode};
+use crate::emulator::{EmuContext, MachineConfig, MouseMode};
 use crate::keymap::KeyEvent;
 use crate::mac::scc::{Scc, SccCh};
 use crate::mac::scsi::esp::Esp;
@@ -53,6 +53,7 @@ const INT_ENETR_DMA: u32 = 1 << 27;
 const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
 const INT_SCC: u32 = 1 << 17;
+const INT_SCSI: u32 = 1 << 12;
 const INT_VIDEO: u32 = 1 << 5;
 const INT_KBD: u32 = 1 << 3;
 const INT_POWER: u32 = 1 << 2;
@@ -63,13 +64,17 @@ const SOUND_RATE: Ticks = 44_100;
 const INT_SOFT1: u32 = 1 << 1;
 const INT_SOFT0: u32 = 1 << 0;
 
+/// SCSI control register bits
+const SCSICTL_INTENB: u8 = 0x20;
+const SCSICTL_DMAMOD: u8 = 0x10;
+const SCSICTL_FLUSH: u8 = 0x04;
+const SCSICTL_RESET: u8 = 0x02;
+
 /// The registers of the chips that this board does not emulate yet are only stored and read
 /// back, so that the ROM gets past them
 const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
     // MB8795 Ethernet
     0x06000..=0x0600F,
-    // NCR 53C90A SCSI, and the NeXT SCSI control and status
-    0x14000..=0x14021,
     // 82077 floppy
     0x14100..=0x1410F,
 ];
@@ -87,6 +92,8 @@ pub struct NextStationBus {
     pub(crate) video: NextMonoVideo,
     pub(crate) scc: Scc,
     pub(crate) scsi: Esp,
+    scsi_ctl: u8,
+    scsi_stat: u8,
     rtc: Rtc,
     kms: Kms,
     dma: Dma,
@@ -183,6 +190,8 @@ impl NextStationBus {
             video: NextMonoVideo::default(),
             scc: Scc::new(3_686_400),
             scsi: Esp::new(false),
+            scsi_ctl: 0,
+            scsi_stat: 0,
             rtc: Rtc::new(),
             kms: Kms::new(),
             dma: Dma::default(),
@@ -414,6 +423,9 @@ impl NextStationBus {
         if self.scc.get_irq() {
             s |= INT_SCC;
         }
+        if self.scsi.get_irq() && self.scsi_ctl & SCSICTL_INTENB != 0 {
+            s |= INT_SCSI;
+        }
         if self.dma.irq(CH_VIDEO) {
             s |= INT_VIDEO;
         }
@@ -505,6 +517,13 @@ impl NextStationBus {
             0x0F000..=0x0F00F => self.printer[(off & 0xF) as usize],
             0x10000..=0x10003 => self.video.brightness,
             0x12000..=0x1201F => self.mo[(off & 0x1F) as usize],
+            0x14000..=0x1400F => match off & 0xF {
+                9 | 0xA => 0,
+                0xC..=0xF => 1,
+                r => self.scsi.read(r << 4).unwrap_or(0),
+            },
+            0x14020 => self.scsi_ctl,
+            0x14021 => self.scsi_stat,
             0x16000 => (self.hc_current() >> 8) as u8,
             0x16001 => self.hc_current() as u8,
             0x16004 => {
@@ -540,6 +559,22 @@ impl NextStationBus {
             0x10000..=0x10003 if !self.rtc.power_off => self.video.brightness = val,
             0x10000..=0x10003 => (),
             0x12000..=0x1201F => self.mo[(off & 0x1F) as usize] = val,
+            0x14000..=0x1400F => match off & 0xF {
+                9..=0xA | 0xC..=0xF => (),
+                r => {
+                    self.scsi.write(r << 4, val);
+                }
+            },
+            0x14020 => {
+                if val & SCSICTL_RESET != 0 {
+                    self.scsi.reset();
+                }
+                if val & SCSICTL_FLUSH != 0 {
+                    self.scsi_flush();
+                }
+                self.scsi_ctl = val;
+            }
+            0x14021 => self.scsi_stat = val,
             0x16000 => self.hc_latch = (self.hc_latch & 0xFF) | (u16::from(val) << 8),
             0x16001 => self.hc_latch = (self.hc_latch & 0xFF00) | u16::from(val),
             0x16004 => {
@@ -590,6 +625,20 @@ impl NextStationBus {
 
     // --- DMA transfers ---
 
+    fn dma_mem_write(&mut self, addr: Address, data: &[u8]) -> bool {
+        for (a, &b) in (addr..).zip(data) {
+            match a >> 24 {
+                0x04..=0x07 => match self.ram_index(a) {
+                    Some(i) => self.ram[i] = b,
+                    None => return false,
+                },
+                0x0B => self.video.vram[a as usize & (VRAM_SIZE - 1)] = b,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn dma_mem_read(&self, addr: Address, data: &mut [u8]) -> bool {
         for (a, b) in (addr..).zip(data.iter_mut()) {
             *b = match a >> 24 {
@@ -613,6 +662,114 @@ impl NextStationBus {
         );
         self.dma.ch[c].csr &= !dma::CSR_ENABLE;
         self.dma.ch[c].csr |= CSR_BUSEXC | dma::CSR_COMPLETE;
+    }
+
+    /// Writes the buffered bytes of a dev->mem channel to memory
+    fn dma_drain_line(&mut self, c: usize) {
+        let next = self.dma.next(c);
+        let from = (next & 15) as usize;
+        let to = self.dma.ch[c].pos;
+        if to > from {
+            let data = self.dma.ch[c].buf[from..to].to_vec();
+            if !self.dma_mem_write(next, &data) {
+                self.dma_bus_error(c);
+                return;
+            }
+            self.dma.set_next(c, next + (to - from) as u32);
+        }
+        self.dma.ch[c].pos = 0;
+        if self.dma.next(c) >= self.dma.limit(c) {
+            self.dma.buffer_end(c, next);
+        }
+        self.dma.ch[c].pos = (self.dma.next(c) & 15) as usize;
+    }
+
+    fn scsi_dma(&mut self) {
+        let c = CH_SCSI;
+        if self.scsi_ctl & SCSICTL_DMAMOD == 0 {
+            return;
+        }
+        let mut n = 0;
+        while self.dma.enabled(c) && self.scsi.get_drq() && n < 4096 {
+            n += 1;
+            if self.dma.dev_to_mem(c) {
+                if self.dma.next(c) >= self.dma.limit(c) {
+                    self.dma.buffer_end(c, self.dma.next(c));
+                    continue;
+                }
+                let [b, _] = self.scsi.dack_read();
+                let ch = &mut self.dma.ch[c];
+                if ch.pos < (self.dma.ptr[c * 4] & 15) as usize {
+                    ch.pos = (self.dma.ptr[c * 4] & 15) as usize;
+                }
+                let line = self.dma.next(c) & !15;
+                let limit = self.dma.limit(c);
+                let ch = &mut self.dma.ch[c];
+                ch.buf[ch.pos] = b;
+                ch.pos += 1;
+                if ch.pos == 16 || line + ch.pos as u32 >= limit {
+                    self.dma_drain_line(c);
+                }
+            } else {
+                if self.dma.ch[c].pos >= self.dma.ch[c].end {
+                    let next = self.dma.next(c);
+                    let limit = self.dma.limit(c);
+                    if next >= limit {
+                        break;
+                    }
+                    let line_end = ((next & !15) + 16).min(limit);
+                    let cnt = (line_end - next) as usize;
+                    let mut data = [0u8; 16];
+                    if !self.dma_mem_read(next, &mut data[..cnt]) {
+                        self.dma_bus_error(c);
+                        break;
+                    }
+                    let ch = &mut self.dma.ch[c];
+                    ch.buf[..cnt].copy_from_slice(&data[..cnt]);
+                    ch.pos = 0;
+                    ch.end = cnt;
+                    self.dma.set_next(c, line_end);
+                    if line_end >= limit {
+                        self.dma.buffer_end(c, next);
+                    }
+                }
+                let ch = &mut self.dma.ch[c];
+                let b = ch.buf[ch.pos];
+                ch.pos += 1;
+                self.scsi.dack_write([b, 0]);
+            }
+        }
+    }
+
+    fn scsi_flush(&mut self) {
+        let c = CH_SCSI;
+        if !self.dma.enabled(c) || !self.dma.dev_to_mem(c) || self.dma.next(c) >= self.dma.limit(c)
+        {
+            return;
+        }
+        let next = self.dma.next(c);
+        let from = (next & 15) as usize;
+        let ch = &self.dma.ch[c];
+        let mut data = [0u8; 4];
+        for (i, d) in data.iter_mut().enumerate() {
+            if from + i < ch.pos {
+                *d = ch.buf[from + i];
+            }
+        }
+        if !self.dma_mem_write(next, &data) {
+            self.dma_bus_error(c);
+            return;
+        }
+        self.dma.set_next(c, next + 4);
+        if self.dma.ch[c].pos < from + 4 {
+            self.dma.ch[c].pos = from + 4;
+        }
+        if self.dma.next(c) >= self.dma.limit(c) {
+            self.dma.buffer_end(c, next);
+            self.dma.ch[c].pos = (self.dma.next(c) & 15) as usize;
+        } else if self.dma.ch[c].pos >= 16 {
+            self.dma.ch[c].pos = 0;
+        }
     }
 
     /// One sample frame from the sound out channel: 16-bit stereo, big-endian, or silence when
@@ -845,6 +1002,8 @@ impl Bus<Address, Byte> for NextStationBus {
         self.int_mask = 0;
         self.bmap = [0; 16];
         self.dma = Dma::default();
+        self.scsi.reset();
+        self.scsi_ctl = 0;
         self.hc_enable = false;
         self.hc_irq = false;
         self.hc_count = 0xFFFF;
@@ -865,6 +1024,19 @@ impl Bus<Address, Byte> for NextStationBus {
 
 impl Tickable for NextStationBus {
     fn tick(&mut self, ticks: Ticks, _: ()) -> Result<Ticks> {
+        struct Ctx {
+            speed: EmulatorSpeed,
+        }
+        impl EmuContext for Ctx {
+            fn speed(&self) -> EmulatorSpeed {
+                self.speed
+            }
+            fn bus_frequency(&self) -> Ticks {
+                BUS_FREQUENCY
+            }
+        }
+        let ctx = &Ctx { speed: self.speed };
+
         self.cycles += ticks;
         let now = self.usec();
         self.rtc.emu_seconds = self.cycles / BUS_FREQUENCY;
@@ -882,6 +1054,8 @@ impl Tickable for NextStationBus {
         }
 
         self.scc.tick(ticks, BUS_FREQUENCY);
+        self.scsi.tick(ticks, ctx)?;
+        self.scsi_dma();
         self.sound_tick(ticks)?;
 
         if self.kms.nmi_reset_request {
@@ -995,6 +1169,8 @@ impl InspectableBus<Address, Byte> for NextStationBus {
 
 impl Debuggable for NextStationBus {
     fn get_debug_properties(&self) -> crate::debuggable::DebuggableProperties {
-        vec![]
+        use crate::dbgprop_nest;
+        use crate::debuggable::*;
+        vec![dbgprop_nest!("SCSI controller (NCR 53C90A)", self.scsi)]
     }
 }
