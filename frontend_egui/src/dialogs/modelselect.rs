@@ -511,9 +511,14 @@ impl ModelSelectionDialog {
 
         // Validate checksum
         let rom_data = fs::read(path).map_err(|e| anyhow!("Invalid {}: {}", rom.label, e))?;
-        let digest = Sha256::digest(&rom_data);
-        let digest: String = digest.iter().map(|byte| format!("{:02x}", byte)).collect();
-        if rom.digests.contains(&digest.as_str()) {
+        let valid = if let Some(verify) = rom.verify {
+            verify(&rom_data)
+        } else {
+            let digest = Sha256::digest(&rom_data);
+            let digest: String = digest.iter().map(|byte| format!("{:02x}", byte)).collect();
+            rom.digests.contains(&digest.as_str())
+        };
+        if valid {
             Ok(true)
         } else {
             bail!("Invalid {}.", rom.label)
@@ -1805,6 +1810,22 @@ mod tests {
         // Any file that can be read, when the check is off
         assert!(check(rom, Some(&file), true).unwrap());
         assert!(check(rom, Some(&dir.join("none")), true).is_err());
+
+        // A ROM with its own check, which the digests don't replace
+        fn starts_with_lisa(data: &[u8]) -> bool {
+            data.starts_with(b"LISA")
+        }
+        let rom = RomInfo {
+            label: "Test ROM",
+            // Of "MAC"
+            digests: &["1f6368e6ecc0aa626f29ac4e81f7d034e5417d0bed2dca558ddc9be0ecd9d081"],
+            optional: false,
+            verify: Some(starts_with_lisa),
+        };
+        fs::write(&file, b"LISA").unwrap();
+        assert!(check(&rom, Some(&file), false).unwrap());
+        fs::write(&file, b"MAC").unwrap();
+        assert!(check(&rom, Some(&file), false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -406,6 +406,9 @@ pub struct RomInfo {
     pub digests: &'static [&'static str],
     /// The device works without the file
     pub optional: bool,
+    /// Checks the file instead of the digests, for a ROM that differs from one unit to the
+    /// next, such as one holding a serial number
+    pub verify: Option<fn(&[u8]) -> bool>,
 }
 
 impl ModelInfo {
