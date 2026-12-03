@@ -898,6 +898,12 @@ impl Scc {
         }
     }
 
+    /// Whether the receiver is on (WR3 Rx Enable) and the guest has read every byte
+    pub fn rx_idle(&self, ch: SccCh) -> bool {
+        let chi = ch.to_usize().unwrap();
+        self.ch[chi].rx_enable && self.ch[chi].rx_queue.is_empty()
+    }
+
     pub fn push_rx(&mut self, ch: SccCh, data: &[u8]) {
         let chi = ch.to_usize().unwrap();
         // For LocalTalk/SDLC mode, push as a complete frame, queued while
