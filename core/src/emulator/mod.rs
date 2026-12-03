@@ -460,6 +460,8 @@ pub struct MachineConfig<'a> {
     pub serial_number: Option<&'a str>,
     /// An X/Lisa PFG in the SCC socket of a Lisa, for MacWorks Plus II
     pub pfg_enabled: bool,
+    /// The boot device of a NeXT. None: the one its NVRAM names.
+    pub next_boot_device: Option<crate::next::rtc::NextBootDevice>,
     /// A serial tablet on a NeXT's port B, for the absolute mouse mode
     pub next_tablet: bool,
 }
@@ -478,6 +480,7 @@ impl<'a> MachineConfig<'a> {
             nat: crate::devices::NatConfig::default(),
             serial_number: None,
             pfg_enabled: false,
+            next_boot_device: None,
             next_tablet: false,
         }
     }
