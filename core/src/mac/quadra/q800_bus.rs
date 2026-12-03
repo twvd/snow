@@ -36,6 +36,7 @@ use crate::mac::nubus::Nubus;
 use crate::mac::quadra::dafb::Dafb;
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{Scc, SccCh};
+use crate::mac::scsi::bus::ScsiBus;
 use crate::mac::scsi::esp::{Esp, esp_check};
 use crate::mac::sound::v8_sonora::{V8Sound, V8Variant};
 use crate::mac::swim::Swim;
@@ -1019,6 +1020,16 @@ impl Quadra800Bus {
     /// Programmer's key pressed
     pub fn progkey(&mut self) {
         self.progkey_pressed.set();
+    }
+
+    /// The SCSI bus
+    pub(crate) fn scsi_mut(&mut self) -> Option<&mut ScsiBus> {
+        Some(self.scsi.bus_mut())
+    }
+
+    /// Finishes the SCSI command in flight, if any
+    pub(crate) fn scsi_settle(&mut self) {
+        self.scsi.settle();
     }
 
     /// The bus with this id, for the emulator's device code
