@@ -345,7 +345,6 @@ dispatch! {
     }
 
     immutable_calls {
-        fn scsi(&self) -> &ScsiBus { bus.scsi.bus() }
         fn model(&self) -> MacModel { bus.model() }
         fn cpu_has_pmmu(&self) -> bool { has_pmmu() }
         fn cpu_cycles(&self) -> Ticks { cycles }
@@ -364,8 +363,8 @@ dispatch! {
     }
 
     mutable_calls {
-        fn scsi_mut(&mut self) -> &mut ScsiBus { bus.scsi.bus_mut() }
-        fn scsi_settle(&mut self) -> () { bus.scsi.settle() }
+        fn scsi_mut(&mut self) -> Option<&mut ScsiBus> { bus.scsi_mut() }
+        fn scsi_settle(&mut self) -> () { bus.scsi_settle() }
         fn set_speed(&mut self, speed: EmulatorSpeed) -> () { bus.set_speed(speed) }
         fn set_overclock(&mut self, bus_frequency: Option<u64>) -> () { bus.set_overclock(bus_frequency) }
         fn set_audio_provider(&mut self, provider: &mut dyn AudioProvider) -> Result<()> { bus.set_audio_provider(provider) }
@@ -830,9 +829,8 @@ impl Emulator {
         for (id, target) in self
             .config
             .scsi_mut()
-            .targets
-            .iter_mut()
-            .enumerate()
+            .into_iter()
+            .flat_map(|scsi| scsi.targets.iter_mut().enumerate())
             .filter_map(|(i, t)| t.as_mut().map(|t| (i, t)))
         {
             match target.take_event() {
@@ -1737,7 +1735,9 @@ impl Tickable for Emulator {
                         self.config.cpu_enable_systrap_history(v);
                     }
                     EmulatorCommand::SetSharedDir(path) => {
-                        self.config.scsi_mut().set_shared_dir(path);
+                        if let Some(scsi) = self.config.scsi_mut() {
+                            scsi.set_shared_dir(path);
+                        }
                     }
                     EmulatorCommand::SetDefaultPrintDir(dir) => {
                         self.set_default_print_dir(dir);

@@ -72,7 +72,7 @@ const END_OF_CHUNK: &[u8] = b"EOFC";
 /// or what a SCSI target saves of itself, as a printer its page
 fn saved_image<'a>(config: &'a mut EmulatorConfig, bus: &str, slot: &str) -> Option<&'a [u8]> {
     if bus == bus_id::SCSI {
-        let target = config.scsi_mut().targets[slot.parse::<usize>().ok()?].as_deref_mut()?;
+        let target = config.scsi_mut()?.targets[slot.parse::<usize>().ok()?].as_deref_mut()?;
         let own = target.savestate_img_len().is_some();
         if own {
             target.savestate_img_data()
@@ -126,7 +126,7 @@ fn restore_image(
         .parse::<usize>()
         .ok()
         .filter(|_| bus == bus_id::SCSI)
-        .and_then(|id| config.scsi_mut().targets[id].as_mut())
+        .and_then(|id| config.scsi_mut()?.targets[id].as_mut())
         .context("Only a SCSI target saves an image of its own")?;
     target.after_deserialize(filename)
 }

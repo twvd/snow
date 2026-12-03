@@ -19,6 +19,7 @@ use crate::keymap::KeyEvent;
 use crate::mac::adb::{AdbEvent, AdbKeyboard, AdbMouse};
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
+use crate::mac::scsi::bus::ScsiBus;
 use crate::mac::scsi::controller::ScsiController;
 use crate::mac::sound::asc::Asc;
 use crate::mac::swim::Swim;
@@ -624,6 +625,16 @@ impl MacPortableBus {
     /// Programmer's key pressed
     pub fn progkey(&mut self) {
         self.progkey_pressed.set();
+    }
+
+    /// The SCSI bus
+    pub(crate) fn scsi_mut(&mut self) -> Option<&mut ScsiBus> {
+        Some(self.scsi.bus_mut())
+    }
+
+    /// Finishes the SCSI command in flight, if any
+    pub(crate) fn scsi_settle(&mut self) {
+        self.scsi.settle();
     }
 
     /// The bus with this id, for the emulator's device code
