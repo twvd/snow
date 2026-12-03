@@ -70,6 +70,21 @@ pub struct Kms {
     mouse_dirty: bool,
     /// Buttons as last sent
     mouse_buttons_sent: u8,
+    /// Sound out enabled (command 0x0F etc.)
+    pub sound_out: bool,
+    /// Sound out takes 22.05 kHz samples and doubles them (command bit 4); bit 5 doubles by
+    /// zero-fill instead of repetition
+    pub sound_double: bool,
+    pub sound_zero_fill: bool,
+    /// Speaker and headphones muted (0xC4 bit 4)
+    pub mute: bool,
+    /// Attenuation in 2 dB steps, 0 = loudest, 43 and up = silent
+    pub atten_l: u8,
+    pub atten_r: u8,
+    /// Volume shift register of the monitor: bits shifted, and the word
+    vol_bits: u8,
+    vol_word: u16,
+    vol_clk: bool,
 }
 
 /// Mac ADB key code to NeXT key code (0 = none)
@@ -263,6 +278,7 @@ impl Kms {
             0xFF => {
                 self.queue.clear();
                 self.poll_mask = 0;
+                self.sound_out = false;
             }
             0xC6 => self.poll_mask = data,
             0xC5 => {
@@ -281,9 +297,66 @@ impl Kms {
                 };
                 self.queue_event(ev);
             }
+            0xC4 => {
+                trace!(target: "nextvol", "C4 {:08X}", data);
+                self.volume_control((data >> 24) as u8);
+            }
             0xC7 | 0xC2 => (),
+            _ if cmd & 0xC7 == 0x07 => {
+                self.sound_out = cmd & 0x08 != 0;
+                self.sound_double = cmd & 0x10 != 0;
+                self.sound_zero_fill = cmd & 0x20 != 0;
+                debug!(
+                    "KMS sound out {:02X}: on {} double {} mute {} atten {} {} (word {:03X} bits {})",
+                    cmd,
+                    self.sound_out,
+                    self.sound_double,
+                    self.mute,
+                    self.atten_l,
+                    self.atten_r,
+                    self.vol_word,
+                    self.vol_bits
+                );
+                if !self.sound_out {
+                    self.regs[0] &= !0x60;
+                }
+            }
             _ if cmd & 0xC7 == 0x03 => (),
             _ => debug!("KMS: unknown command {:02X} {:08X}", cmd, data),
+        }
+    }
+
+    /// Command 0xC4: mute, de-emphasis, and the volume shift register (VCLK bit 2, VDATA bit
+    /// 1, VSTROBE bit 0; 11-bit words 111 R L att5-0, MSB first, shifted on VCLK rising)
+    fn volume_control(&mut self, ctl: u8) {
+        self.mute = ctl & 0x10 != 0;
+        let clk = ctl & 0x04 != 0;
+        if clk && !self.vol_clk {
+            self.vol_word = ((self.vol_word << 1) | u16::from(ctl & 0x02 != 0)) & 0x7FF;
+            self.vol_bits = self.vol_bits.saturating_add(1);
+        }
+        self.vol_clk = clk;
+        if ctl & 0x01 != 0 {
+            if self.vol_bits == 11 && self.vol_word >> 8 == 0b111 {
+                let att = ((self.vol_word & 0x3F) as u8).min(43);
+                if self.vol_word & 0x80 != 0 {
+                    self.atten_r = att;
+                }
+                if self.vol_word & 0x40 != 0 {
+                    self.atten_l = att;
+                }
+            }
+            self.vol_bits = 0;
+        }
+    }
+
+    /// Gain of a channel, from its attenuation and the mute
+    pub fn gain(&self, right: bool) -> f32 {
+        let att = if right { self.atten_r } else { self.atten_l };
+        if self.mute || att >= 43 {
+            0.0
+        } else {
+            10f32.powf(-(2.0 * f32::from(att)) / 20.0)
         }
     }
 

@@ -19,12 +19,13 @@ use crate::emulator::{MachineConfig, MouseMode};
 use crate::keymap::KeyEvent;
 use crate::mac::scc::Scc;
 use crate::mac::scsi::esp::Esp;
+use crate::mac::sound::audiopath::{AudioPath, Panning};
 use crate::mac::{AbsoluteMouse, MacModel};
-use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, Dma};
+use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, CSR_BUSEXC, Dma};
 use crate::next::kms::Kms;
 use crate::next::rtc::{Rtc, SCR2_RTDATA};
 use crate::next::video::{NextMonoVideo, VRAM_SIZE};
-use crate::renderer::AudioProvider;
+use crate::renderer::{AUDIO_BUFFER_SAMPLES, AUDIO_CHANNELS, AudioProvider, null_audio_sink};
 use crate::tickable::{Tickable, Ticks};
 use crate::types::Byte;
 
@@ -51,6 +52,8 @@ const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
 const INT_VIDEO: u32 = 1 << 5;
 const INT_KBD: u32 = 1 << 3;
+/// Sound out sample rate
+const SOUND_RATE: Ticks = 44_100;
 const INT_SOFT1: u32 = 1 << 1;
 const INT_SOFT0: u32 = 1 << 0;
 
@@ -106,6 +109,15 @@ pub struct NextStationBus {
     /// CPU cycles
     cycles: Ticks,
     vbl_clock: Ticks,
+    sound_clock: Ticks,
+    /// Sound out to the host
+    #[serde(default)]
+    audio: AudioPath,
+    /// Last sample frame read, for the 22 kHz doubling
+    #[serde(default)]
+    sound_last: (i16, i16),
+    #[serde(default)]
+    sound_phase: bool,
 
     pub(crate) speed: EmulatorSpeed,
     #[serde(skip, default = "Instant::now")]
@@ -181,6 +193,10 @@ impl NextStationBus {
             stand_in: Default::default(),
             cycles: 0,
             vbl_clock: 0,
+            sound_clock: 0,
+            audio: AudioPath::default(),
+            sound_last: (0, 0),
+            sound_phase: false,
             speed: EmulatorSpeed::Accurate,
             vblank_time: Instant::now(),
             speed_time: Instant::now(),
@@ -550,6 +566,97 @@ impl NextStationBus {
         bus_access_long(acc, 2, self, Self::io_read, Self::io_write)
     }
 
+    // --- DMA transfers ---
+
+    fn dma_mem_read(&self, addr: Address, data: &mut [u8]) -> bool {
+        for (a, b) in (addr..).zip(data.iter_mut()) {
+            *b = match a >> 24 {
+                0x04..=0x07 => match self.ram_index(a) {
+                    Some(i) => self.ram[i],
+                    None => return false,
+                },
+                0x0B => self.video.vram[a as usize & (VRAM_SIZE - 1)],
+                0x00 | 0x01 => self.rom[a as usize & 0x1FFFF],
+                _ => return false,
+            };
+        }
+        true
+    }
+
+    fn dma_bus_error(&mut self, c: usize) {
+        warn!(
+            "NeXT DMA: bus error on channel {:02X} at {:08X}",
+            c,
+            self.dma.next(c)
+        );
+        self.dma.ch[c].csr &= !dma::CSR_ENABLE;
+        self.dma.ch[c].csr |= CSR_BUSEXC | dma::CSR_COMPLETE;
+    }
+
+    /// One sample frame from the sound out channel: 16-bit stereo, big-endian, or silence when
+    /// the channel has nothing
+    fn sound_fetch(&mut self) -> (i16, i16) {
+        let c = CH_SOUNDOUT;
+        if !self.dma.enabled(c) {
+            return (0, 0);
+        }
+        let next = self.dma.next(c);
+        let limit = self.dma.limit(c);
+        if next >= limit {
+            self.dma.buffer_end(c, next);
+            return (0, 0);
+        }
+        let mut b = [0u8; 4];
+        if !self.dma_mem_read(next, &mut b) {
+            self.dma_bus_error(c);
+            return (0, 0);
+        }
+        self.dma.set_next(c, next + 4);
+        if next + 4 >= limit {
+            self.dma.buffer_end(c, next);
+        }
+        (
+            i16::from_be_bytes([b[0], b[1]]),
+            i16::from_be_bytes([b[2], b[3]]),
+        )
+    }
+
+    /// Sound out at 44.1 kHz: the KMS pulls samples from DMA while sound out is on, at
+    /// 22.05 kHz doubled in the doubling modes
+    fn sound_tick(&mut self, ticks: Ticks) -> Result<()> {
+        self.sound_clock += ticks * SOUND_RATE;
+        while self.sound_clock >= BUS_FREQUENCY {
+            self.sound_clock -= BUS_FREQUENCY;
+            let (l, r) = if !self.kms.sound_out {
+                (0, 0)
+            } else if self.kms.sound_double && self.sound_phase {
+                if self.kms.sound_zero_fill {
+                    (0, 0)
+                } else {
+                    self.sound_last
+                }
+            } else {
+                let frame = self.sound_fetch();
+                self.sound_last = frame;
+                frame
+            };
+            self.sound_phase = !self.sound_phase;
+            // Queued at real speed, where the audio queue paces the machine, as the Macs do; in
+            // Dynamic mode only while sound plays, as the compact Macs do
+            let queue = match self.speed {
+                EmulatorSpeed::Accurate => true,
+                EmulatorSpeed::Dynamic => self.kms.sound_out || !self.audio.is_silent(),
+                _ => false,
+            };
+            if queue {
+                let (gl, gr) = (self.kms.gain(false), self.kms.gain(true));
+                let samples = [(f32::from(l) * gl) as i16, (f32::from(r) * gr) as i16];
+                self.audio.push(samples, Panning::STEREO, 0.0)?;
+            }
+        }
+        Ok(())
+    }
+
     // --- Interface to the emulator ---
 
     pub fn after_deserialize(&mut self) {}
@@ -562,7 +669,15 @@ impl NextStationBus {
         self.effective_speed
     }
 
-    pub fn set_audio_provider(&mut self, _provider: &mut dyn AudioProvider) -> Result<()> {
+    pub fn set_audio_provider(&mut self, provider: &mut dyn AudioProvider) -> Result<()> {
+        let sink = provider
+            .create_stream(
+                SOUND_RATE as i32,
+                AUDIO_CHANNELS as u8,
+                AUDIO_BUFFER_SAMPLES as u16,
+            )
+            .unwrap_or_else(|_| null_audio_sink());
+        self.audio.set_sink(sink);
         Ok(())
     }
 
@@ -732,6 +847,8 @@ impl Tickable for NextStationBus {
             self.hc_period_start = expiry;
             self.hc_count = self.hc_latch;
         }
+
+        self.sound_tick(ticks)?;
 
         if self.kms.nmi_reset_request {
             self.kms.nmi_reset_request = false;
