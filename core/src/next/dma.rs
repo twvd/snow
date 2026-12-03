@@ -70,6 +70,13 @@ impl Dma {
         self.ch[c].csr & CSR_READ != 0
     }
 
+    /// Whether a mem->dev channel, stopped at the end of its buffer, still holds bytes of the
+    /// last line for the device
+    pub fn holds_bytes_for_device(&self, c: usize) -> bool {
+        let ch = &self.ch[c];
+        ch.csr & (CSR_READ | CSR_COMPLETE) == CSR_COMPLETE && ch.pos < ch.end
+    }
+
     pub fn write_csr(&mut self, c: usize, val: u32) {
         let ch = &mut self.ch[c];
         ch.csr = (ch.csr & !CSR_READ) | if val & CMD_SETREAD != 0 { CSR_READ } else { 0 };
@@ -128,5 +135,26 @@ impl Dma {
 
     pub fn irq(&self, c: usize) -> bool {
         self.ch[c].csr & CSR_COMPLETE != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_stopped_at_the_end_of_its_buffer_holds_the_last_line() {
+        let mut dma = Dma::default();
+        dma.write_csr(CH_SCSI, CMD_SETENABLE);
+        dma.ch[CH_SCSI].end = 16;
+        dma.buffer_end(CH_SCSI, 0);
+        assert!(!dma.enabled(CH_SCSI));
+        assert!(dma.holds_bytes_for_device(CH_SCSI));
+        dma.ch[CH_SCSI].pos = 16;
+        assert!(!dma.holds_bytes_for_device(CH_SCSI));
+        // The guest drops them with a reset
+        dma.ch[CH_SCSI].pos = 1;
+        dma.write_csr(CH_SCSI, CMD_RESET);
+        assert!(!dma.holds_bytes_for_device(CH_SCSI));
     }
 }
