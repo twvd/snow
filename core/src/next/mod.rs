@@ -8,3 +8,4 @@ pub mod kms;
 pub mod rtc;
 pub mod tablet;
 pub mod video;
+pub mod video_color;

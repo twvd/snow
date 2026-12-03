@@ -1095,6 +1095,7 @@ impl ModelSelectionDialog {
                     | MacModel::MacII
                     | MacModel::MacIIFDHD
                     | MacModel::NeXTstation
+                    | MacModel::NeXTstationColor
             )
     }
 

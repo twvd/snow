@@ -1438,7 +1438,7 @@ impl EmulatorState {
     /// Presses or releases the Power key of an ADB keyboard. That of a NeXT is released by the
     /// machine, a moment after it's pressed.
     pub fn update_power_key(&self, pressed: bool) {
-        if self.get_model() == Some(MacModel::NeXTstation) {
+        if self.get_model().is_some_and(MacModel::is_next) {
             if pressed {
                 self.cmdsender
                     .as_ref()
