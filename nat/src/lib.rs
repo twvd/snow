@@ -12,22 +12,26 @@
 //! The remote connectivity is implemented fully through userland (OS) sockets.
 //!
 //! Currently only supports TCP and UDP. The gateway also answers BOOTP and DHCP requests
-//! (dhcp.rs), and passes DNS queries sent to it on to the host's DNS server. Broadcasts and
-//! multicast stay on the emulated network, and the host's own addresses (127.0.0.0/8,
-//! 0.0.0.0/8) can't be reached through it. As an option, the other TCP and UDP traffic to the
-//! gateway's address goes to the host's 127.0.0.1.
+//! (dhcp.rs) and the BOOTPARAM "whoami" call (bootparam.rs), and passes DNS queries sent to
+//! it on to the host's DNS server. Broadcasts and multicast stay on the emulated network, and
+//! the host's own addresses (127.0.0.0/8, 0.0.0.0/8) can't be reached through it. As an
+//! option, the other TCP and UDP traffic to the gateway's address goes to the host's
+//! 127.0.0.1.
 //!
 //! The MacOS TCP/IP stack seems to struggle with ARP requests during already
 //! active TCP sessions which can stall connections and leave smoltcp in a
 //! 'neighbor discovery pending' state. To avoid this, we send unsolicited ARP
 //! replies to smoltcp regularly to keep the neighbor cache entry from being evicted.
 
+mod bootparam;
 mod dhcp;
 #[cfg(feature = "https_stripping")]
 mod https_stripping;
 
 #[cfg(feature = "mactcp_helpers")]
 mod mactcp_helpers;
+mod portmap;
+mod rpc;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -615,6 +619,19 @@ impl VirtualDevice {
         filtered
     }
 
+    /// Whether an IPv4 packet is for the gateway or a broadcast on the emulated network. The
+    /// Ethernet address tells a broadcast: the emulated system may have another netmask than
+    /// the gateway, and so another broadcast address.
+    fn is_local(&self, packet: &[u8]) -> bool {
+        let Ok(eth) = EthernetFrame::new_checked(packet) else {
+            return false;
+        };
+        let Ok(ip) = smoltcp::wire::Ipv4Packet::new_checked(eth.payload()) else {
+            return false;
+        };
+        eth.dst_addr().is_broadcast() || ip.dst_addr() == self.gateway_ip
+    }
+
     /// Check if a packet needs NAT (routed UDP or TCP SYN packet where destination IP != gateway IP)
     fn needs_nat(&self, packet: &[u8]) -> bool {
         use smoltcp::wire::{EthernetFrame, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
@@ -765,8 +782,11 @@ impl Device for VirtualDevice {
             return None;
         }
 
-        // BOOTP and DHCP requests are for the gateway's own server
-        if dhcp::is_request(&packet) {
+        // BOOTP and DHCP requests are for the gateway's own server, and so are calls to the
+        // portmapper on the emulated network
+        if dhcp::is_request(&packet)
+            || (rpc::udp_port(&packet) == Some(portmap::PORT) && self.is_local(&packet))
+        {
             self.intercepted_packets.push(packet);
             return None;
         }
@@ -1462,6 +1482,10 @@ impl NatEngine {
                         self.handle_dhcp(&packet);
                         continue;
                     }
+                    if udp_packet.dst_port() == portmap::PORT && self.device.is_local(&packet) {
+                        self.handle_portmap(&packet);
+                        continue;
+                    }
                     if let Err(e) = self.handle_outbound_udp(&ipv4_packet, &udp_packet) {
                         log::error!("Failed to handle outbound UDP: {}", e);
                     }
@@ -1535,6 +1559,18 @@ impl NatEngine {
         Ok(())
     }
 
+    /// Answer a call to the portmapper on the emulated network
+    fn handle_portmap(&self, packet: &[u8]) {
+        let name = dhcp::host_name(EthernetAddress::from_bytes(&packet[6..12]));
+        let (gateway_mac, gateway_ip) = (self.lease.gateway_mac, self.lease.gateway_ip);
+        let answer = rpc::udp_payload(packet)
+            .and_then(|call| portmap::answer(call, &name, gateway_ip))
+            .and_then(|reply| rpc::udp_answer(packet, gateway_mac, gateway_ip, &reply));
+        if let Some(answer) = answer {
+            self.send_to_emulator(answer);
+        }
+    }
+
     /// Answer a BOOTP or DHCP request, with the address of the adapter that asks
     fn handle_dhcp(&mut self, packet: &[u8]) {
         let Some(mac) = dhcp::client_hardware_address(packet) else {
@@ -1557,6 +1593,11 @@ impl NatEngine {
             return;
         };
         log::info!("DHCP: {} for {}", client_ip, mac);
+        self.send_to_emulator(buf);
+    }
+
+    /// Send a frame the gateway made itself to the emulated system
+    fn send_to_emulator(&self, buf: Vec<u8>) {
         let len = buf.len();
         match self.device.tx.try_send(buf) {
             GuestDelivery::Taken => {
@@ -2892,6 +2933,50 @@ mod tests {
                 udp.set_nonblocking(false).unwrap();
             }
         }
+    }
+
+    /// A NeXT given 192.168.1.2 by a gateway at 192.168.1.1/8 takes the class C netmask and
+    /// broadcasts to 192.168.1.255, not to the gateway's 192.255.255.255
+    #[test]
+    fn whoami_is_answered_whatever_the_guests_netmask() {
+        let mut call = rpc::tests::broadcast(portmap::PORT, &portmap::tests::whoami_call());
+        let mut ip = Ipv4Packet::new_unchecked(&mut call[14..]);
+        ip.set_src_addr(Ipv4Address::new(192, 168, 1, 2));
+        ip.set_dst_addr(Ipv4Address::new(192, 168, 1, 255));
+        ip.fill_checksum();
+        let mac = call[6..12].try_into().unwrap();
+
+        let (to_nat, from_guest) = crossbeam_channel::unbounded();
+        let guests = GuestTx::default();
+        let (from_nat, _guest) = attach(&guests, mac);
+        let mut engine = NatEngine::new(
+            from_guest,
+            guests,
+            GATEWAY_MAC,
+            [192, 168, 1, 1],
+            8,
+            Some("192.0.2.53".parse().unwrap()),
+            false,
+            #[cfg(feature = "https_stripping")]
+            StrippingOptions {
+                plain_fallback: true,
+                skip_local: true,
+            },
+        );
+        to_nat.send(call).unwrap();
+        for _ in 0..4 {
+            engine.process().unwrap();
+        }
+
+        assert!(engine.nat_table.is_empty());
+        let answers: Vec<Packet> = from_nat
+            .try_iter()
+            .filter(|f| portmap::PORT.to_be_bytes() == f[34..36])
+            .collect();
+        assert_eq!(answers.len(), 1);
+        let ip = Ipv4Packet::new_checked(&answers[0][14..]).unwrap();
+        assert_eq!(ip.src_addr(), Ipv4Address::new(192, 168, 1, 1));
+        assert_eq!(ip.dst_addr(), Ipv4Address::new(192, 168, 1, 2));
     }
 
     const OTHER_MAC: [u8; 6] = [0x08, 0x00, 0x07, 0xAB, 0xCD, 0xEF];
