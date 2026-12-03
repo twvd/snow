@@ -3,7 +3,9 @@ use crate::dialogs::confirm::ConfirmDialog;
 use crate::dialogs::diskimage::{DiskImageDialog, DiskImageDialogResult, lisa_disk_limit_checkbox};
 use crate::dialogs::diskoptions::DiskOptionsDialog;
 use crate::dialogs::filedialog::SnowFileDialog;
-use crate::dialogs::modelselect::{ModelSelectionDialog, ModelSelectionResult};
+use crate::dialogs::modelselect::{
+    ModelSelectionDialog, ModelSelectionResult, explain_no_absolute_mouse,
+};
 use crate::emulator::{EmulatorInitArgs, ScsiSlot};
 use crate::emulator::{EmulatorState, NOTIFIER_DISASSEMBLY, NOTIFIER_MEMORY, NOTIFIER_WATCHPOINTS};
 use crate::joystick::{JoyBinding, JoyBindings, JoyInput, Joystick, assign, default_bindings};
@@ -1107,16 +1109,17 @@ impl SnowGui {
                     ui.separator();
                     ui.menu_button("Mouse emulation", |ui| {
                         let current = self.emu.mouse_mode();
-                        let lisa = self.emu.get_model().is_some_and(MacModel::is_lisa);
+                        let model = self.emu.get_model();
+                        let next = model.is_some_and(|m| m.is_next());
+                        let lisa = model.is_some_and(MacModel::is_lisa);
+                        // A NeXT's absolute mode is the tablet
+                        let absolute_possible = !lisa && (!next || self.emu.next_tablet());
                         for mode in MouseMode::iter() {
-                            // The Lisa's mouse only reports motion
-                            let possible = !(lisa && mode == MouseMode::Absolute);
+                            let label = model.map_or_else(|| mode.to_string(), |m| mode.label(m));
+                            let enabled = mode != MouseMode::Absolute || absolute_possible;
                             if ui
-                                .add_enabled(
-                                    possible,
-                                    egui::RadioButton::new(current == mode, mode.to_string()),
-                                )
-                                .on_disabled_hover_text("The Lisa's mouse only reports motion")
+                                .add_enabled(enabled, egui::RadioButton::new(current == mode, label))
+                                .on_disabled_hover_text(explain_no_absolute_mouse(next))
                                 .clicked()
                             {
                                 self.emu.set_mouse_mode(mode);
@@ -1231,7 +1234,13 @@ impl SnowGui {
                         ui.set_min_width(Self::SUBMENU_WIDTH);
                         ui.checkbox(&mut self.workspace.terminal_open[1], "Terminal");
                         ui.separator();
-                        self.draw_serial_bridge_menu(ui, SccCh::B);
+                        // The NeXT's tablet holds port B
+                        let tablet = self.emu.next_tablet();
+                        ui.add_enabled_ui(!tablet, |ui| {
+                            self.draw_serial_bridge_menu(ui, SccCh::B);
+                        })
+                        .response
+                        .on_disabled_hover_text("The tablet is attached to this port");
                     },
                 );
             });

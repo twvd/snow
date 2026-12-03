@@ -173,6 +173,8 @@ pub struct EmulatorInitArgs {
     /// An X/Lisa PFG in the SCC socket (Lisa only)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pfg_enabled: bool,
+    /// A serial tablet on a NeXT's port B, which the absolute mouse mode drives
+    pub next_tablet: bool,
 }
 
 impl Default for EmulatorInitArgs {
@@ -191,6 +193,7 @@ impl Default for EmulatorInitArgs {
             vm_pflush_workaround: Default::default(),
             serial_number: None,
             pfg_enabled: false,
+            next_tablet: true,
         }
     }
 }
@@ -234,6 +237,8 @@ pub struct EmulatorState {
     peripheral_debug: DebuggableProperties,
     scc_tx: [VecDeque<u8>; 2],
     mouse_mode: MouseMode,
+    /// A NeXT's serial port B has the tablet
+    next_tablet: bool,
     /// The list of buses, as the emulator last sent it
     buses: Arc<Vec<Bus>>,
     /// The status last received of the device in each slot, by the ids of its bus and slot
@@ -314,6 +319,7 @@ impl EmulatorState {
         self.last_rom = rom.to_vec();
 
         // Initialize emulator
+        let detected = model.is_none();
         let model = if let Some(selected) = model {
             // Use the explicitly selected model
             selected
@@ -324,10 +330,14 @@ impl EmulatorState {
         let mouse_mode = if matches!(args.mouse_disabled, Some(true)) {
             // Deprecated mouse_disabled
             MouseMode::Disabled
+        } else if detected && model.is_next() && args.mouse_mode == MouseMode::Absolute {
+            // The default, which needs a driver on a NeXT
+            MouseMode::RelativeHw
         } else {
             args.mouse_mode
         };
         self.mouse_mode = mouse_mode;
+        self.next_tablet = model.is_next() && args.next_tablet;
 
         let machine = MachineConfig {
             model,
@@ -340,6 +350,7 @@ impl EmulatorState {
             nat,
             serial_number: args.serial_number.as_deref(),
             pfg_enabled: args.pfg_enabled,
+            next_tablet: args.next_tablet,
         };
         let (mut emulator, displays, refused) = Emulator::new(&machine, devices)?;
 
@@ -1702,6 +1713,11 @@ impl EmulatorState {
 
     pub fn mouse_mode(&self) -> MouseMode {
         self.mouse_mode
+    }
+
+    /// Whether the running machine is a NeXT with the tablet on port B
+    pub fn next_tablet(&self) -> bool {
+        self.next_tablet
     }
 
     pub fn set_mouse_mode(&mut self, mode: MouseMode) {
