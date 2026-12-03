@@ -330,7 +330,8 @@ impl FramebufferWidget {
             | MacModel::Quadra700
             | MacModel::LC475
             | MacModel::Quadra800
-            | MacModel::NeXTstation => {
+            | MacModel::NeXTstation
+            | MacModel::NeXTstationColor => {
                 vec![
                     ShaderConfig::builder(ShaderId::ImageAdjustment)
                         .enabled(false)

@@ -971,7 +971,10 @@ impl SnowGui {
                         self.emu.progkey();
                     }
                     // Only the NeXT has one yet; the Macs' ADB keyboards need their own support
-                    let has_power_key = self.emu.get_model() == Some(MacModel::NeXTstation);
+                    let has_power_key = matches!(
+                        self.emu.get_model(),
+                        Some(MacModel::NeXTstation | MacModel::NeXTstationColor)
+                    );
                     if ui
                         .add_enabled(has_power_key, egui::Button::new("Power key"))
                         .clicked()

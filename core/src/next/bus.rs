@@ -32,6 +32,7 @@ use crate::next::kms::Kms;
 use crate::next::rtc::{Rtc, SCR2_RTDATA};
 use crate::next::tablet::Tablet;
 use crate::next::video::{self, NextMonoVideo, VRAM_SIZE};
+use crate::next::video_color::{self, NextColorVideo};
 use crate::renderer::{AUDIO_BUFFER_SAMPLES, AUDIO_CHANNELS, AudioProvider, null_audio_sink};
 use crate::tickable::{Tickable, Ticks};
 use crate::types::Byte;
@@ -45,6 +46,10 @@ const VBL_PERIOD: Ticks = BUS_FREQUENCY * 100 / 6838;
 const MOUSE_LEAD: Ticks = BUS_FREQUENCY / 1000;
 
 const SCR1: u32 = 0x0001_1002;
+/// Machine type 3, NeXTstation Color (research notes 01, 3.1)
+const SCR1_COLOR: u32 = 0x0001_3002;
+/// Colour RAM banks: 8 MB windows (research notes 01, 5.1)
+const COLOR_BANK_SIZE: usize = 8 << 20;
 const SCR2_SOFTINT1: u32 = 1 << 24;
 const SCR2_SOFTINT2: u32 = 1 << 25;
 const SCR2_TIMER_IPL7: u32 = 1 << 15;
@@ -58,6 +63,8 @@ const INT_ENETR_DMA: u32 = 1 << 27;
 const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
 const INT_SCC: u32 = 1 << 17;
+/// The colour video's VBL, on the old "DISK" (ESDI) bit
+const INT_C16VIDEO: u32 = 1 << 13;
 const INT_SCSI: u32 = 1 << 12;
 /// The 82077 ("phone" in NetBSD's table)
 const INT_FLOPPY: u32 = 1 << 7;
@@ -90,6 +97,12 @@ pub struct NextStationBus {
     banks: usize,
 
     pub(crate) video: NextMonoVideo,
+    /// The colour video, on a NeXTstation Color
+    #[serde(default)]
+    pub(crate) cvideo: Option<Box<NextColorVideo>>,
+    /// "Warp 9C" DRAM and VRAM timing registers of the colour station, stored
+    #[serde(default)]
+    warp9c: [u8; 16],
     pub(crate) scc: Scc,
     /// The serial tablet on SCC channel B, the absolute pointer, if attached
     tablet: Option<Tablet>,
@@ -179,6 +192,11 @@ impl NextStationBus {
         #[cfg(feature = "ethernet")]
         (built_in::ETHERNET, DeviceModel::NextEthernet),
     ];
+    pub const BUILT_IN_COLOR: &[(&str, DeviceModel)] = &[
+        (built_in::VIDEO, DeviceModel::NextColorVideo),
+        #[cfg(feature = "ethernet")]
+        (built_in::ETHERNET, DeviceModel::NextEthernet),
+    ];
 
     pub fn new(machine: &MachineConfig, _devices: &[DeviceConfig]) -> Self {
         let ram_size = machine
@@ -186,6 +204,7 @@ impl NextStationBus {
             .unwrap_or_else(|| machine.model.ram_size_default());
         let mut rom = machine.rom.to_vec();
         rom.resize(0x20000, 0xFF);
+        let color = machine.model == MacModel::NeXTstationColor;
         #[cfg(feature = "ethernet")]
         let enet = {
             use crate::devices::{FunctionConfig, built_in_config};
@@ -206,7 +225,12 @@ impl NextStationBus {
         };
         #[cfg(not(feature = "ethernet"))]
         let enet = Mb8795::new();
-        let (bank_size, banks) = if ram_size > 32 << 20 {
+        let (bank_size, banks) = if color {
+            (
+                COLOR_BANK_SIZE,
+                ram_size.div_ceil(COLOR_BANK_SIZE).clamp(1, 4),
+            )
+        } else if ram_size > 32 << 20 {
             (ram_size / 4, 4)
         } else {
             (ram_size / 2, 2)
@@ -218,6 +242,8 @@ impl NextStationBus {
             bank_size,
             banks,
             video: NextMonoVideo::default(),
+            cvideo: color.then(Box::default),
+            warp9c: [0; 16],
             scc: Scc::new(3_686_400),
             tablet: machine.next_tablet.then(Tablet::default),
             scsi: Esp::new(false),
@@ -266,11 +292,37 @@ impl NextStationBus {
     // --- Memory ---
 
     fn ram_index(&self, addr: Address) -> Option<usize> {
+        if self.cvideo.is_some() {
+            // Four 8 MB windows from 0x04000000; above them, nothing
+            let bank = ((addr - 0x0400_0000) as usize) / COLOR_BANK_SIZE;
+            if bank >= self.banks {
+                return None;
+            }
+            let idx = bank * COLOR_BANK_SIZE + (addr as usize & (COLOR_BANK_SIZE - 1));
+            return (idx < self.ram.len()).then_some(idx);
+        }
         let bank = ((addr >> 24) & 3) as usize;
         if bank >= self.banks.max(2) || self.bank_size == 0 {
             return None;
         }
         Some(bank * self.bank_size + (addr as usize & (self.bank_size - 1)))
+    }
+
+    fn cvram_read(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let v = self.cvideo.as_ref()?;
+        let idx = addr as usize & (video_color::VRAM_SIZE - 1);
+        Some(
+            v.vram[idx..idx + len as usize]
+                .iter()
+                .fold(0, |v, &b| (v << 8) | u32::from(b)),
+        )
+    }
+
+    fn cvram_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        let v = self.cvideo.as_mut()?;
+        let idx = addr as usize & (video_color::VRAM_SIZE - 1);
+        v.vram[idx..idx + len as usize].copy_from_slice(&val.to_be_bytes()[4 - len as usize..]);
+        Some(())
     }
 
     fn ram_read(&mut self, addr: Address, len: u32) -> Option<u32> {
@@ -473,6 +525,9 @@ impl NextStationBus {
         if self.dma.irq(CH_VIDEO) {
             s |= INT_VIDEO;
         }
+        if self.cvideo.as_ref().is_some_and(|v| v.vbl_pending) {
+            s |= INT_C16VIDEO;
+        }
         if self.kms.irq_kbd() {
             s |= INT_KBD;
         }
@@ -506,6 +561,7 @@ impl NextStationBus {
             0x04200..=0x043FF => self.dma.ptr[((off - 0x4200) >> 2) as usize],
             0x07000 => self.int_status(),
             0x07800 => self.int_mask,
+            0x0C000 | 0x0C800 if self.cvideo.is_some() => SCR1_COLOR,
             0x0C000 | 0x0C800 => SCR1,
             0x0D000 => self.scr2_read(),
             0x0D800 => 0,
@@ -581,6 +637,11 @@ impl NextStationBus {
             }
             0x16002..=0x16007 => 0,
             0x18000..=0x18003 => self.scc.read(off & 3).unwrap_or(0),
+            0x18100..=0x18103 if self.cvideo.is_some() => {
+                self.cvideo.as_mut().unwrap().ramdac.read(off & 3)
+            }
+            0x18180 if self.cvideo.is_some() => self.cvideo.as_ref().unwrap().cmd,
+            0x18190..=0x1819F if self.cvideo.is_some() => self.warp9c[(off & 0xF) as usize],
             0x1A000 => {
                 self.eventc = (self.usec() & 0xFFFFF) as u32;
                 (self.eventc >> 24) as u8
@@ -641,6 +702,11 @@ impl NextStationBus {
             0x18000..=0x18003 => {
                 self.scc.write(off & 3, val);
             }
+            0x18100..=0x18103 if self.cvideo.is_some() => {
+                self.cvideo.as_mut().unwrap().ramdac.write(off & 3, val);
+            }
+            0x18180 if self.cvideo.is_some() => self.cvideo.as_mut().unwrap().write_cmd(val),
+            0x18190..=0x1819F if self.cvideo.is_some() => self.warp9c[(off & 0xF) as usize] = val,
             0x1A000..=0x1A003 => (),
             _ => {
                 warn!("NeXT: write of unknown I/O {:05X} {:02X}", off, val);
@@ -675,7 +741,11 @@ impl NextStationBus {
                     Some(i) => self.ram[i] = b,
                     None => return false,
                 },
-                0x0B => self.video.vram[a as usize & (VRAM_SIZE - 1)] = b,
+                0x0B if self.cvideo.is_none() => self.video.vram[a as usize & (VRAM_SIZE - 1)] = b,
+                0x2C if self.cvideo.is_some() => {
+                    self.cvideo.as_mut().unwrap().vram[a as usize & (video_color::VRAM_SIZE - 1)] =
+                        b;
+                }
                 _ => return false,
             }
         }
@@ -689,7 +759,10 @@ impl NextStationBus {
                     Some(i) => self.ram[i],
                     None => return false,
                 },
-                0x0B => self.video.vram[a as usize & (VRAM_SIZE - 1)],
+                0x0B if self.cvideo.is_none() => self.video.vram[a as usize & (VRAM_SIZE - 1)],
+                0x2C if self.cvideo.is_some() => {
+                    self.cvideo.as_ref().unwrap().vram[a as usize & (video_color::VRAM_SIZE - 1)]
+                }
                 0x00 | 0x01 => self.rom[a as usize & 0x1FFFF],
                 _ => return false,
             };
@@ -1120,7 +1193,10 @@ impl NextStationBus {
 impl BusOps for NextStationBus {
     fn device(&mut self, slot: &str) -> Option<&mut dyn DeviceOps> {
         match slot {
-            built_in::VIDEO => Some(&mut self.video),
+            built_in::VIDEO => match &mut self.cvideo {
+                Some(v) => Some(v.as_mut()),
+                None => Some(&mut self.video),
+            },
             #[cfg(feature = "ethernet")]
             built_in::ETHERNET => Some(&mut self.enet),
             _ => None,
@@ -1148,8 +1224,16 @@ impl Bus<Address, Byte> for NextStationBus {
                 bus_access_long(acc, 0, self, Self::bmap_read, Self::bmap_write)
             }
             0x04..=0x07 => bus_access_long(acc, 0, self, Self::ram_read, Self::ram_write),
-            0x0B => bus_access_long(acc, 0, self, Self::vram_read, Self::vram_write),
-            0x0C..=0x1F => bus_access_long(acc, 0, self, Self::mwf_read, Self::mwf_write),
+            // The colour station has no MWF windows (Previous)
+            0x0B if self.cvideo.is_none() => {
+                bus_access_long(acc, 0, self, Self::vram_read, Self::vram_write)
+            }
+            0x0C..=0x1F if self.cvideo.is_none() => {
+                bus_access_long(acc, 0, self, Self::mwf_read, Self::mwf_write)
+            }
+            0x2C if self.cvideo.is_some() => {
+                bus_access_long(acc, 0, self, Self::cvram_read, Self::cvram_write)
+            }
             _ => BusResponse::BusError,
         };
         if resp == BusResponse::BusError {
@@ -1189,6 +1273,11 @@ impl Bus<Address, Byte> for NextStationBus {
         self.enet.reset();
         self.enet_tx.clear();
         self.rtc.power_off = false;
+        if let Some(v) = &mut self.cvideo {
+            v.cmd = 0;
+            v.vbl_pending = false;
+            v.dark = false;
+        }
         Ok(false)
     }
 
@@ -1260,6 +1349,14 @@ impl Tickable for NextStationBus {
             self.video.brightness = 0;
             self.video.render()?;
         }
+        if let Some(v) = &mut self.cvideo
+            && self.rtc.power_off
+            && !v.dark
+        {
+            info!("NeXT: powered off, blanking the screen");
+            v.dark = true;
+            v.render()?;
+        }
 
         // The mouse event of this VBL, just before it (see kms.rs)
         if self.vbl_clock < VBL_PERIOD - MOUSE_LEAD
@@ -1275,7 +1372,12 @@ impl Tickable for NextStationBus {
             if self.dma.limit(CH_VIDEO) == 0xEA {
                 self.dma.ch[CH_VIDEO].csr |= dma::CSR_COMPLETE;
             }
-            if self.video.frame_wanted() {
+            if let Some(v) = &mut self.cvideo {
+                v.vbl();
+                if v.frame_wanted() {
+                    v.render()?;
+                }
+            } else if self.video.frame_wanted() {
                 self.video.render()?;
             }
             match self.speed {
@@ -1329,7 +1431,11 @@ impl InspectableBus<Address, Byte> for NextStationBus {
         match addr >> 24 {
             0x00 | 0x01 => Some(self.rom[addr as usize & 0x1FFFF]),
             0x04..=0x07 => self.ram_index(addr).map(|i| self.ram[i]),
-            0x0B => Some(self.video.vram[addr as usize & (VRAM_SIZE - 1)]),
+            0x0B if self.cvideo.is_none() => Some(self.video.vram[addr as usize & (VRAM_SIZE - 1)]),
+            0x2C => self
+                .cvideo
+                .as_ref()
+                .map(|v| v.vram[addr as usize & (video_color::VRAM_SIZE - 1)]),
             _ => None,
         }
     }
@@ -1341,8 +1447,13 @@ impl InspectableBus<Address, Byte> for NextStationBus {
                 self.ram[i] = val;
                 Some(())
             }
-            0x0B => {
+            0x0B if self.cvideo.is_none() => {
                 self.video.vram[addr as usize & (VRAM_SIZE - 1)] = val;
+                Some(())
+            }
+            0x2C => {
+                let v = self.cvideo.as_mut()?;
+                v.vram[addr as usize & (video_color::VRAM_SIZE - 1)] = val;
                 Some(())
             }
             _ => None,

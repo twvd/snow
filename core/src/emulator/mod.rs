@@ -654,7 +654,7 @@ impl Emulator {
                 let cpu = CpuM68040::new(MachineBus040::Quadra800(bus), FPU_M68040);
                 EmulatorConfig::Quadra800(Box::new(cpu))
             }
-            MacModel::NeXTstation => {
+            MacModel::NeXTstation | MacModel::NeXTstationColor => {
                 let bus = crate::next::bus::NextStationBus::new(machine, &devices);
                 let cpu = CpuM68040::new(MachineBus040::NeXTstation(bus), FPU_M68040);
                 EmulatorConfig::NeXTstation(Box::new(cpu))

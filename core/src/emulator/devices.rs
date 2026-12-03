@@ -961,7 +961,7 @@ mod tests {
                 vec![crate::mac::ethernet::built_in::test_config()]
             }
             #[cfg(feature = "ethernet")]
-            MacModel::NeXTstation => vec![DeviceConfig {
+            MacModel::NeXTstation | MacModel::NeXTstationColor => vec![DeviceConfig {
                 bus: bus_id::BUILT_IN.into(),
                 slot: built_in::ETHERNET.into(),
                 model: Some(DeviceModel::NextEthernet),
@@ -1691,7 +1691,9 @@ mod tests {
                 | MacModel::LCII
                 | MacModel::Quadra700 => (MacSuperDrive, 2),
                 MacModel::LCIII | MacModel::LC475 | MacModel::Quadra800 => (MacSuperDrive, 1),
-                MacModel::NeXTstation => (DeviceModel::NextFloppyDrive, 1),
+                MacModel::NeXTstation | MacModel::NeXTstationColor => {
+                    (DeviceModel::NextFloppyDrive, 1)
+                }
             };
             let mut emu = machine(model);
             assert_eq!(floppy_drives(&mut emu), vec![drive; count], "{model}");
@@ -2434,6 +2436,7 @@ mod tests {
             MacModel::Quadra700,
             MacModel::Quadra800,
             MacModel::NeXTstation,
+            MacModel::NeXTstationColor,
         ];
         for model in MacModel::iter() {
             let has_chain = model.buses().iter().any(|bus| bus.id == HD20);
