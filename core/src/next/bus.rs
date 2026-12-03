@@ -1,0 +1,723 @@
+//! Non-Turbo mono 68040 NeXTstation: the board
+//!
+//! Proof of concept: functionality first, no timing model.
+
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use log::*;
+use serde::{Deserialize, Serialize};
+
+use crate::bus::access::{Bus68040, BusAccess, BusResponse, bus_access_long};
+use crate::bus::{Address, Bus, InspectRun, InspectableBus, IrqSource, inspect_read_bytes};
+use crate::debuggable::Debuggable;
+use crate::devices::{BusOps, DeviceConfig, DeviceModel, DeviceOps, built_in, bus_id};
+use crate::emulator::comm::EmulatorSpeed;
+use crate::emulator::{MachineConfig, MouseMode};
+use crate::keymap::KeyEvent;
+use crate::mac::scc::Scc;
+use crate::mac::scsi::esp::Esp;
+use crate::mac::{AbsoluteMouse, MacModel};
+use crate::next::video::{NextMonoVideo, VRAM_SIZE};
+use crate::renderer::AudioProvider;
+use crate::tickable::{Tickable, Ticks};
+use crate::types::Byte;
+
+const BUS_FREQUENCY: Ticks = 25_000_000;
+const CYCLES_PER_US: Ticks = 25;
+/// 68.38 Hz
+const VBL_PERIOD: Ticks = BUS_FREQUENCY * 100 / 6838;
+
+const SCR1: u32 = 0x0001_1002;
+const SCR2_SOFTINT1: u32 = 1 << 24;
+const SCR2_SOFTINT2: u32 = 1 << 25;
+const SCR2_TIMER_IPL7: u32 = 1 << 15;
+/// Mask bits that read as always enabled (Previous, from hardware)
+const MASK_FORCED: u32 = 0x8002_7640;
+
+const INT_NMI: u32 = 1 << 31;
+const INT_TIMER: u32 = 1 << 29;
+const INT_SOFT1: u32 = 1 << 1;
+const INT_SOFT0: u32 = 1 << 0;
+
+/// The registers of the chips that this board does not emulate yet are only stored and read
+/// back, so that the ROM gets past them
+const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
+    // DMA channels: control and status, then the pointers
+    0x00000..=0x001FF,
+    0x04000..=0x043FF,
+    // MB8795 Ethernet
+    0x06000..=0x0600F,
+    // KMS: keyboard, mouse and sound
+    0x0E000..=0x0E00F,
+    // NCR 53C90A SCSI, and the NeXT SCSI control and status
+    0x14000..=0x14021,
+    // 82077 floppy
+    0x14100..=0x1410F,
+    // Z85C30 SCC, and its clock select
+    0x18000..=0x18007,
+];
+
+#[derive(Serialize, Deserialize)]
+pub struct NextStationBus {
+    model: MacModel,
+    rom: Vec<u8>,
+    pub(crate) ram: Vec<u8>,
+    bank_size: usize,
+    /// Banks fitted: 2 on a real station, 4 for the 64 MB "trick" (the ROM sizes all four)
+    #[serde(default)]
+    banks: usize,
+
+    pub(crate) video: NextMonoVideo,
+    pub(crate) scc: Scc,
+    pub(crate) scsi: Esp,
+
+    scr2: u32,
+    int_mask: u32,
+    bmap: [u32; 16],
+    memtiming: [u8; 5],
+
+    // Hardclock
+    hc_latch: u16,
+    hc_count: u16,
+    hc_enable: bool,
+    hc_period_start: Ticks,
+    hc_irq: bool,
+    /// Event counter latch
+    eventc: u32,
+
+    printer: [u8; 16],
+    mo: [u8; 32],
+    /// The registers of the `STAND_INS`
+    stand_in: std::collections::BTreeMap<u32, u8>,
+
+    /// CPU cycles
+    cycles: Ticks,
+    vbl_clock: Ticks,
+
+    pub(crate) speed: EmulatorSpeed,
+    #[serde(skip, default = "Instant::now")]
+    vblank_time: Instant,
+    #[serde(skip, default = "Instant::now")]
+    speed_time: Instant,
+    speed_cycles: Ticks,
+    effective_speed: f64,
+
+    mouse_mode: MouseMode,
+}
+
+/// Memory write function of a 2-bit pixel: old, new -> stored (0 white, 3 black)
+fn mwf(f: u32, old: u32, new: u32) -> u32 {
+    match f {
+        0 => (old * new + 1) / 3,
+        1 => (old + new).min(3),
+        2 => (old * (3 - new) + 1) / 3,
+        _ => old + new - (old * new + 1) / 3,
+    }
+}
+
+fn mwf_byte(f: u32, old: u8, new: u8) -> u8 {
+    let mut out = 0;
+    for px in 0..4 {
+        let sh = px * 2;
+        let o = u32::from(old >> sh) & 3;
+        let n = u32::from(new >> sh) & 3;
+        out |= (mwf(f, o, n) as u8) << sh;
+    }
+    out
+}
+
+impl NextStationBus {
+    pub const BUILT_IN: &[(&str, DeviceModel)] = &[(built_in::VIDEO, DeviceModel::NextMonoVideo)];
+
+    pub fn new(machine: &MachineConfig, _devices: &[DeviceConfig]) -> Self {
+        let ram_size = machine
+            .ram_size
+            .unwrap_or_else(|| machine.model.ram_size_default());
+        let mut rom = machine.rom.to_vec();
+        rom.resize(0x20000, 0xFF);
+        let (bank_size, banks) = if ram_size > 32 << 20 {
+            (ram_size / 4, 4)
+        } else {
+            (ram_size / 2, 2)
+        };
+        Self {
+            model: machine.model,
+            rom,
+            ram: vec![0; ram_size],
+            bank_size,
+            banks,
+            video: NextMonoVideo::default(),
+            scc: Scc::new(3_686_400),
+            scsi: Esp::new(false),
+            scr2: 0,
+            int_mask: 0,
+            bmap: [0; 16],
+            memtiming: [0; 5],
+            hc_latch: 0,
+            hc_count: 0xFFFF,
+            hc_enable: false,
+            hc_period_start: 0,
+            hc_irq: false,
+            eventc: 0,
+            printer: [0; 16],
+            mo: [0; 32],
+            stand_in: Default::default(),
+            cycles: 0,
+            vbl_clock: 0,
+            speed: EmulatorSpeed::Accurate,
+            vblank_time: Instant::now(),
+            speed_time: Instant::now(),
+            speed_cycles: 0,
+            effective_speed: 1.0,
+            mouse_mode: machine.mouse_mode,
+        }
+    }
+
+    fn usec(&self) -> Ticks {
+        self.cycles / CYCLES_PER_US
+    }
+
+    // --- Memory ---
+
+    fn ram_index(&self, addr: Address) -> Option<usize> {
+        let bank = ((addr >> 24) & 3) as usize;
+        if bank >= self.banks.max(2) || self.bank_size == 0 {
+            return None;
+        }
+        Some(bank * self.bank_size + (addr as usize & (self.bank_size - 1)))
+    }
+
+    fn ram_read(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let Some(idx) = self.ram_index(addr) else {
+            // Empty bank: the address
+            return Some(match len {
+                4 => addr,
+                2 => addr & 0xFFFF,
+                _ => addr & 0xFF,
+            });
+        };
+        Some(
+            self.ram[idx..idx + len as usize]
+                .iter()
+                .fold(0, |v, &b| (v << 8) | u32::from(b)),
+        )
+    }
+
+    fn ram_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        if let Some(idx) = self.ram_index(addr) {
+            self.ram[idx..idx + len as usize]
+                .copy_from_slice(&val.to_be_bytes()[4 - len as usize..]);
+        }
+        Some(())
+    }
+
+    fn rom_read(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let idx = addr as usize & 0x1FFFF;
+        Some(
+            self.rom[idx..idx + len as usize]
+                .iter()
+                .fold(0, |v, &b| (v << 8) | u32::from(b)),
+        )
+    }
+
+    fn ignore_write(&mut self, _addr: Address, _len: u32, _val: u32) -> Option<()> {
+        Some(())
+    }
+
+    fn vram_read(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let idx = addr as usize & (VRAM_SIZE - 1);
+        Some(
+            self.video.vram[idx..idx + len as usize]
+                .iter()
+                .fold(0, |v, &b| (v << 8) | u32::from(b)),
+        )
+    }
+
+    fn vram_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        let idx = addr as usize & (VRAM_SIZE - 1);
+        self.video.vram[idx..idx + len as usize]
+            .copy_from_slice(&val.to_be_bytes()[4 - len as usize..]);
+        Some(())
+    }
+
+    fn mwf_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
+        let f = if addr < 0x1000_0000 {
+            (addr >> 24) & 3
+        } else {
+            (addr >> 26) & 3
+        };
+        Some(if f == 0 { 0xFFFF_FFFF } else { 0 })
+    }
+
+    fn mwf_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        let bytes = val.to_be_bytes();
+        for i in 0..len {
+            let a = addr + i;
+            let new = bytes[(4 - len + i) as usize];
+            if a < 0x1000_0000 {
+                let f = (a >> 24) & 3;
+                let idx = a as usize & (VRAM_SIZE - 1);
+                self.video.vram[idx] = mwf_byte(f, self.video.vram[idx], new);
+            } else {
+                let f = (a >> 26) & 3;
+                if let Some(idx) = self.ram_index(0x0400_0000 + (a & 0x03FF_FFFF)) {
+                    self.ram[idx] = mwf_byte(f, self.ram[idx], new);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn bmap_read(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let mut v = 0;
+        for a in addr..addr + len {
+            let reg = ((a >> 2) & 0xF) as usize;
+            let mut r = if reg == 4 || reg == 5 {
+                0
+            } else {
+                self.bmap[reg]
+            };
+            if reg == 2 {
+                // No parity: the probe bit reads back 0
+                r &= !0x8000_0000;
+            }
+            v = (v << 8) | ((r >> (8 * (3 - (a & 3)))) & 0xFF);
+        }
+        Some(v)
+    }
+
+    fn bmap_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        for (i, a) in (addr..addr + len).enumerate() {
+            let reg = ((a >> 2) & 0xF) as usize;
+            let sh = 8 * (3 - (a & 3));
+            let b = (val >> (8 * (len - 1 - i as u32))) & 0xFF;
+            self.bmap[reg] = (self.bmap[reg] & !(0xFF << sh)) | (b << sh);
+        }
+        Some(())
+    }
+
+    // --- I/O ---
+
+    fn io_read(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let v = self.io_read_inner(addr, len);
+        trace!(target: "nextio", "R{} {:08X} = {:X?}", len, addr, v);
+        v
+    }
+
+    fn io_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        trace!(target: "nextio", "W{} {:08X} <- {:08X}", len, addr, val);
+        self.io_write_inner(addr, len, val)
+    }
+
+    fn io_read_inner(&mut self, addr: Address, len: u32) -> Option<u32> {
+        let off = addr & 0x1FFFF;
+        // 32-bit registers
+        if let Some(v) = self.io_read_reg32(off & !3) {
+            let sh = 8 * (4 - (off & 3) - len);
+            let mask = if len == 4 { !0 } else { (1 << (8 * len)) - 1 };
+            return Some((v >> sh) & mask);
+        }
+        (addr..addr + len).try_fold(0, |v, a| {
+            Some((v << 8) | u32::from(self.io_read_byte(a & 0x1FFFF)?))
+        })
+    }
+
+    fn io_write_inner(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+        let off = addr & 0x1FFFF;
+        if self.io_write_reg32(off, len, val) {
+            return Some(());
+        }
+        for (i, a) in (addr..addr + len).enumerate() {
+            let b = (val >> (8 * (len - 1 - i as u32))) as u8;
+            self.io_write_byte(a & 0x1FFFF, b)?;
+        }
+        Some(())
+    }
+
+    fn int_status(&self) -> u32 {
+        let mut s = 0;
+        if self.hc_irq {
+            s |= INT_TIMER;
+        }
+        if self.scr2 & SCR2_SOFTINT2 != 0 {
+            s |= INT_SOFT1;
+        }
+        if self.scr2 & SCR2_SOFTINT1 != 0 {
+            s |= INT_SOFT0;
+        }
+        s
+    }
+
+    fn io_read_reg32(&self, off: u32) -> Option<u32> {
+        Some(match off {
+            0x07000 => self.int_status(),
+            0x07800 => self.int_mask,
+            0x0C000 | 0x0C800 => SCR1,
+            0x0D000 => self.scr2,
+            0x0D800 => 0,
+            _ => return None,
+        })
+    }
+
+    fn io_write_reg32(&mut self, off: u32, len: u32, val: u32) -> bool {
+        let base = off & !3;
+        let merge = |old: u32| -> u32 {
+            if len == 4 {
+                val
+            } else {
+                let sh = 8 * (4 - (off & 3) - len);
+                let mask = ((1u64 << (8 * len)) - 1) as u32;
+                (old & !(mask << sh)) | ((val & mask) << sh)
+            }
+        };
+        match base {
+            0x07000 => (),
+            0x07800 => self.int_mask = merge(self.int_mask) | MASK_FORCED,
+            0x0C000 | 0x0C800 | 0x0D800 => (),
+            0x0D000 => self.scr2 = merge(self.scr2),
+            _ => return false,
+        }
+        true
+    }
+
+    fn io_read_byte(&mut self, off: u32) -> Option<u8> {
+        Some(match off {
+            0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize],
+            0x08000..=0x08007 => 0,
+            0x0F000..=0x0F00F => self.printer[(off & 0xF) as usize],
+            0x10000..=0x10003 => self.video.brightness,
+            0x12000..=0x1201F => self.mo[(off & 0x1F) as usize],
+            0x16000 => (self.hc_current() >> 8) as u8,
+            0x16001 => self.hc_current() as u8,
+            0x16004 => {
+                self.hc_irq = false;
+                if self.hc_enable { 0x80 } else { 0 }
+            }
+            0x16002..=0x16007 => 0,
+            0x1A000 => {
+                self.eventc = (self.usec() & 0xFFFFF) as u32;
+                (self.eventc >> 24) as u8
+            }
+            0x1A001..=0x1A003 => (self.eventc >> (8 * (3 - (off & 3)))) as u8,
+            _ if STAND_INS.iter().any(|r| r.contains(&off)) => {
+                let v = self.stand_in.get(&off).copied().unwrap_or(0);
+                // MB8795 transmitter status: ready, as if a frame left at once
+                if off == 0x06000 { v | 0x80 } else { v }
+            }
+            _ => {
+                warn!("NeXT: read of unknown I/O {:05X}", off);
+                return None;
+            }
+        })
+    }
+
+    fn io_write_byte(&mut self, off: u32, val: u8) -> Option<()> {
+        match off {
+            0x06010..=0x06014 => self.memtiming[(off - 0x6010) as usize] = val,
+            0x08000..=0x08007 => (),
+            0x0F000..=0x0F00F => self.printer[(off & 0xF) as usize] = val,
+            0x10000..=0x10003 => self.video.brightness = val,
+            0x12000..=0x1201F => self.mo[(off & 0x1F) as usize] = val,
+            0x16000 => self.hc_latch = (self.hc_latch & 0xFF) | (u16::from(val) << 8),
+            0x16001 => self.hc_latch = (self.hc_latch & 0xFF00) | u16::from(val),
+            0x16004 => {
+                if val & 0x40 != 0 {
+                    self.hc_count = self.hc_latch;
+                    self.hc_period_start = self.usec();
+                }
+                let en = val & 0x80 != 0;
+                if !en && self.hc_enable {
+                    self.hc_count = self.hc_current();
+                } else if en && !self.hc_enable {
+                    self.hc_period_start = self.usec();
+                }
+                self.hc_enable = en;
+                self.hc_irq = false;
+            }
+            0x16002..=0x16007 => (),
+            0x1A000..=0x1A003 => (),
+            _ if STAND_INS.iter().any(|r| r.contains(&off)) => {
+                self.stand_in.insert(off, val);
+            }
+            _ => {
+                warn!("NeXT: write of unknown I/O {:05X} {:02X}", off, val);
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// The hardclock's count now
+    fn hc_current(&self) -> u16 {
+        if !self.hc_enable || self.hc_count == 0 {
+            return self.hc_count;
+        }
+        let elapsed = (self.usec() - self.hc_period_start).min(u64::from(self.hc_count));
+        self.hc_count - elapsed as u16
+    }
+
+    fn io_cycle(&mut self, acc: BusAccess<Bus68040>) -> BusResponse {
+        if acc.pending > 0 {
+            return BusResponse::Stall(0);
+        }
+        bus_access_long(acc, 2, self, Self::io_read, Self::io_write)
+    }
+
+    // --- Interface to the emulator ---
+
+    pub fn after_deserialize(&mut self) {}
+
+    pub fn model(&self) -> MacModel {
+        self.model
+    }
+
+    pub fn get_effective_speed(&self) -> f64 {
+        self.effective_speed
+    }
+
+    pub fn set_audio_provider(&mut self, _provider: &mut dyn AudioProvider) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn set_speed(&mut self, speed: EmulatorSpeed) {
+        self.speed = speed;
+    }
+
+    pub fn set_overclock(&mut self, _bus_frequency: Option<u64>) {}
+
+    pub fn progkey(&mut self) {}
+
+    pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
+        match bus {
+            bus_id::SCSI => Some(self.scsi.bus_mut()),
+            bus_id::BUILT_IN => Some(self),
+            _ => None,
+        }
+    }
+
+    pub fn mouse_mode(&self) -> MouseMode {
+        self.mouse_mode
+    }
+
+    pub fn set_mouse_mode(&mut self, mode: MouseMode) {
+        self.mouse_mode = mode;
+    }
+
+    pub fn mouse_update_rel(&mut self, _relx: i16, _rely: i16, _button: Option<bool>) {}
+
+    pub fn mouse_update_abs(
+        &mut self,
+        _x: u16,
+        _y: u16,
+        _raw: (u16, u16),
+    ) -> Option<AbsoluteMouse> {
+        None
+    }
+
+    #[allow(non_snake_case)]
+    pub fn display_from_Mac_AuxDCE(&self, _s: u8, _id: u8) -> Option<(String, String, usize)> {
+        None
+    }
+
+    pub fn keyboard_event(&mut self, _ke: KeyEvent) {}
+
+    pub fn input_release_all(&mut self) {}
+
+    pub fn persist_pram(&mut self, _path: &Path) {}
+
+    pub fn set_datetime(&mut self, _dt: chrono::NaiveDateTime) {}
+
+    fn compute_irq(&self) -> Option<u8> {
+        let status = self.int_status();
+        let pending = status & (self.int_mask | INT_NMI | (1 << 30));
+        if pending == 0 {
+            return None;
+        }
+        let top = 31 - pending.leading_zeros();
+        Some(match top {
+            30..=31 => 7,
+            29 if self.scr2 & SCR2_TIMER_IPL7 != 0 => 7,
+            18..=29 => 6,
+            15..=17 => 5,
+            14 => 4,
+            2..=13 => 3,
+            1 => 2,
+            _ => 1,
+        })
+    }
+}
+
+impl BusOps for NextStationBus {
+    fn device(&mut self, slot: &str) -> Option<&mut dyn DeviceOps> {
+        match slot {
+            built_in::VIDEO => Some(&mut self.video),
+            _ => None,
+        }
+    }
+}
+
+impl Bus<Address, Byte> for NextStationBus {
+    type Cpu = Bus68040;
+
+    fn get_mask(&self) -> Address {
+        0xFFFF_FFFF
+    }
+
+    fn access(&mut self, acc: BusAccess<Bus68040>) -> Result<BusResponse> {
+        let addr = acc.addr;
+        let mut resp = match addr >> 24 {
+            0x00 | 0x01 => bus_access_long(acc, 0, self, Self::rom_read, Self::ignore_write),
+            0x02 => match (addr >> 16) & 0xFF {
+                0x00 | 0x01 | 0x10 | 0x11 => self.io_cycle(acc),
+                0x0C => bus_access_long(acc, 0, self, Self::bmap_read, Self::bmap_write),
+                _ => BusResponse::BusError,
+            },
+            0x82 if (addr >> 16) & 0xFF == 0x0C => {
+                bus_access_long(acc, 0, self, Self::bmap_read, Self::bmap_write)
+            }
+            0x04..=0x07 => bus_access_long(acc, 0, self, Self::ram_read, Self::ram_write),
+            0x0B => bus_access_long(acc, 0, self, Self::vram_read, Self::vram_write),
+            0x0C..=0x1F => bus_access_long(acc, 0, self, Self::mwf_read, Self::mwf_write),
+            _ => BusResponse::BusError,
+        };
+        if resp == BusResponse::BusError {
+            debug!(
+                "NeXT bus error ({}) at {:08X}",
+                if acc.write { "write" } else { "read" },
+                addr
+            );
+        }
+        if acc.burst
+            && let BusResponse::Ack { burst_reject, .. } = &mut resp
+        {
+            *burst_reject = false;
+        }
+        Ok(resp)
+    }
+
+    fn reset(&mut self, hard: bool) -> Result<bool> {
+        if hard {
+            self.ram.fill(0);
+        }
+        self.scr2 = 0;
+        self.int_mask = 0;
+        self.bmap = [0; 16];
+        self.hc_enable = false;
+        self.hc_irq = false;
+        self.hc_count = 0xFFFF;
+        Ok(false)
+    }
+}
+
+impl Tickable for NextStationBus {
+    fn tick(&mut self, ticks: Ticks, _: ()) -> Result<Ticks> {
+        self.cycles += ticks;
+        let now = self.usec();
+
+        // Hardclock
+        while self.hc_enable && self.hc_count > 0 {
+            let expiry = self.hc_period_start + u64::from(self.hc_count);
+            if now < expiry {
+                break;
+            }
+            // Expired: interrupt, and reload from the latch
+            self.hc_irq = true;
+            self.hc_period_start = expiry;
+            self.hc_count = self.hc_latch;
+        }
+
+        // VBL
+        self.vbl_clock += ticks;
+        if self.vbl_clock >= VBL_PERIOD {
+            self.vbl_clock -= VBL_PERIOD;
+            if self.video.frame_wanted() {
+                self.video.render()?;
+            }
+            match self.speed {
+                EmulatorSpeed::Video => {
+                    let frametime = self.vblank_time.elapsed().as_micros() as u64;
+                    const DESIRED: u64 = 1_000_000 * 100 / 6838;
+                    self.vblank_time = Instant::now();
+                    if frametime < DESIRED {
+                        thread::sleep(Duration::from_micros(DESIRED - frametime));
+                    }
+                }
+                EmulatorSpeed::FastForward(max_speed) => {
+                    let frametime = self.vblank_time.elapsed().as_micros() as u64;
+                    let desired = (1_000_000.0 * 100.0 / (6838.0 * max_speed)) as u64;
+                    self.vblank_time = Instant::now();
+                    if frametime < desired {
+                        thread::sleep(Duration::from_micros(desired - frametime));
+                    }
+                }
+                EmulatorSpeed::Accurate => {
+                    // Real time
+                    let emu =
+                        Duration::from_micros((self.cycles - self.speed_cycles) / CYCLES_PER_US);
+                    let real = self.speed_time.elapsed();
+                    if emu > real {
+                        thread::sleep(emu - real);
+                    }
+                }
+                _ => {}
+            }
+            let real = self.speed_time.elapsed();
+            if real >= Duration::from_secs(1) {
+                let emu = (self.cycles - self.speed_cycles) as f64 / BUS_FREQUENCY as f64;
+                self.effective_speed = emu / real.as_secs_f64();
+                self.speed_time = Instant::now();
+                self.speed_cycles = self.cycles;
+            }
+        }
+        Ok(ticks)
+    }
+}
+
+impl IrqSource for NextStationBus {
+    fn get_irq(&mut self) -> Option<u8> {
+        self.compute_irq()
+    }
+}
+
+impl InspectableBus<Address, Byte> for NextStationBus {
+    fn inspect_read(&mut self, addr: Address) -> Option<Byte> {
+        match addr >> 24 {
+            0x00 | 0x01 => Some(self.rom[addr as usize & 0x1FFFF]),
+            0x04..=0x07 => self.ram_index(addr).map(|i| self.ram[i]),
+            0x0B => Some(self.video.vram[addr as usize & (VRAM_SIZE - 1)]),
+            _ => None,
+        }
+    }
+
+    fn inspect_write(&mut self, addr: Address, val: Byte) -> Option<()> {
+        match addr >> 24 {
+            0x04..=0x07 => {
+                let i = self.ram_index(addr)?;
+                self.ram[i] = val;
+                Some(())
+            }
+            0x0B => {
+                self.video.vram[addr as usize & (VRAM_SIZE - 1)] = val;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn inspect_read_bulk(&mut self, addr: Address, out: &mut [Byte]) -> InspectRun {
+        inspect_read_bytes(self, addr, out, 1 << 16)
+    }
+
+    fn inspect_generation(&self) -> u32 {
+        0
+    }
+}
+
+impl Debuggable for NextStationBus {
+    fn get_debug_properties(&self) -> crate::debuggable::DebuggableProperties {
+        vec![]
+    }
+}
