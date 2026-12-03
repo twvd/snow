@@ -146,6 +146,8 @@ pub enum EmulatorCommand {
     /// Makes a user-mode PFLUSH flush the ATCs (68040)
     SetVmPflushWorkaround(bool),
     ProgKey,
+    /// Presses and releases the power key, on machines whose keyboard has one
+    PowerKey,
     #[serde(skip)]
     WriteRegister(Register, u32),
     StartRecordingInput,

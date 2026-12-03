@@ -1328,6 +1328,14 @@ impl EmulatorState {
             .unwrap();
     }
 
+    pub fn power_key(&self) {
+        self.cmdsender
+            .as_ref()
+            .unwrap()
+            .send(EmulatorCommand::PowerKey)
+            .unwrap();
+    }
+
     pub fn get_breakpoints(&self) -> &[Breakpoint] {
         let Some(ref status) = self.status else {
             return &[];

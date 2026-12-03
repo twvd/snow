@@ -970,6 +970,14 @@ impl SnowGui {
                     if ui.button("Programmers key").clicked() {
                         self.emu.progkey();
                     }
+                    // Only the NeXT has one yet; the Macs' ADB keyboards need their own support
+                    let has_power_key = self.emu.get_model() == Some(MacModel::NeXTstation);
+                    if ui
+                        .add_enabled(has_power_key, egui::Button::new("Power key"))
+                        .clicked()
+                    {
+                        self.emu.power_key();
+                    }
 
                     if let Some(joy) = &mut self.iie_joystick
                         && joy.emulation()

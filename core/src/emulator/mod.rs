@@ -1816,6 +1816,11 @@ impl Tickable for Emulator {
                         self.config.cpu_set_vm_pflush_workaround(on);
                     }
                     EmulatorCommand::ProgKey => self.config.progkey(),
+                    EmulatorCommand::PowerKey => {
+                        if let EmulatorConfig::NeXTstation(cpu) = &mut self.config {
+                            cpu.bus.nextstation_mut().power_key();
+                        }
+                    }
                     EmulatorCommand::WriteRegister(reg, val) => {
                         match reg {
                             Register::PC => {
