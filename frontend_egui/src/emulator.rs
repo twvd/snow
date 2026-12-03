@@ -1409,14 +1409,25 @@ impl EmulatorState {
         &self.status.as_ref().unwrap().regs
     }
 
-    /// Presses and releases the Power key of an ADB keyboard
+    /// Presses and releases the Power key of an ADB or NeXT keyboard
     pub fn power_key(&self) {
         self.update_power_key(true);
         self.update_power_key(false);
     }
 
-    /// Presses or releases the Power key of an ADB keyboard
+    /// Presses or releases the Power key of an ADB keyboard. That of a NeXT is released by the
+    /// machine, a moment after it's pressed.
     pub fn update_power_key(&self, pressed: bool) {
+        if self.get_model() == Some(MacModel::NeXTstation) {
+            if pressed {
+                self.cmdsender
+                    .as_ref()
+                    .unwrap()
+                    .send(EmulatorCommand::PowerKey)
+                    .unwrap();
+            }
+            return;
+        }
         // The Power key in the universal keymap, as on the M0115
         const POWER: Scancode = 0x7F;
         self.update_key(POWER, pressed);

@@ -54,6 +54,9 @@ const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
 const INT_VIDEO: u32 = 1 << 5;
 const INT_KBD: u32 = 1 << 3;
+const INT_POWER: u32 = 1 << 2;
+/// How long a click of the power key holds it down
+const POWER_KEY_HOLD: Ticks = BUS_FREQUENCY * 3 / 10;
 /// Sound out sample rate
 const SOUND_RATE: Ticks = 44_100;
 const INT_SOFT1: u32 = 1 << 1;
@@ -120,6 +123,9 @@ pub struct NextStationBus {
     sound_last: (i16, i16),
     #[serde(default)]
     sound_phase: bool,
+    /// The power key is held until this cycle
+    #[serde(default)]
+    power_key_until: Ticks,
 
     pub(crate) speed: EmulatorSpeed,
     #[serde(skip, default = "Instant::now")]
@@ -201,6 +207,7 @@ impl NextStationBus {
             audio: AudioPath::default(),
             sound_last: (0, 0),
             sound_phase: false,
+            power_key_until: 0,
             speed: EmulatorSpeed::Accurate,
             vblank_time: Instant::now(),
             speed_time: Instant::now(),
@@ -410,6 +417,9 @@ impl NextStationBus {
         }
         if self.kms.irq_kbd() {
             s |= INT_KBD;
+        }
+        if self.cycles < self.power_key_until {
+            s |= INT_POWER;
         }
         if self.scr2 & SCR2_SOFTINT2 != 0 {
             s |= INT_SOFT1;
@@ -683,6 +693,12 @@ impl NextStationBus {
             .unwrap_or_else(|_| null_audio_sink());
         self.audio.set_sink(sink);
         Ok(())
+    }
+
+    /// The power key, pressed and released after a moment: on this board it drives interrupt
+    /// status bit 2 while held
+    pub fn power_key(&mut self) {
+        self.power_key_until = self.cycles + POWER_KEY_HOLD;
     }
 
     pub fn set_speed(&mut self, speed: EmulatorSpeed) {
