@@ -322,6 +322,7 @@ pub const INFO: ModelInfo = ModelInfo {
             "cb6151d8ac8438c97c51bc1c32680773e030f0e6a3dbc713537c46c1c5e9ce21",
         ],
         optional: false,
+        verify: None,
     }),
     create: Some(create),
     ..ModelInfo::base(
