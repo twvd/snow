@@ -69,6 +69,9 @@ pub struct ModelSelectionDialog {
     monitors: Vec<Option<MacMonitor>>,
     /// The "Use 800K floppy drive" checkbox, kept across a change of Mac model
     drive_800k: bool,
+    /// The absolute mouse was chosen for a NeXT. It needs a driver there, so a choice made for
+    /// another machine, or the default, doesn't count.
+    next_absolute_mouse: bool,
     /// The "Offer HD20s" checkbox, for the Macs whose processor isn't a 68000
     hd20_offered: bool,
 
@@ -110,6 +113,15 @@ pub struct ModelSelectionDialog {
     main_rom_error: String,
 }
 
+/// Explains why a machine, a NeXT or else a Lisa, can't have the absolute mouse
+pub fn explain_no_absolute_mouse(next: bool) -> &'static str {
+    if next {
+        "A NeXT needs the tablet on serial port B for the absolute mouse"
+    } else {
+        "The Lisa's mouse only reports motion"
+    }
+}
+
 fn format_ram(sz: usize) -> String {
     if sz < 1024 * 1024 {
         format!("{} KB", sz / 1024)
@@ -140,6 +152,7 @@ impl Default for ModelSelectionDialog {
             devices: vec![],
             monitors: vec![],
             drive_800k: false,
+            next_absolute_mouse: false,
             hd20_offered: false,
 
             main_rom_path: String::new(),
@@ -211,6 +224,8 @@ impl ModelSelectionDialog {
             self.selected_model = model;
         }
         self.init_args = init_args.clone();
+        self.next_absolute_mouse =
+            model.is_some_and(MacModel::is_next) && init_args.mouse_mode == MouseMode::Absolute;
         self.devices = devices.to_vec();
         self.fit_devices();
         // A machine with HD20s shows them, whatever its processor
@@ -523,17 +538,29 @@ impl ModelSelectionDialog {
         self.screens() > 0
     }
 
-    /// The machine can have the absolute mouse. The Lisa's mouse only reports motion.
+    /// The machine can have the absolute mouse. The Lisa's mouse only reports motion. A NeXT's is
+    /// the tablet, which can be left off.
     fn has_absolute_mouse(&self) -> bool {
         !self.selected_model.is_lisa()
+            && (!self.selected_model.is_next() || self.init_args.next_tablet)
     }
 
     /// The mouse mode the machine runs with: the one chosen, or the relative mouse for a machine
-    /// that can't have the absolute one. The choice stays, for the next model selected.
+    /// that can't have the absolute one, or for a NeXT it wasn't chosen for. The choice stays,
+    /// for the next model selected.
     fn get_mouse_mode(&self) -> MouseMode {
+        let absolute = self.has_absolute_mouse()
+            && (!self.selected_model.is_next() || self.next_absolute_mouse);
         match self.init_args.mouse_mode {
-            MouseMode::Absolute if !self.has_absolute_mouse() => MouseMode::RelativeHw,
+            MouseMode::Absolute if !absolute => MouseMode::RelativeHw,
             mode => mode,
+        }
+    }
+
+    fn choose_mouse_mode(&mut self, mode: MouseMode) {
+        self.init_args.mouse_mode = mode;
+        if self.selected_model.is_next() {
+            self.next_absolute_mouse = mode == MouseMode::Absolute;
         }
     }
 
@@ -763,22 +790,23 @@ impl ModelSelectionDialog {
             }
 
             ui.separator();
+            let next = self.selected_model.is_next();
             let mouse_mode = self.get_mouse_mode();
             egui::Grid::new("model_grid_mouse").show(ui, |ui| {
                 ui.label("Mouse emulation:");
                 egui::ComboBox::new(egui::Id::new("mouse_mode"), "")
-                    .selected_text(mouse_mode.to_string())
+                    .selected_text(mouse_mode.label(self.selected_model))
                     .show_ui(ui, |ui| {
                         for v in MouseMode::iter() {
-                            let possible =
-                                v != MouseMode::Absolute || self.has_absolute_mouse();
-                            ui.add_enabled_ui(possible, |ui| {
+                            let label = v.label(self.selected_model);
+                            let enabled = v != MouseMode::Absolute || self.has_absolute_mouse();
+                            ui.add_enabled_ui(enabled, |ui| {
                                 if ui
-                                    .selectable_label(v == mouse_mode, v.to_string())
-                                    .on_disabled_hover_text("The Lisa's mouse only reports motion")
+                                    .selectable_label(v == mouse_mode, label)
+                                    .on_disabled_hover_text(explain_no_absolute_mouse(next))
                                     .clicked()
                                 {
-                                    self.init_args.mouse_mode = v;
+                                    self.choose_mouse_mode(v);
                                 }
                             });
                         }
@@ -786,6 +814,16 @@ impl ModelSelectionDialog {
                 ui.end_row();
             });
             if self.get_mouse_mode() == MouseMode::Absolute {
+                let note = if next {
+                    "Absolute mode drives the tablet on serial port B. It needs the guest's \
+                     tablet driver, after every start: in relative mode, run \
+                     /NextAdmin/InstallTablet as root and click Install, then switch Snow to \
+                     absolute. Until then the pointer doesn't move."
+                } else {
+                    "Absolute mode relies on memory patching and only works with standard \
+                     Macintosh System software. It will not work with A/UX or other \
+                     non-standard operating systems; use relative mode for those."
+                };
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(25, 38, 55))
@@ -798,10 +836,7 @@ impl ModelSelectionDialog {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} Absolute mode relies on memory patching and only works with \
-                                 standard Macintosh System software. It will not work with A/UX \
-                                 or other non-standard operating systems; use relative mode for \
-                                 those.",
+                                "{} {note}",
                                 egui_material_icons::icons::ICON_INFO
                             ))
                             .color(egui::Color32::from_rgb(150, 190, 230)),
@@ -1059,6 +1094,7 @@ impl ModelSelectionDialog {
                     | MacModel::LC475
                     | MacModel::MacII
                     | MacModel::MacIIFDHD
+                    | MacModel::NeXTstation
             )
     }
 
@@ -1171,6 +1207,23 @@ impl ModelSelectionDialog {
             ui.checkbox(&mut self.init_args.pmmu_enabled, "Enable 68851 PMMU");
             ui.end_row();
         }
+        if self.selected_model.is_next() {
+            self.next_rows(ui);
+        }
+    }
+
+    /// The tablet on serial port B of a NeXT
+    fn next_rows(&mut self, ui: &mut egui::Ui) {
+        ui.label("");
+        ui.checkbox(
+            &mut self.init_args.next_tablet,
+            "Attach a tablet to serial port B",
+        )
+        .on_hover_text(
+            "A SummaSketch tablet, for the absolute mouse mode. It needs the guest's driver \
+             (/NextAdmin/InstallTablet). Without it, port B is free for a serial bridge.",
+        );
+        ui.end_row();
     }
 
     /// The row where the card of a NuBus slot or of a Lisa expansion slot is chosen, among the
@@ -1656,6 +1709,15 @@ mod tests {
         dialog.init_args.mouse_mode = MouseMode::Disabled;
         dialog.selected_model = MacModel::Lisa25;
         assert_eq!(dialog.get_mouse_mode(), MouseMode::Disabled);
+        // A NeXT has it with its tablet, when it is chosen for the NeXT
+        dialog.selected_model = MacModel::Plus;
+        dialog.choose_mouse_mode(MouseMode::Absolute);
+        dialog.selected_model = MacModel::NeXTstation;
+        assert_eq!(dialog.get_mouse_mode(), MouseMode::RelativeHw);
+        dialog.choose_mouse_mode(MouseMode::Absolute);
+        assert_eq!(dialog.get_mouse_mode(), MouseMode::Absolute);
+        dialog.init_args.next_tablet = false;
+        assert_eq!(dialog.get_mouse_mode(), MouseMode::RelativeHw);
     }
 
     #[test]
