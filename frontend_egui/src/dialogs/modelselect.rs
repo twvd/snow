@@ -16,6 +16,7 @@ use snow_core::devices::{
 use snow_core::emulator::MouseMode;
 use snow_core::mac::maclc::pds_iie::IieDiskDevice;
 use snow_core::mac::{MacModel, MacMonitor};
+use snow_core::next::rtc::NextBootDevice;
 use strum::IntoEnumIterator;
 
 /// The Config of a new device of a device model, with nothing chosen: whatever its function, a
@@ -1029,8 +1030,21 @@ impl ModelSelectionDialog {
         }
     }
 
-    /// The tablet on serial port B of a NeXT
+    /// The NeXT boot device, written into the NVRAM boot command at power on, and the tablet
     fn next_rows(&mut self, ui: &mut egui::Ui) {
+        let name = |device: Option<NextBootDevice>| device.map_or("As in NVRAM", |d| d.name());
+        ui.label("Boot device:");
+        egui::ComboBox::new(egui::Id::new("next_boot_device"), "")
+            .selected_text(name(self.init_args.next_boot_device))
+            .show_ui(ui, |ui| {
+                let choices = std::iter::once(None).chain(NextBootDevice::iter().map(Some));
+                for device in choices {
+                    ui.selectable_value(&mut self.init_args.next_boot_device, device, name(device));
+                }
+            })
+            .response
+            .on_hover_text("Written into the NVRAM boot command at power on, and kept there");
+        ui.end_row();
         ui.label("");
         ui.checkbox(
             &mut self.init_args.next_tablet,

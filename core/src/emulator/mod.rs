@@ -446,6 +446,8 @@ pub struct MachineConfig<'a> {
     pub fpu_enabled: bool,
     /// The network of the NAT gateway
     pub nat: crate::devices::NatConfig,
+    /// The boot device of a NeXT. None: the one its NVRAM names.
+    pub next_boot_device: Option<crate::next::rtc::NextBootDevice>,
     /// A serial tablet on a NeXT's port B, for the absolute mouse mode
     pub next_tablet: bool,
 }
@@ -462,6 +464,7 @@ impl<'a> MachineConfig<'a> {
             pmmu_enabled: false,
             fpu_enabled: false,
             nat: crate::devices::NatConfig::default(),
+            next_boot_device: None,
             next_tablet: false,
         }
     }

@@ -41,6 +41,7 @@ use snow_core::mac::MacModel;
 use snow_core::mac::maclc::pds_iie::GamePort;
 use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
+use snow_core::next::rtc::NextBootDevice;
 use snow_core::tickable::{Tickable, Ticks};
 use snow_core::types::LatchingEvent;
 use snow_floppy::FloppyType;
@@ -158,6 +159,8 @@ pub struct EmulatorInitArgs {
 
     /// A user-mode PFLUSH flushes the ATCs (68040)
     pub vm_pflush_workaround: bool,
+    /// The boot device of a NeXT, or None for the one its NVRAM names
+    pub next_boot_device: Option<NextBootDevice>,
 
     /// A serial tablet on a NeXT's port B, which the absolute mouse mode drives
     pub next_tablet: bool,
@@ -177,6 +180,7 @@ impl Default for EmulatorInitArgs {
             overclock: Default::default(),
             cache_flush_workaround: Default::default(),
             vm_pflush_workaround: Default::default(),
+            next_boot_device: Default::default(),
             next_tablet: true,
         }
     }
@@ -328,6 +332,7 @@ impl EmulatorState {
             pmmu_enabled: args.pmmu_enabled,
             fpu_enabled: args.fpu_enabled,
             nat,
+            next_boot_device: args.next_boot_device,
             next_tablet: args.next_tablet,
         };
         let (mut emulator, displays, refused) = Emulator::new(&machine, devices)?;

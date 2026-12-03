@@ -12,6 +12,52 @@ pub const DEFAULT_NVRAM: [u8; 32] = [
     0x00, 0x00, 0x73, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB8, 0x5E,
 ];
 
+/// NVRAM bytes 18-29: the boot command, NUL-padded (docs/NeXT/specs/rtc-nvram.md 6)
+const BOOT_COMMAND: std::ops::Range<usize> = 18..30;
+/// NVRAM bytes 30-31: the checksum, big-endian (rtc-nvram.md 5.5)
+const CHECKSUM: usize = 30;
+
+/// The device the ROM boots at power on, which the NVRAM boot command names
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::EnumIter)]
+pub enum NextBootDevice {
+    ScsiDisk,
+    Floppy,
+    Network,
+    /// An empty boot command: the ROM stops at the `NeXT>` prompt
+    Monitor,
+}
+
+impl NextBootDevice {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ScsiDisk => "SCSI disk",
+            Self::Floppy => "Floppy",
+            Self::Network => "Network",
+            Self::Monitor => "ROM monitor",
+        }
+    }
+
+    fn command(self) -> &'static [u8] {
+        match self {
+            Self::ScsiDisk => b"sd",
+            Self::Floppy => b"fd",
+            Self::Network => b"en",
+            Self::Monitor => b"",
+        }
+    }
+}
+
+/// The checksum the ROM expects in bytes 30-31: the inverted end-around-carry sum of the 15
+/// big-endian words before it (rtc-nvram.md 5.5)
+fn checksum(nvram: &[u8; 32]) -> u16 {
+    let mut sum = 0u32;
+    for word in nvram[..CHECKSUM].chunks(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
 pub const SCR2_RTDATA: u32 = 1 << 10;
 pub const SCR2_RTCLK: u32 = 1 << 9;
 pub const SCR2_RTCE: u32 = 1 << 8;
@@ -21,6 +67,9 @@ pub struct Rtc {
     pub nvram: [u8; 32],
     #[serde(skip)]
     path: Option<PathBuf>,
+    /// The boot device chosen in the machine settings, written over the NVRAM's at power on.
+    /// None: the NVRAM's own.
+    boot_device: Option<NextBootDevice>,
     ce: bool,
     sck: bool,
     nbits: u32,
@@ -51,10 +100,11 @@ fn from_bcd(v: u8) -> u32 {
 }
 
 impl Rtc {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(boot_device: Option<NextBootDevice>) -> Self {
+        let mut rtc = Self {
             nvram: DEFAULT_NVRAM,
             path: None,
+            boot_device,
             ce: false,
             sck: false,
             nbits: 0,
@@ -70,7 +120,24 @@ impl Rtc {
             emu_seconds: 0,
             snapshot: [0; 7],
             power_off: false,
-        }
+        };
+        rtc.apply_boot_device();
+        rtc
+    }
+
+    /// Writes the chosen boot device into the boot command, as the monitor's configuration
+    /// would. Returns whether the NVRAM changed.
+    fn apply_boot_device(&mut self) -> bool {
+        let Some(device) = self.boot_device else {
+            return false;
+        };
+        let old = self.nvram;
+        let mut command = [0u8; 12];
+        command[..device.command().len()].copy_from_slice(device.command());
+        self.nvram[BOOT_COMMAND].copy_from_slice(&command);
+        let sum = checksum(&self.nvram);
+        self.nvram[CHECKSUM..].copy_from_slice(&sum.to_be_bytes());
+        self.nvram != old
     }
 
     pub fn load_pram(&mut self, path: &Path) {
@@ -78,6 +145,9 @@ impl Rtc {
             Ok(data) if data.len() == 32 => {
                 self.nvram.copy_from_slice(&data);
                 info!("NeXT NVRAM loaded from {}", path.display());
+                if self.apply_boot_device() {
+                    let _ = std::fs::write(path, self.nvram);
+                }
             }
             _ => {
                 info!("NeXT NVRAM: new file {}", path.display());
@@ -219,6 +289,29 @@ impl Rtc {
 
 impl Default for Rtc {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_nvram_checksum() {
+        assert_eq!(
+            checksum(&DEFAULT_NVRAM).to_be_bytes(),
+            DEFAULT_NVRAM[30..32]
+        );
+    }
+
+    #[test]
+    fn boot_device() {
+        let rtc = Rtc::new(Some(NextBootDevice::Floppy));
+        assert_eq!(rtc.nvram[18..21], *b"fd\0");
+        assert_eq!(checksum(&rtc.nvram).to_be_bytes(), rtc.nvram[30..32]);
+        let rtc = Rtc::new(Some(NextBootDevice::Monitor));
+        assert_eq!(rtc.nvram[18], 0);
+        assert_eq!(Rtc::new(None).nvram, DEFAULT_NVRAM);
     }
 }

@@ -249,7 +249,7 @@ impl NextStationBus {
             scsi: Esp::new(false),
             scsi_ctl: 0,
             scsi_stat: 0,
-            rtc: Rtc::new(),
+            rtc: Rtc::new(machine.next_boot_device),
             kms: Kms::new(),
             dma: Dma::default(),
             scr2: 0,
