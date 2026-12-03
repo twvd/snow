@@ -130,6 +130,7 @@ macro_rules! dispatch {
                         Self::LC475(inner) => &machine_target!(inner, lc475, $($ref_target)*),
                         Self::Quadra800(inner) => &machine_target!(inner, quadra800, $($ref_target)*),
                         Self::Lisa(inner) => &inner.$($ref_target)*,
+                        Self::NeXTstation(inner) => &machine_target!(inner, nextstation, $($ref_target)*),
                     }
                 }
             )*
@@ -149,6 +150,7 @@ macro_rules! dispatch {
                         Self::LC475(inner) => &mut machine_target!(inner, lc475_mut, $($mut_ref_target)*),
                         Self::Quadra800(inner) => &mut machine_target!(inner, quadra800_mut, $($mut_ref_target)*),
                         Self::Lisa(inner) => &mut inner.$($mut_ref_target)*,
+                        Self::NeXTstation(inner) => &mut machine_target!(inner, nextstation_mut, $($mut_ref_target)*),
                     }
                 }
             )*
@@ -168,6 +170,7 @@ macro_rules! dispatch {
                         Self::LC475(inner) => machine_target!(inner, lc475, $($immut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800, $($immut_call_target)*),
                         Self::Lisa(inner) => inner.$($immut_call_target)*,
+                        Self::NeXTstation(inner) => machine_target!(inner, nextstation, $($immut_call_target)*),
                     }
                 }
             )*
@@ -187,6 +190,7 @@ macro_rules! dispatch {
                         Self::LC475(inner) => machine_target!(inner, lc475_mut, $($mut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800_mut, $($mut_call_target)*),
                         Self::Lisa(inner) => inner.$($mut_call_target)*,
+                        Self::NeXTstation(inner) => machine_target!(inner, nextstation_mut, $($mut_call_target)*),
                     }
                 }
             )*
@@ -341,6 +345,8 @@ enum EmulatorConfig {
     Quadra800(Box<CpuM68040<MachineBus040>>),
     /// Apple Lisa
     Lisa(Box<CpuM68000<LisaBus>>),
+    /// NeXTstation (68040)
+    NeXTstation(Box<CpuM68040<MachineBus040>>),
 }
 
 dispatch! {
@@ -653,6 +659,11 @@ impl Emulator {
             MacModel::Lisa1 | MacModel::Lisa25 | MacModel::Lisa210 => {
                 let bus = LisaBus::new(machine, &devices)?;
                 EmulatorConfig::Lisa(Box::new(CpuM68000::new(bus, FPU_NONE)))
+            }
+            MacModel::NeXTstation => {
+                let bus = crate::next::bus::NextStationBus::new(machine, &devices);
+                let cpu = CpuM68040::new(MachineBus040::NeXTstation(bus), FPU_M68040);
+                EmulatorConfig::NeXTstation(Box::new(cpu))
             }
         };
 

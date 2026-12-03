@@ -350,6 +350,7 @@ pub enum DeviceModel {
     Widget,
     LisaVideo,
     LisaParallelCard,
+    NextMonoVideo,
 }
 
 impl DeviceModel {
@@ -396,6 +397,7 @@ impl DeviceModel {
             Self::Widget => &lisa::profile_sim::INFO_WIDGET,
             Self::LisaVideo => &lisa::video::INFO,
             Self::LisaParallelCard => &lisa::parallel_card::INFO,
+            Self::NextMonoVideo => &crate::next::video::INFO,
         }
     }
 }

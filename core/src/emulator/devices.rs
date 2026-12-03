@@ -1715,6 +1715,8 @@ mod tests {
                 MacModel::LCIII | MacModel::LC475 | MacModel::Quadra800 => (MacSuperDrive, 1),
                 // No `SWIM` bus: its floppy controller is its own
                 MacModel::Lisa1 | MacModel::Lisa25 | MacModel::Lisa210 => continue,
+                // No floppy drive
+                MacModel::NeXTstation => continue,
             };
             let mut emu = machine(model);
             assert_eq!(floppy_drives(&mut emu), vec![drive; count], "{model}");
@@ -2462,6 +2464,7 @@ mod tests {
             MacModel::LC475,
             MacModel::Quadra700,
             MacModel::Quadra800,
+            MacModel::NeXTstation,
         ];
         for model in MacModel::iter() {
             let has_chain = model.buses().iter().any(|bus| bus.id == HD20);

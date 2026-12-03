@@ -9,6 +9,7 @@ pub mod lisa;
 pub mod mac;
 #[cfg(feature = "ethernet")]
 pub mod net;
+pub mod next;
 pub mod renderer;
 pub mod tickable;
 pub mod types;
