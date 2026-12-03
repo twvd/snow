@@ -71,6 +71,9 @@ Power key too. The toolbar button holds the key down until the mouse
 button is released. Under System 7, the key brings up the dialog that
 asks whether to shut down.
 
+On a NeXT, the menu item and the toolbar button press the power key of its
+keyboard for a moment. NeXTSTEP then offers to turn the computer off.
+
 ## Mouse
 
 Snow supports two ways of emulating the mouse, which can be chosen under
