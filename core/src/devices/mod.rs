@@ -351,6 +351,7 @@ pub enum DeviceModel {
     LisaVideo,
     LisaParallelCard,
     NextMonoVideo,
+    NextFloppyDrive,
 }
 
 impl DeviceModel {
@@ -398,6 +399,7 @@ impl DeviceModel {
             Self::LisaVideo => &lisa::video::INFO,
             Self::LisaParallelCard => &lisa::parallel_card::INFO,
             Self::NextMonoVideo => &crate::next::video::INFO,
+            Self::NextFloppyDrive => &crate::next::floppy::INFO,
         }
     }
 }
@@ -474,6 +476,8 @@ pub(crate) enum MadeDevice {
     LisaParallel(Box<dyn lisa::profile_sim::ParallelDevice>),
     /// A card for an expansion slot of a Lisa
     LisaCard(Box<lisa::parallel_card::ParallelCard>),
+    /// The floppy drive of a NeXT
+    NextFloppy(Box<crate::next::floppy::NextFloppyDrive>),
 }
 
 /// The ROM file a device model needs, which the user provides

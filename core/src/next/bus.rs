@@ -25,6 +25,7 @@ use crate::mac::scsi::esp::Esp;
 use crate::mac::sound::audiopath::{AudioPath, Panning};
 use crate::mac::{AbsoluteMouse, MacModel};
 use crate::next::dma::{self, CH_ENETTX, CH_SCSI, CH_SOUNDOUT, CH_VIDEO, CSR_BUSEXC, Dma};
+use crate::next::floppy::Fdc82077;
 use crate::next::kms::Kms;
 use crate::next::rtc::{Rtc, SCR2_RTDATA};
 use crate::next::video::{NextMonoVideo, VRAM_SIZE};
@@ -56,6 +57,8 @@ const INT_SCSI_DMA: u32 = 1 << 26;
 const INT_SOUNDOUT_DMA: u32 = 1 << 23;
 const INT_SCC: u32 = 1 << 17;
 const INT_SCSI: u32 = 1 << 12;
+/// The 82077
+const INT_FLOPPY: u32 = 1 << 7;
 const INT_VIDEO: u32 = 1 << 5;
 const INT_KBD: u32 = 1 << 3;
 const INT_POWER: u32 = 1 << 2;
@@ -77,8 +80,6 @@ const SCSICTL_RESET: u8 = 0x02;
 const STAND_INS: &[std::ops::RangeInclusive<u32>] = &[
     // MB8795 Ethernet
     0x06000..=0x0600F,
-    // 82077 floppy
-    0x14100..=0x1410F,
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +116,8 @@ pub struct NextStationBus {
     /// Event counter latch
     eventc: u32,
 
+    #[serde(default)]
+    fdc: Fdc82077,
     printer: [u8; 16],
     mo: [u8; 32],
     /// The registers of the `STAND_INS`
@@ -210,6 +213,7 @@ impl NextStationBus {
             hc_period_start: 0,
             hc_irq: false,
             eventc: 0,
+            fdc: Fdc82077::default(),
             printer: [0; 16],
             mo: [0; 32],
             stand_in: Default::default(),
@@ -436,6 +440,9 @@ impl NextStationBus {
         if self.kms.irq_kbd() {
             s |= INT_KBD;
         }
+        if self.fdc.irq() {
+            s |= INT_FLOPPY;
+        }
         if self.cycles < self.power_key_until {
             s |= INT_POWER;
         }
@@ -528,6 +535,7 @@ impl NextStationBus {
             },
             0x14020 => self.scsi_ctl,
             0x14021 => self.scsi_stat,
+            0x14100..=0x14108 => self.fdc.read(off & 0xF),
             0x16000 => (self.hc_current() >> 8) as u8,
             0x16001 => self.hc_current() as u8,
             0x16004 => {
@@ -579,6 +587,7 @@ impl NextStationBus {
                 self.scsi_ctl = val;
             }
             0x14021 => self.scsi_stat = val,
+            0x14100..=0x14108 => self.fdc.write(off & 0xF, val),
             0x16000 => self.hc_latch = (self.hc_latch & 0xFF) | (u16::from(val) << 8),
             0x16001 => self.hc_latch = (self.hc_latch & 0xFF00) | u16::from(val),
             0x16004 => {
@@ -688,6 +697,32 @@ impl NextStationBus {
         self.dma.ch[c].pos = (self.dma.next(c) & 15) as usize;
     }
 
+    /// The device on the shared SCSI/floppy channel wants a transfer: the 82077 when the
+    /// floppy control register gives it the channel, else the ESP
+    fn dma_dev_drq(&self) -> bool {
+        if self.fdc.owns_dma() {
+            self.fdc.drq()
+        } else {
+            self.scsi.get_drq()
+        }
+    }
+
+    fn dma_dev_read(&mut self) -> u8 {
+        if self.fdc.owns_dma() {
+            self.fdc.dack_read()
+        } else {
+            self.scsi.dack_read()[0]
+        }
+    }
+
+    fn dma_dev_write(&mut self, b: u8) {
+        if self.fdc.owns_dma() {
+            self.fdc.dack_write(b);
+        } else {
+            self.scsi.dack_write([b, 0]);
+        }
+    }
+
     fn scsi_dma(&mut self) {
         let c = CH_SCSI;
         if self.scsi_ctl & SCSICTL_DMAMOD == 0 {
@@ -695,7 +730,7 @@ impl NextStationBus {
         }
         let mut n = 0;
         while (self.dma.enabled(c) || self.dma.holds_bytes_for_device(c))
-            && self.scsi.get_drq()
+            && self.dma_dev_drq()
             && n < 4096
         {
             n += 1;
@@ -704,7 +739,7 @@ impl NextStationBus {
                     self.dma.buffer_end(c, self.dma.next(c));
                     continue;
                 }
-                let [b, _] = self.scsi.dack_read();
+                let b = self.dma_dev_read();
                 let ch = &mut self.dma.ch[c];
                 if ch.end != 0 {
                     // The buffer still has a line that went to the device, and the guest turned
@@ -749,7 +784,7 @@ impl NextStationBus {
                 let ch = &mut self.dma.ch[c];
                 let b = ch.buf[ch.pos];
                 ch.pos += 1;
-                self.scsi.dack_write([b, 0]);
+                self.dma_dev_write(b);
             }
         }
     }
@@ -907,6 +942,7 @@ impl NextStationBus {
         match bus {
             bus_id::SCSI => Some(self.scsi.bus_mut()),
             bus_id::BUILT_IN => Some(self),
+            bus_id::SWIM => Some(&mut self.fdc),
             _ => None,
         }
     }
@@ -1030,6 +1066,7 @@ impl Bus<Address, Byte> for NextStationBus {
         self.bmap = [0; 16];
         self.dma = Dma::default();
         self.scsi.reset();
+        self.fdc.reset();
         self.scsi_ctl = 0;
         self.hc_enable = false;
         self.hc_irq = false;
@@ -1082,6 +1119,7 @@ impl Tickable for NextStationBus {
 
         self.scc.tick(ticks, BUS_FREQUENCY);
         self.scsi.tick(ticks, ctx)?;
+        self.fdc.tick(ticks);
         self.scsi_dma();
         self.sound_tick(ticks)?;
 
@@ -1199,5 +1237,67 @@ impl Debuggable for NextStationBus {
         use crate::dbgprop_nest;
         use crate::debuggable::*;
         vec![dbgprop_nest!("SCSI controller (NCR 53C90A)", self.scsi)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDisk, FloppyDiskMut};
+    use crate::devices::{FloppyFunction, MadeDevice};
+    use snow_floppy::{FloppySectorData, FloppyType};
+
+    #[test]
+    fn a_floppy_write_gets_the_last_line_of_its_dma_buffer() {
+        const START: u32 = 0x0400_1000;
+        let rom = vec![0; 0x20000];
+        let machine = MachineConfig::new(&rom, MacModel::NeXTstation);
+        let mut bus = NextStationBus::new(&machine, &[]);
+        let drive = MadeDevice::NextFloppy(Box::default());
+        bus.fdc.attach("1", drive).unwrap();
+        let data = vec![0; FloppyType::Mfm144M.get_logical_size()];
+        let sectors = FloppySectorData::new(&data, "test").unwrap();
+        let disk = AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(sectors, None, false)));
+        assert!(FloppyFunction::insert(&mut bus.fdc.drive, disk).is_ok());
+
+        // A DMA buffer of one sector and no more
+        assert!(bus.dma_mem_write(START, &[0x55; 512]));
+        bus.io_write_reg32(0x4210, 4, START);
+        bus.io_write_reg32(0x4014, 4, START + 512);
+        bus.io_write_reg32(0x0010, 4, 0x0001_0000);
+        bus.fdc.write(8, crate::next::floppy::CTL_DMA_FLOPPY);
+        // WRITE DATA of sector 1
+        for b in [0x45, 0, 0, 0, 1, 2, 1, 0x1B, 0xFF] {
+            bus.fdc.write(5, b);
+        }
+        bus.scsi_ctl = SCSICTL_DMAMOD;
+        for _ in 0..1000 {
+            bus.fdc.tick(1000);
+            bus.scsi_dma();
+        }
+        assert!(bus.fdc.irq());
+        let Some(FloppyDiskMut::Sectors(disk)) = bus.fdc.drive.disk_mut() else {
+            panic!("no disk");
+        };
+        assert_eq!(disk.data.data[..512], [0x55; 512]);
+
+        // Then READ DATA of it, without INITBUF as the channel turns around
+        while bus.fdc.irq() {
+            bus.fdc.read(5);
+        }
+        bus.io_write_reg32(0x0010, 4, 0x0010_0000);
+        bus.io_write_reg32(0x4010, 4, START + 512);
+        bus.io_write_reg32(0x4014, 4, START + 1024);
+        bus.io_write_reg32(0x0010, 4, 0x0005_0000);
+        for b in [0x46, 0, 0, 0, 1, 2, 1, 0x1B, 0xFF] {
+            bus.fdc.write(5, b);
+        }
+        for _ in 0..1000 {
+            bus.fdc.tick(1000);
+            bus.scsi_dma();
+        }
+        let mut sector = [0; 512];
+        assert!(bus.dma_mem_read(START + 512, &mut sector));
+        assert_eq!(sector, [0x55; 512]);
     }
 }
