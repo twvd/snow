@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use snow_floppy::TrackType;
 
 use super::stream::FloppyStream;
-use super::{FluxTransitionTime, MOTOR_TIMER, Swim, SwimChip, SwimMode};
+use super::{FluxTransitionTime, MOTOR_TIMER, Place, Swim, SwimChip, SwimMode};
 use crate::bus::Address;
 use crate::tickable::Ticks;
 use crate::types::Byte;
@@ -188,6 +188,11 @@ impl Swim {
                     .set_underrun(!(self.chip.write_pos == 0 && self.chip.write_buffer.is_none()));
                 result.set_ready(self.chip.write_buffer.is_none());
                 result.0
+            }
+            (true, true) if matches!(self.selected(), Place::Chain(_)) => {
+                // The .Sony DCD code touches Q6H with a read while in write mode;
+                // the value is thrown away
+                0
             }
             _ => {
                 warn!("IWM unknown read q6 = {:?} q7 = {:?}", self.q6, self.q7);
