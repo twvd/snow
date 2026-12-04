@@ -1,5 +1,6 @@
 pub mod comm;
 mod devices;
+mod pacer;
 
 #[cfg(feature = "savestates")]
 pub mod save;
@@ -358,6 +359,8 @@ dispatch! {
         fn cpu_get_step_over(&self) -> Option<Address> { get_step_over() }
         fn speed(&self) -> EmulatorSpeed { bus.speed }
         fn effective_speed(&self) -> f64 { bus.get_effective_speed() }
+        fn native_ticks(&self) -> Ticks { bus.native_ticks() }
+        fn bus_frequency(&self) -> Ticks { bus.bus_frequency() }
         fn debug_properties(&self) -> DebuggableProperties { bus.get_debug_properties() }
         fn mouse_mode(&self) -> MouseMode { bus.mouse_mode() }
         fn display_from_Mac_AuxDCE(&self, dctl_slot: u8, dctl_slot_id: u8) -> Option<(String, String, usize)> { bus.display_from_Mac_AuxDCE(dctl_slot, dctl_slot_id) }
@@ -497,6 +500,8 @@ pub struct Emulator {
     /// Where the guest puts the displays, at the last look
     screens: Vec<GuestScreen>,
     screens_time: Instant,
+    /// Holds the machine to its real speed in the Accurate speed
+    pacer: pacer::Pacer,
 }
 
 type BreakpointHandler = Box<
@@ -653,6 +658,7 @@ impl Emulator {
             displays: vec![],
             screens: vec![],
             screens_time: Instant::now(),
+            pacer: pacer::Pacer::default(),
         };
 
         // Every device that isn't on the logic board is made, in the order of the list. A
@@ -773,6 +779,7 @@ impl Emulator {
             displays: vec![],
             screens: vec![],
             screens_time: Instant::now(),
+            pacer: pacer::Pacer::default(),
         };
         let displays = emu.take_displays();
         let buses = emu.buses();
@@ -1955,10 +1962,22 @@ impl Tickable for Emulator {
                 self.replay_input.pop_front().unwrap();
             }
 
-            // Batch 10000 steps for performance reasons
+            // Batch 10000 steps for performance reasons. In the Accurate
+            // speed, run them 1000 at a time, about 1.2 ms on the slowest
+            // machines, and hold the machine to its real speed in between.
+            let paced = self.config.speed() == EmulatorSpeed::Accurate;
+            if !paced {
+                self.pacer.reset();
+            }
+            let batch = if paced { 1000 } else { 10000 };
             let mut steps = 10000;
             while steps > 0 && self.run {
-                match self.config.cpu_run_steps(steps) {
+                // Hold the frames made in the batch until the pacer says they're due. A
+                // batch ends on a held frame, so that it's handed over on time.
+                if paced {
+                    crate::renderer::channel::hold_frames();
+                }
+                match self.config.cpu_run_steps(steps.min(batch)) {
                     Ok((done, reset)) => {
                         steps -= done;
                         if let Err(e) = self.after_steps(reset) {
@@ -1968,7 +1987,28 @@ impl Tickable for Emulator {
                     Err(e) => self.step_failed(&e),
                 }
                 self.poll_localtalk_bridge();
+                if paced {
+                    let queued = self
+                        .audio_provider
+                        .as_ref()
+                        .and_then(|p| p.lock().unwrap().queued_blocks());
+                    let frame = crate::renderer::channel::frame_held();
+                    self.pacer.pace(
+                        self.config.native_ticks(),
+                        self.config.bus_frequency(),
+                        queued,
+                        frame,
+                    );
+                    crate::renderer::channel::release_frames();
+                    // Take the input that came during the batch or the sleep
+                    // now, rather than up to 10000 steps later
+                    if !self.command_recv.is_empty() {
+                        break;
+                    }
+                }
             }
+
+            crate::renderer::channel::release_frames();
 
             // Honour any writeback requests raised during this tick batch
             // (e.g. by the SWIM controller turning a drive motor off).
@@ -1981,6 +2021,7 @@ impl Tickable for Emulator {
                     .send(EmulatorEvent::IieInFront(iie_in_front))?;
             }
         } else {
+            self.pacer.reset();
             thread::sleep(Duration::from_millis(100));
         }
 
