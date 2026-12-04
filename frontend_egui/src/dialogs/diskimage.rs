@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use snow_core::devices::bus_id;
 
 use crate::{dialogs::filedialog::SnowFileDialog, settings::AppSettings};
 
@@ -10,7 +11,10 @@ pub struct DiskImageDialog {
     open: bool,
     current_fn: String,
     current_size: f64,
-    scsi_id: usize,
+    bus: String,
+    slot: String,
+    /// Where the new disk goes, for the text of the dialog: "SCSI ID #3"
+    place: String,
 
     browse_dialog: SnowFileDialog,
     result: Option<DiskImageDialogResult>,
@@ -19,7 +23,9 @@ pub struct DiskImageDialog {
 pub struct DiskImageDialogResult {
     pub filename: PathBuf,
     pub size: usize,
-    pub scsi_id: usize,
+    /// The bus and the slot the new disk goes in
+    pub bus: String,
+    pub slot: String,
 }
 
 impl DiskImageDialog {
@@ -58,11 +64,14 @@ impl DiskImageDialog {
 
             ui.separator();
             ui.label(format!(
-                "{} The new disk will be attached at SCSI ID #{}.",
+                "{} The new disk will be attached at {}.",
                 egui_material_icons::icons::ICON_INFO,
-                self.scsi_id
+                self.place
             ));
-            ui.label("Machine should be reset after attaching new drives!");
+            // An HD20 takes its new image while the machine runs
+            if self.bus == bus_id::SCSI {
+                ui.label("Machine should be reset after attaching new drives!");
+            }
             ui.separator();
 
             egui::Sides::new().show(
@@ -75,7 +84,8 @@ impl DiskImageDialog {
                         self.result = Some(DiskImageDialogResult {
                             filename: PathBuf::from(&self.current_fn),
                             size,
-                            scsi_id: self.scsi_id,
+                            bus: self.bus.clone(),
+                            slot: self.slot.clone(),
                         });
                         self.open = false;
                     }
@@ -87,10 +97,16 @@ impl DiskImageDialog {
         });
     }
 
-    pub fn open(&mut self, scsi_id: usize, initial_path: &Path) {
-        let filename = format!("hdd{}.img", scsi_id);
+    pub fn open(&mut self, bus: &str, slot: &str, place: String, initial_path: &Path) {
+        let filename = if bus == bus_id::SCSI {
+            format!("hdd{}.img", slot)
+        } else {
+            format!("{}-{}.img", bus.to_lowercase(), slot)
+        };
         let full_path = initial_path.join(&filename);
-        self.scsi_id = scsi_id;
+        self.bus = bus.to_string();
+        self.slot = slot.to_string();
+        self.place = place;
         self.open = true;
         self.current_fn = full_path.to_string_lossy().into();
         self.current_size = 20.0;

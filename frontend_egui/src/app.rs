@@ -823,7 +823,14 @@ impl SnowGui {
             file.write_all(&[0])?;
             file.flush()?;
         }
-        self.emu.scsi_attach_hdd(result.scsi_id, &result.filename);
+        if result.bus == bus_id::SCSI {
+            let id = result.slot.parse()?;
+            self.emu.scsi_attach_hdd(id, &result.filename);
+        } else {
+            // A drive that can't be removed takes the new image
+            self.emu
+                .load_hard_disk(&result.bus, &result.slot, &result.filename);
+        }
         Ok(())
     }
 
@@ -1763,6 +1770,14 @@ impl SnowGui {
         fixed: bool,
     ) {
         if fixed {
+            if ui.button("New image...").clicked() {
+                self.create_disk_dialog.open(
+                    bus,
+                    slot,
+                    format!("{} #{}", bus, slot),
+                    &self.workspace_dir(),
+                );
+            }
             let item = if disk.media.is_some() {
                 "Change image..."
             } else {
@@ -2056,7 +2071,12 @@ impl SnowGui {
                 |ui| {
                     ui.set_min_width(Self::SUBMENU_WIDTH + 50.0);
                     if ui.button("Create new HDD image...").clicked() {
-                        self.create_disk_dialog.open(id, &self.workspace_dir());
+                        self.create_disk_dialog.open(
+                            bus_id::SCSI,
+                            &id.to_string(),
+                            format!("SCSI ID #{}", id),
+                            &self.workspace_dir(),
+                        );
                     }
                     if ui.button("Load HDD disk image...").clicked() {
                         self.hdd_dialog_target = (bus_id::SCSI.to_string(), id.to_string());
