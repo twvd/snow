@@ -19,7 +19,8 @@ use crate::renderer::AUDIO_QUEUE_LEN;
 use crate::tickable::Ticks;
 
 /// The pacer sleeps only once the machine is this far ahead, so it sleeps
-/// about a thousand times a second at most, whatever the machine
+/// about a thousand times a second at most, whatever the machine. A frame held
+/// until it is due is waited for exactly, about 60 times a second.
 const MIN_SLEEP: Duration = Duration::from_millis(1);
 
 /// How far the machine can fall behind before the pacer gives up catching
@@ -67,8 +68,9 @@ impl Pacer {
 
     /// Takes the time the machine has run, `ticks` of `frequency` Hz, and the
     /// blocks of samples queued to the host, and sleeps while the machine is
-    /// ahead of the host's clock
-    pub fn pace(&mut self, ticks: Ticks, frequency: Ticks, queued: Option<usize>) {
+    /// ahead of the host's clock. With `exact`, as when a frame is due at
+    /// `ticks`, it sleeps for however little the machine is ahead.
+    pub fn pace(&mut self, ticks: Ticks, frequency: Ticks, queued: Option<usize>, exact: bool) {
         let now = Instant::now();
         let due = match self.last {
             Some((last, due)) if ticks >= last => {
@@ -88,7 +90,7 @@ impl Pacer {
         self.last = Some((ticks, due));
 
         let ahead = due.saturating_duration_since(now);
-        if ahead >= MIN_SLEEP {
+        if ahead >= MIN_SLEEP || (exact && !ahead.is_zero()) {
             thread::sleep(ahead);
         }
     }
@@ -126,7 +128,7 @@ mod tests {
         let mut ticks = 0;
         while ticks < (FREQUENCY as f64 * seconds) as Ticks {
             ticks += batch;
-            pacer.pace(ticks, FREQUENCY, None);
+            pacer.pace(ticks, FREQUENCY, None, false);
         }
         start.elapsed()
     }
@@ -141,17 +143,17 @@ mod tests {
     #[test]
     fn does_not_wait_for_a_jump() {
         let mut pacer = Pacer::default();
-        pacer.pace(0, FREQUENCY, None);
+        pacer.pace(0, FREQUENCY, None, false);
         let start = Instant::now();
         // A second ahead, as after loading a save state
-        pacer.pace(FREQUENCY, FREQUENCY, None);
+        pacer.pace(FREQUENCY, FREQUENCY, None, false);
         assert!(start.elapsed() < Duration::from_millis(10));
     }
 
     #[test]
     fn does_not_catch_up_after_a_stall() {
         let mut pacer = Pacer::default();
-        pacer.pace(0, FREQUENCY, None);
+        pacer.pace(0, FREQUENCY, None, false);
         thread::sleep(Duration::from_millis(200));
         // Then the machine runs at its speed again, rather than flat out for
         // the 200 ms it lost

@@ -1972,6 +1972,11 @@ impl Tickable for Emulator {
             let batch = if paced { 1000 } else { 10000 };
             let mut steps = 10000;
             while steps > 0 && self.run {
+                // Hold the frames made in the batch until the pacer says they're due. A
+                // batch ends on a held frame, so that it's handed over on time.
+                if paced {
+                    crate::renderer::channel::hold_frames();
+                }
                 match self.config.cpu_run_steps(steps.min(batch)) {
                     Ok((done, reset)) => {
                         steps -= done;
@@ -1987,11 +1992,14 @@ impl Tickable for Emulator {
                         .audio_provider
                         .as_ref()
                         .and_then(|p| p.lock().unwrap().queued_blocks());
+                    let frame = crate::renderer::channel::frame_held();
                     self.pacer.pace(
                         self.config.native_ticks(),
                         self.config.bus_frequency(),
                         queued,
+                        frame,
                     );
+                    crate::renderer::channel::release_frames();
                     // Take the input that came during the batch or the sleep
                     // now, rather than up to 10000 steps later
                     if !self.command_recv.is_empty() {
@@ -1999,6 +2007,8 @@ impl Tickable for Emulator {
                     }
                 }
             }
+
+            crate::renderer::channel::release_frames();
 
             // Honour any writeback requests raised during this tick batch
             // (e.g. by the SWIM controller turning a drive motor off).
