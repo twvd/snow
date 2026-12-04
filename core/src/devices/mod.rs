@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
 use crate::debuggable::DebuggableProperties;
+use crate::lisa;
 use crate::mac::MacModel;
 use crate::mac::compact;
 #[cfg(feature = "ethernet")]
@@ -45,6 +46,10 @@ pub enum BusKind {
     IieDisk,
     /// The devices on the logic board
     BuiltIn,
+    /// The floppy controller of a Lisa, with its drives
+    LisaFdc,
+    /// The parallel port of a Lisa
+    LisaParallel,
 }
 
 /// A bus of a machine: a list of slots
@@ -321,6 +326,12 @@ pub enum DeviceModel {
     DaynaPortEsi30,
     UniDisk35,
     Apple525Drive,
+    Lisa400KDrive,
+    Lisa800KDrive,
+    LisaTwiggyDrive,
+    ProFile,
+    Widget,
+    LisaVideo,
 }
 
 impl DeviceModel {
@@ -359,6 +370,12 @@ impl DeviceModel {
             Self::DaynaPortEsi30 => &ethernet::dayna_si30::INFO,
             Self::UniDisk35 => &pds_iie::unidisk::INFO,
             Self::Apple525Drive => &pds_iie::disk::INFO,
+            Self::Lisa400KDrive => &lisa::fdc_sim::INFO_400K,
+            Self::Lisa800KDrive => &lisa::fdc_sim::INFO_800K,
+            Self::LisaTwiggyDrive => &lisa::fdc_sim::INFO_TWIGGY,
+            Self::ProFile => &lisa::profile_sim::INFO_PROFILE,
+            Self::Widget => &lisa::profile_sim::INFO_WIDGET,
+            Self::LisaVideo => &lisa::video::INFO,
         }
     }
 }
@@ -392,6 +409,10 @@ pub(crate) enum MadeDevice {
     Nubus(Box<dyn NubusSlot>),
     /// A card for a processor-direct slot
     Pds(Box<dyn PdsSlot>),
+    /// A drive for the floppy controller of a Lisa
+    LisaFloppy(Box<lisa::fdc_sim::Drive>),
+    /// A device for the parallel port of a Lisa
+    LisaParallel(Box<dyn lisa::profile_sim::ParallelDevice>),
 }
 
 /// The ROM file a device model needs, which the user provides
@@ -402,6 +423,9 @@ pub struct RomInfo {
     pub digests: &'static [&'static str],
     /// The device works without the file
     pub optional: bool,
+    /// Checks the file instead of the digests, for a ROM that differs from one unit to the
+    /// next, such as one holding a serial number
+    pub verify: Option<fn(&[u8]) -> bool>,
 }
 
 impl ModelInfo {

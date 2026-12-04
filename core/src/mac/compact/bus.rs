@@ -17,6 +17,7 @@ use crate::keymap::KeyEvent;
 use crate::mac::adb::{AdbEvent, AdbKeyboard, AdbMouse};
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
+use crate::mac::scsi::bus::ScsiBus;
 use crate::mac::scsi::controller::ScsiController;
 use crate::mac::sound::audiopath::{AudioPath, Panning, sample16, volume_gain};
 use crate::mac::swim::Swim;
@@ -81,7 +82,8 @@ pub struct CompactMacBus {
 
     mouse_ready: bool,
     pub(crate) swim: Swim,
-    pub(crate) scsi: ScsiController,
+    /// None on the Macs without SCSI
+    pub(crate) scsi: Option<ScsiController>,
 
     ram_mask: usize,
     rom_mask: usize,
@@ -190,7 +192,7 @@ impl CompactMacBus {
             },
             scc: Scc::new(RTXC_FREQUENCY),
             swim: Swim::new(model.fdd_hd(), BUS_FREQUENCY * swim_ticks_per_tick(model)),
-            scsi: ScsiController::new(),
+            scsi: model.has_scsi().then(ScsiController::new),
             mouse_ready: false,
 
             ram_mask: (ram_size - 1),
@@ -366,19 +368,21 @@ impl CompactMacBus {
 
     /// A9 is the controller's DACK: a pseudo-DMA data register read
     fn scsi_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
+        let scsi = self.scsi.as_mut()?;
         if addr & 0x200 != 0 {
-            return Some(self.scsi.read_dma().into());
+            return Some(scsi.read_dma().into());
         }
-        self.scsi.read(addr).map(u32::from)
+        scsi.read(addr).map(u32::from)
     }
 
     /// A9 is the controller's DACK: a pseudo-DMA data register write
     fn scsi_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
+        let scsi = self.scsi.as_mut()?;
         if addr & 0x200 != 0 {
-            self.scsi.write_dma(val as Byte);
+            scsi.write_dma(val as Byte);
             return Some(());
         }
-        self.scsi.write(addr, val as Byte)
+        scsi.write(addr, val as Byte)
     }
 
     fn scc_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
@@ -666,10 +670,22 @@ impl CompactMacBus {
         self.progkey_pressed.set();
     }
 
+    /// The SCSI bus, if the machine has one
+    pub(crate) fn scsi_mut(&mut self) -> Option<&mut ScsiBus> {
+        self.scsi.as_mut().map(|scsi| scsi.bus_mut())
+    }
+
+    /// Finishes the SCSI command in flight, if any
+    pub(crate) fn scsi_settle(&mut self) {
+        if let Some(scsi) = self.scsi.as_mut() {
+            scsi.settle();
+        }
+    }
+
     /// The bus with this id, for the emulator's device code
     pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
         match bus {
-            bus_id::SCSI if self.model.has_scsi() => Some(self.scsi.bus_mut()),
+            bus_id::SCSI => Some(self.scsi.as_mut()?.bus_mut()),
             bus_id::SWIM => Some(&mut self.swim),
             bus_id::BUILT_IN => Some(self),
             _ => None,
@@ -966,7 +982,9 @@ impl Tickable for CompactMacBus {
                 self.last_audiosample = audiosample;
             }
 
-            self.scsi.tick(ticks, ctx)?;
+            if let Some(scsi) = self.scsi.as_mut() {
+                scsi.tick(ticks, ctx)?;
+            }
             self.swim
                 .tick(ticks * swim_ticks_per_tick(self.model), ())?;
             self.scc.tick(ticks, ctx.bus_frequency);
@@ -992,7 +1010,11 @@ impl IrqSource for CompactMacBus {
             return Some(1);
         }
         // SCSI IRQs
-        if self.model >= MacModel::SE && self.scsi.get_irq() && !self.via.pb().scsi_int() {
+        if let Some(scsi) = &self.scsi
+            && self.model >= MacModel::SE
+            && scsi.get_irq()
+            && !self.via.pb().scsi_int()
+        {
             return Some(1);
         }
 
@@ -1141,8 +1163,8 @@ impl Debuggable for CompactMacBus {
             dbgprop_nest!("VIA (SY6522)", self.via),
         ];
 
-        if self.model.has_scsi() {
-            result.push(dbgprop_nest!("SCSI controller (NCR 5380)", self.scsi));
+        if let Some(scsi) = &self.scsi {
+            result.push(dbgprop_nest!("SCSI controller (NCR 5380)", scsi));
         }
 
         if self.model.has_adb() {

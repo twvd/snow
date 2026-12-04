@@ -29,6 +29,7 @@ use crate::mac::egret::Egret;
 use crate::mac::pds::Pds;
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
+use crate::mac::scsi::bus::ScsiBus;
 use crate::mac::scsi::controller::ScsiController;
 use crate::mac::sound::v8_sonora::{V8Sound, V8Variant};
 use crate::mac::swim::Swim;
@@ -794,6 +795,16 @@ impl LcIIIBus {
         self.progkey_pressed.set();
     }
 
+    /// The SCSI bus
+    pub(crate) fn scsi_mut(&mut self) -> Option<&mut ScsiBus> {
+        Some(self.scsi.bus_mut())
+    }
+
+    /// Finishes the SCSI command in flight, if any
+    pub(crate) fn scsi_settle(&mut self) {
+        self.scsi.settle();
+    }
+
     /// The bus with this id, for the emulator's device code
     pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
         match bus {
@@ -1197,14 +1208,17 @@ mod tests {
         let card = Box::new(PdsIIeCard::new());
         bus.pds.attach("0", MadeDevice::Pds(card)).unwrap();
         fn read(bus: &mut LcIIIBus, addr: Address) -> u32 {
-            match bus.access(BusAccess::<Bus68020>::read(addr, 1, 0)).unwrap() {
+            match bus
+                .access(BusAccess::<Bus68020>::read(addr, 1, 0, 0))
+                .unwrap()
+            {
                 BusResponse::Ack { data, .. } => data,
                 r => panic!("{addr:08X}: {r:?}"),
             }
         }
 
         let _ = bus
-            .access(BusAccess::<Bus68020>::write(0xFE00_0018, 1, 0x41, 0))
+            .access(BusAccess::<Bus68020>::write(0xFE00_0018, 1, 0x41, 0, 0))
             .unwrap();
         for base in [0xFE00_0000, 0xFEE0_0000, 0xEEE0_0000] {
             assert_eq!(read(&mut bus, base + 0x18), 0xC1, "registers at {base:08X}");

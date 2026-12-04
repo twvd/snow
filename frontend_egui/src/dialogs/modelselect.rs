@@ -11,9 +11,11 @@ use sha2::{Digest, Sha256};
 use snow_core::cpu_m68k::M68040;
 use snow_core::devices::{
     Bus, BusKind, Device, DeviceConfig, DeviceModel, DisplayInfo, FunctionConfig, FunctionInfo,
-    ModelInfo, RomInfo, bus_id, device_configs, models_for,
+    ModelInfo, RomInfo, built_in, bus_id, device_configs, models_for,
 };
 use snow_core::emulator::MouseMode;
+use snow_core::lisa::pfg;
+use snow_core::lisa::video::{DEFAULT_SERIAL, parse_serial};
 use snow_core::mac::maclc::pds_iie::IieDiskDevice;
 use snow_core::mac::{MacModel, MacMonitor};
 use strum::IntoEnumIterator;
@@ -268,15 +270,17 @@ impl ModelSelectionDialog {
         if !monitors.is_empty() {
             self.monitors = monitors;
         }
-        // The drives are the 800K drive or the 400K drive it replaces only on the Macs that
-        // have the checkbox
+        // The drives are an 800K drive, or the 400K drive it replaces only on the Macs that
+        // have the checkbox. The Lisa's 400K drive is on the 2/5 too, so it says nothing.
         let drives: Vec<_> = self
             .devices
             .iter()
-            .filter(|config| config.bus == bus_id::SWIM)
+            .filter(|config| config.bus == bus_id::SWIM || config.bus == bus_id::LISA_FDC)
             .filter_map(|config| config.model)
             .collect();
-        if drives.contains(&DeviceModel::Mac800KPwmDrive) {
+        if drives.contains(&DeviceModel::Mac800KPwmDrive)
+            || drives.contains(&DeviceModel::Lisa800KDrive)
+        {
             self.drive_800k = true;
         } else if drives.contains(&DeviceModel::Mac400KDrive) {
             self.drive_800k = false;
@@ -376,6 +380,48 @@ impl ModelSelectionDialog {
     }
 
     /// Where the device config of a slot is in the list, if the slot has a device
+    /// The serial number of the Lisa, in the PROM built in
+    fn lisa_serial_group(&mut self, ui: &mut egui::Ui) {
+        let error = self.lisa_serial_error();
+        // A PROM file has its own, and the Screen Kit's PROM none
+        let video = self
+            .config_index(bus_id::BUILT_IN, built_in::VIDEO)
+            .map(|index| &self.devices[index]);
+        let screen_kit = video.is_some_and(|config| {
+            matches!(&config.function, FunctionConfig::Display(display)
+                if display.monitor == Some(MacMonitor::LisaScreenKit))
+        });
+        let enabled = !screen_kit && video.is_none_or(|config| config.rom.is_none());
+        let mut serial = self.init_args.serial_number.clone().unwrap_or_default();
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Serial number:");
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut serial).hint_text(DEFAULT_SERIAL),
+                )
+                .on_hover_text(
+                    "20 digits. Software installed on a disk only runs with the number it was \
+                     installed under. Not used with a PROM file, which has its own, or the \
+                     Screen Kit, which has none.",
+                );
+                if let Some(error) = error {
+                    ui.label(
+                        egui::RichText::new(egui_material_icons::icons::ICON_ERROR)
+                            .color(egui::Color32::DARK_RED),
+                    )
+                    .on_hover_text(error);
+                }
+            });
+        });
+        self.init_args.serial_number = Some(serial).filter(|serial| !serial.is_empty());
+    }
+
+    fn lisa_serial_error(&self) -> Option<String> {
+        let serial = self.init_args.serial_number.as_ref()?;
+        parse_serial(serial).err().map(|e| e.to_string())
+    }
+
     fn config_index(&self, bus: &str, slot: &str) -> Option<usize> {
         self.devices
             .iter()
@@ -501,9 +547,14 @@ impl ModelSelectionDialog {
 
         // Validate checksum
         let rom_data = fs::read(path).map_err(|e| anyhow!("Invalid {}: {}", rom.label, e))?;
-        let digest = Sha256::digest(&rom_data);
-        let digest: String = digest.iter().map(|byte| format!("{:02x}", byte)).collect();
-        if rom.digests.contains(&digest.as_str()) {
+        let valid = if let Some(verify) = rom.verify {
+            verify(&rom_data)
+        } else {
+            let digest = Sha256::digest(&rom_data);
+            let digest: String = digest.iter().map(|byte| format!("{:02x}", byte)).collect();
+            rom.digests.contains(&digest.as_str())
+        };
+        if valid {
             Ok(true)
         } else {
             bail!("Invalid {}.", rom.label)
@@ -648,13 +699,22 @@ impl ModelSelectionDialog {
             }
 
             ui.separator();
+            if self.selected_model.is_lisa() && self.init_args.mouse_mode == MouseMode::Absolute {
+                self.init_args.mouse_mode = MouseMode::RelativeHw;
+            }
             egui::Grid::new("model_grid_mouse").show(ui, |ui| {
                 ui.label("Mouse emulation:");
                 egui::ComboBox::new(egui::Id::new("mouse_mode"), "")
                     .selected_text(format!("{}", self.init_args.mouse_mode))
                     .show_ui(ui, |ui| {
                         for v in MouseMode::iter() {
-                            ui.selectable_value(&mut self.init_args.mouse_mode, v, v.to_string());
+                            // The Lisa's mouse only reports motion
+                            let possible =
+                                !(self.selected_model.is_lisa() && v == MouseMode::Absolute);
+                            ui.add_enabled_ui(possible, |ui| {
+                                ui.selectable_value(&mut self.init_args.mouse_mode, v, v.to_string())
+                                    .on_disabled_hover_text("The Lisa's mouse only reports motion");
+                            });
                         }
                     });
                 ui.end_row();
@@ -683,7 +743,24 @@ impl ModelSelectionDialog {
                     });
             }
 
+            // The options of the Lisa's hardware
+            self.drive_checkbox(
+                ui,
+                BusKind::LisaFdc,
+                DeviceModel::Lisa800KDrive,
+                "Use an 800K floppy drive, for MacWorks Plus",
+            );
+            if pfg::fits(self.selected_model) {
+                ui.checkbox(
+                    &mut self.init_args.pfg_enabled,
+                    "X/Lisa PFG in the SCC socket, for MacWorks Plus II",
+                );
+            }
+
             ui.collapsing("Advanced", |ui| {
+                if self.selected_model.is_lisa() {
+                    self.lisa_serial_group(ui);
+                }
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.pram_enabled, "Persist PRAM");
@@ -709,7 +786,12 @@ impl ModelSelectionDialog {
                 });
                 ui.group(|ui| {
                     ui.vertical(|ui| {
-                        self.drive_checkbox(ui);
+                        self.drive_checkbox(
+                            ui,
+                            BusKind::Swim,
+                            DeviceModel::Mac800KPwmDrive,
+                            "Use 800K floppy drive on Macintosh 128K/512K",
+                        );
                         ui.checkbox(
                             &mut self.init_args.audio_disabled,
                             "Disable audio (sync to video)",
@@ -814,7 +896,8 @@ impl ModelSelectionDialog {
                 |ui| {
                     let can_proceed = self.main_rom_valid
                         && self.rom_checks.values().all(|check| check.valid)
-                        && self.has_screen();
+                        && self.has_screen()
+                        && (!self.selected_model.is_lisa() || self.lisa_serial_error().is_none());
 
                     if ui
                         .add_enabled(can_proceed, egui::Button::new("Load and run"))
@@ -828,6 +911,9 @@ impl ModelSelectionDialog {
                             MacModel::LC | MacModel::LCII | MacModel::LCIII | MacModel::LC475
                         ) {
                             self.init_args.fpu_enabled = false;
+                        }
+                        if !pfg::fits(self.selected_model) {
+                            self.init_args.pfg_enabled = false;
                         }
 
                         self.result = Some(ModelSelectionResult {
@@ -1147,11 +1233,10 @@ impl ModelSelectionDialog {
         }
     }
 
-    /// The checkbox that gives a Mac with 400K drives the 800K drive that fits it
-    fn drive_checkbox(&mut self, ui: &mut egui::Ui) {
-        let drive = DeviceModel::Mac800KPwmDrive;
+    /// The checkbox that gives a machine with 400K drives the 800K drive that fits it
+    fn drive_checkbox(&mut self, ui: &mut egui::Ui, kind: BusKind, drive: DeviceModel, text: &str) {
         let buses = self.selected_model.buses();
-        let Some(bus) = buses.iter().find(|bus| bus.kind == BusKind::Swim) else {
+        let Some(bus) = buses.iter().find(|bus| bus.kind == kind) else {
             return;
         };
         if !models_for(bus.kind, self.selected_model).any(|info| info.model == drive) {
@@ -1167,7 +1252,7 @@ impl ModelSelectionDialog {
             .iter()
             .all(|slot| model_in(self, &slot.id) == Some(drive));
         let mut checked = current;
-        ui.checkbox(&mut checked, "Use 800K floppy drive on Macintosh 128K/512K");
+        ui.checkbox(&mut checked, text);
         if checked != current {
             self.drive_800k = checked;
             self.set_800k_drives(checked);
@@ -1175,20 +1260,24 @@ impl ModelSelectionDialog {
     }
 
     /// Puts the 800K drive in every slot of the floppy bus, or the drive the Mac model has
-    /// there, on a Mac model that takes that drive
+    /// there, on a Mac model that takes that drive: the Mac 128K/512K, or the Lisa 2/10
     fn set_800k_drives(&mut self, on: bool) {
-        let drive = DeviceModel::Mac800KPwmDrive;
         let buses = self.selected_model.buses();
-        let Some(bus) = buses.iter().find(|bus| bus.kind == BusKind::Swim) else {
-            return;
-        };
-        if !models_for(bus.kind, self.selected_model).any(|info| info.model == drive) {
-            return;
-        }
-        for slot in &bus.slots {
-            // Back to the drive the Mac model has
-            let own = slot.device.as_ref().map(|device| device.model);
-            self.choose(&bus.id, &slot.id, if on { Some(drive) } else { own });
+        for (kind, drive) in [
+            (BusKind::Swim, DeviceModel::Mac800KPwmDrive),
+            (BusKind::LisaFdc, DeviceModel::Lisa800KDrive),
+        ] {
+            let Some(bus) = buses.iter().find(|bus| bus.kind == kind) else {
+                continue;
+            };
+            if !models_for(bus.kind, self.selected_model).any(|info| info.model == drive) {
+                continue;
+            }
+            for slot in &bus.slots {
+                // Back to the drive the Mac model has
+                let own = slot.device.as_ref().map(|device| device.model);
+                self.choose(&bus.id, &slot.id, if on { Some(drive) } else { own });
+            }
         }
     }
 
@@ -1375,7 +1464,7 @@ impl ModelSelectionDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snow_core::devices::{CdromConfig, DisplayConfig, built_in, bus_id};
+    use snow_core::devices::{CdromConfig, DisplayConfig};
 
     #[test]
     fn a_built_in_ethernet_gets_an_ethernet_config() {
@@ -1664,6 +1753,22 @@ mod tests {
         // Any file that can be read, when the check is off
         assert!(check(rom, Some(&file), true).unwrap());
         assert!(check(rom, Some(&dir.join("none")), true).is_err());
+
+        // A ROM with its own check, which the digests don't replace
+        fn starts_with_lisa(data: &[u8]) -> bool {
+            data.starts_with(b"LISA")
+        }
+        let rom = RomInfo {
+            label: "Test ROM",
+            // Of "MAC"
+            digests: &["1f6368e6ecc0aa626f29ac4e81f7d034e5417d0bed2dca558ddc9be0ecd9d081"],
+            optional: false,
+            verify: Some(starts_with_lisa),
+        };
+        fs::write(&file, b"LISA").unwrap();
+        assert!(check(&rom, Some(&file), false).unwrap());
+        fs::write(&file, b"MAC").unwrap();
+        assert!(check(&rom, Some(&file), false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
