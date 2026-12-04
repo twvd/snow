@@ -129,6 +129,10 @@ pub struct AppSettings {
 
     pub native_file_dialogs: bool,
     pub hide_mode_toasts: bool,
+    /// In fullscreen on a variable refresh rate display, redraw once per frame
+    /// of the machine, so the display refreshes at its rate
+    #[serde(default)]
+    pub vrr: bool,
     pub fastforward_limit_enabled: bool,
     pub fastforward_limit: f64,
     pub dynamic_fastforward: bool,
@@ -179,6 +183,7 @@ impl Default for AppSettings {
             fd_afp_dir: Default::default(),
             native_file_dialogs: false,
             hide_mode_toasts: false,
+            vrr: false,
             fastforward_limit_enabled: false,
             fastforward_limit: 2.0,
             dynamic_fastforward: false,

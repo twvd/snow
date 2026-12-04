@@ -1,7 +1,9 @@
 use anyhow::{Result, anyhow};
 use sdl2::Sdl;
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
-use snow_core::renderer::{AudioBuffer, AudioProvider, AudioReceiver, AudioSink, ChannelAudioSink};
+use snow_core::renderer::{
+    AUDIO_QUEUE_LEN, AudioBuffer, AudioProvider, AudioReceiver, AudioSink, ChannelAudioSink,
+};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,9 +26,10 @@ thread_local! {
 struct SDLAudioCallback {
     recv: AudioReceiver,
     exch: Arc<SDLAudioExchange>,
-    /// When true, play silence while waiting for the audio receiver to fill up.
-    /// Prebuffering prevents audio interruptions if the emulator doesn't deliver
-    /// samples in time for playback.
+    /// When true, play silence while waiting for the audio receiver to fill
+    /// halfway. Prebuffering prevents audio interruptions if the emulator
+    /// doesn't deliver samples in time for playback. The other half is room
+    /// for the emulator to run ahead without waiting.
     prebuffering: bool,
     /// An extra layer of buffering to solve these problems:
     /// - SDL audio buffers must have a power-of-2 length
@@ -39,6 +42,8 @@ struct SDLAudioCallback {
 struct SDLAudioExchange {
     mute: AtomicBool,
     underrun: AtomicBool,
+    /// The callback plays from the queue, rather than wait for it to fill
+    playing: AtomicBool,
 }
 
 /// Holds the SDL AudioDevice solely to prevent it from being dropped.
@@ -74,8 +79,9 @@ impl AudioCallback for SDLAudioCallback {
         // Last tested on MacOS Sequoia, SDL 2.32.8.
 
         if self.prebuffering {
-            if self.recv.is_full() {
+            if self.recv.len() >= AUDIO_QUEUE_LEN / 2 {
                 self.prebuffering = false;
+                self.exch.playing.store(true, Ordering::Relaxed);
             } else {
                 out.fill(0.0);
                 return;
@@ -119,6 +125,7 @@ impl AudioCallback for SDLAudioCallback {
             self.active_samples.clear();
 
             self.prebuffering = true;
+            self.exch.playing.store(false, Ordering::Relaxed);
             self.exch.underrun.store(true, Ordering::Relaxed);
         }
     }
@@ -162,6 +169,14 @@ impl SDLAudioStream {
 
     pub fn is_underrun(&self) -> bool {
         self.exch.underrun.load(Ordering::Relaxed)
+    }
+
+    /// Blocks queued, or None when the stream doesn't play from the queue
+    fn queued_blocks(&self) -> Option<usize> {
+        self.exch
+            .playing
+            .load(Ordering::Relaxed)
+            .then(|| self.channel_sink.queued())
     }
 
     pub fn is_muted(&self) -> bool {
@@ -230,5 +245,9 @@ impl AudioProvider for SDLAudioProvider {
         self.streams.push(stream.clone());
         let stream_sink = SDLAudioStreamSink { stream };
         Ok(Box::new(stream_sink))
+    }
+
+    fn queued_blocks(&self) -> Option<usize> {
+        self.streams.first()?.queued_blocks()
     }
 }

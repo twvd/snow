@@ -291,9 +291,12 @@ impl LcIIIBus {
     }
 
     pub fn set_audio_provider(&mut self, provider: &mut dyn AudioProvider) -> Result<()> {
-        // The sample rate is 22.257 kHz, rounded down to a commonly used value
         let sink = provider
-            .create_stream(22050, AUDIO_CHANNELS as u8, AUDIO_BUFFER_SAMPLES as u16)
+            .create_stream(
+                (C16M_FREQUENCY / self.sound.sample_period()) as i32,
+                AUDIO_CHANNELS as u8,
+                AUDIO_BUFFER_SAMPLES as u16,
+            )
             .unwrap_or_else(|_| null_audio_sink());
         self.sound.set_sink(sink);
 
@@ -761,6 +764,12 @@ impl LcIIIBus {
     #[inline(always)]
     pub const fn bus_frequency(&self) -> Ticks {
         BUS_FREQUENCY
+    }
+
+    /// Time the machine has run, in ticks of bus_frequency(), however fast the
+    /// CPU is overclocked
+    pub fn native_ticks(&self) -> Ticks {
+        self.native_clock.native_ticks()
     }
 
     /// Sets the frequency of the bus, or goes back to the one of the real
