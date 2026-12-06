@@ -1181,8 +1181,8 @@ mod tests {
     fn swim_sense(swim: &mut crate::mac::swim::Swim) -> bool {
         use crate::bus::BusMember;
 
-        swim.read(Q7L);
-        let status = swim.read(Q6H).unwrap();
+        swim.read(Q6H);
+        let status = swim.read(Q7L).unwrap();
         swim.read(Q6L);
         status & 0x80 != 0
     }
