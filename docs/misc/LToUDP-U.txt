@@ -1,0 +1,285 @@
+LToUDP-U - Opportunistic Unicast extension to LToUDP
+====================================================
+
+Proposal 1.0 - 2026-12-06
+
+
+Introduction
+------------
+
+LToUDP is a very simple protocol encapsulating AppleTalk (LocalTalk) LLAP frames
+in multicast UDP packets. It sends those packets to multicast group
+239.192.76.84, port 1954. An LToUDP node simply subscribes to this group to
+receive the encapsulated localtalk packets and sends to that group to send.
+
+The encapsulation is trivial, the LLAP packet is prepended with a sender ID
+(hopefully unique, used to avoid the sender hearing its own echo on multicast)
+and sent otherwise unmodified. The sender ID is a bit fragile as there is no
+mechanism to guarantee uniqueness, but this is beyond the scope of this proposal.
+
+The problem
+-----------
+
+While this works well on wired ethernet, multicast comes with a number of
+challenges on Wifi.
+
+Multicasts are sent at a low rate with no ack or resend, so they are MUCH more
+likely to be lost on networks with less than optimal signal strength. This also
+forces the radios to operate at a lower rate for potentially extended amounts of
+time, thus negatively impacting other traffic on the same network.
+
+Another issue is that multicast packets are typically held by the access point
+until the next DTIM beacon, which means they can be delayed by hundreds of
+milliseconds, which is of course very slow but is also problematic for
+LocalTalk node ID discovery.
+
+This can be made worse by Wifi radios set with power saving mode enabled.
+
+As an example, I've run a little test, between two machines running Linux
+and between a machine running Linux and a Raspberry Pi Pico 2W running
+some custom firmware at two different distances from the AP. The AP is a
+fairly modern 3 band Wifi 7 AP running the latest OpenWrt. Powersave
+disabled on Wifi everywhere.
+
+The sender is a PC using wired ethernet to the access point in the "Pico, -79 dBm"
+experiment, and a PC using a modern Wifi 7 adapter on the same network in the
+other cases.
+
+The receiver is the Pico or the Laptop.
+
+  Unicast
+    +---------------+-------+------------+
+    |     Echo      | Lost  |   Median   |
+    +---------------+-------+------------+
+    | Pico, -79 dBm | 4.5%  |   94 ms    |
+    | Pico, -59 dBm | 0.0%  |  14-22 ms  |
+    | Laptop        | 0.0%  |   3.4 ms   |
+    +---------------+-------+------------+
+
+  Multicast
+    +---------------+---------+------------+
+    |     Echo      |  Lost   |   Median   |
+    +---------------+---------+------------+
+    | Pico, -79 dBm |  41.8%  |   278 ms   |
+    | Pico, -59 dBm | 12-22%  | 257-282 ms |
+    | Laptop        |  21.5%  |   261 ms   |
+    +---------------+---------+------------+
+
+Note: I didn't measure the RSSI of the laptop but it was sitting next to
+the Pico at the -59 dBm experiment.
+
+The end result in practice is that LToUDP over Wifi can be very slow and
+unreliable as a result, notably on networks with less than optimal signal
+strength.
+
+Another example: Two machines. Both running Fedora 45. Both tests using
+System 7.1 in Snow. Same access point (a modern Wifi 7 running OpenWRT)
+
+ - Machine 1, Laptop on 2.4 GHz wifi. RSSI -55 dBm. Snow emulating a
+   Mac Plus with System 7.1
+ - Machine 2, Fast PC (Ryzen 9) on 5 GHz wifi. RSSI -63 dBm. Snow
+   emulating a Quadra 700 with File Sharing enabled in System 7.1
+
+The test is copying a 455kB file from Machine 2 to Machine 1 (Machine 1
+mounts Machine 2's AFP share and copies the file to its hard disk).
+
+With the current implementation of LToUDP, the copy takes about 4 min
+(give or take a handful of seconds).
+
+With a proof-of-concept implementation of the proposal below, it takes
+between 22 and 24s.
+
+The same test was run with the client on a Mac LC III behind a Pico 2W
+based localtalk to LToUDP bridge I'm currently working on (it will be
+open sourced soon) with similar results (around 24s with the updated
+protocol, I gave up half way through the copy without). That was with
+a Pico far away from the AP with a poor RSSI of -79 dBm.
+
+Proposal
+--------
+
+This proposal is for a very simple and fully backwards compatible addition to
+the LToUDP protocol to overcome this issue at least partially.
+
+The basic idea is very simple: Opportunistically send the UDP datagrams for
+unicast LLAP data packets (ie. not broadcasts, nor ENQ or ACK) using unicast
+UDP packets when the sender happens to "remember" that the destination node
+is capable of accepting them (and knows its unicast IP address & port number).
+
+This is entirely opportunistic, the sender can have poor memory and just use
+multicast, whatever "peer cache" the sender maintains can thus be lossy, as
+small as a single entry and/or regularly blown up without more consequences
+than just reverting to multicast for packets to that peer.
+
+The overview of what needs to happen for this to work is:
+
+ 1. Endpoints supporting this implementation open two different sockets: The
+ existing multicast socket (M) and a separate normal "unicast" (U) UDP socket
+ with the classic dynamically allocated port number. They receive multicast
+ packets from M normally and may receive unicast packets from U. This is
+ necessary since multiple LToUDP endpoints can exist on the same IP address,
+ and helps differentiate the old and new implementations (see below).
+
+ 2. All UDP packets are sent via socket U, multicast or not. Initially these are
+ all multicast and are sent to the multicast group normally. This should have no
+ impact on the existing implementations, as packets can be sent from any port to
+ the multicast group and existing receivers are expected to not see the difference.
+ 
+ 3. Endpoints have a (small) cache of peers indexed by appletalk node number.
+ For each cached peer, the cache maintains a state variable, which among others
+ can indicate whether the peer supports receiving unicast packets, and which IP
+ and port number to send them to. The cache also contains two timestamps:
+ A last_received timestamp and a probe timestamp (see below).
+ Note: As seen below, the cache will not cache entries for hosts sending from
+ port 1954 ie. legacy implementations.
+
+ 4. When sending an LLAP data packet (not broadcast, not ENQ or ACK), if the peer
+ has a valid cache entry that indicates that it supports unicast, the sender sends
+ the packet to that unicast IP and port instead of the multicast group.
+ 
+ 5. When the receiver receives a unicast packet on its U socket with a valid
+ LLAP type (not 00), it creates or updates the corresponding cache entry based
+ on the source IP and port number of the received packet. The peer is marked as
+ supporting unicast and the last_received timestamp is updated.
+
+ 6. And now the magic to make it work :-) When the receiver receives a multicast
+ data packet (not ENQ) (on its M socket) whose source port number is not 1954, it
+ has a tentative unicast peer. Here's what happens:
+     - First check for a cache entry for the source appletalk node.
+     - If none exists one is created
+     - If the entry already indicates unicast support, and the IP & port match
+       nothing special happens.
+     - If the entry exists but has an IP & port mismatch, it is invalidated and
+       treated as a new entry
+     - If the entry is new (or was just invalidated), the state is set to
+       "tentative". The probe_timestamp is bumped, and the receiver sends a probe
+       packet back to the source IP/port. A probe packet is described below.
+       It's a unicast packet to the source's IP and port, which contains an invalid
+       LLAP packet type (00) that will be dropped if it ever reaches a Mac.
+       The probe packet has an LLAP destination node copied from the source
+       node of the original multicast and an invalid source node (00) as the
+       LToUDP bridge doesn't know its own Mac's node(s).
+     - If the entry was already in "tentative" state, the probe_timestamp is checked
+       and a new probe is sent only if the previous probe is at least PROBE_TIMEOUT
+       old (TBD, maybe a few seconds).
+       This is to avoid sending a probe for every multicast packet received if ever
+       an implementation exists that uses a separate port for sending but doesn't
+       support this protocol.
+ Note: Old implementations send from port 1954 and will thus never see a probe
+ though even if they do, the Mac will just ignore it due to being of an invalid
+ LLAP type.
+
+ 7. When the receiver receives a probe (invalid LLAP type 00, source node 00),
+ and the signature field matches (it's not some random unrelated packet), it sends
+ a probe response back to the sender IP/port. The probe response is the same packet
+ as the probe but with the source node set to the destination node of the probe
+ packet and the destination node set to 00. The reason for that two way exchange is
+ again that the bridge doesn't want to keep track of its Mac's node ID(s).
+ This process is autonomous and doesn't involve the cache.
+
+ 8. When the receiver receives a probe response (invalid LLAP type 00, destination
+ node 00, valid signature), it can now update the cache entry for the sender and mark
+ it as supporting unicast (and update the timestamp) using the source node in the
+ probe response packet as cache index. It of course needs to check that the source IP
+ and port match what's in the cache. If they don't, ignore the probe response.
+
+ 9. When receiving a multicast packet from port 1954 (old implementation), invalidate
+ a cache entry for that packet source node if there is one as the node number has been
+ taken over by an old implementation.
+
+And that's pretty much it. What will happen in practice is:
+
+ - Node A sends to any destination node from port U (multicast)
+ - Node B notices the source port, sends a probe back to A (and processes the packet
+   normally, ie forwards to the Mac).
+ - Node A receives the probe. It sends a probe response to B
+ - Node B receives the response, marks Node A as supporting unicast. From that point
+   onwards, packets from B to A are unicast
+ - Now one of two things happens:
+   a)- Node B sends a unicast packet to node A. Node A marks node B as supporting
+       unicast and uses that onwards.
+   b)- Node B had already sent a multicast (to any node), so A sent a probe to B,
+       B sent a probe response back to A, and node A marks node B as supporting
+       unicast and uses that onwards. IE. The same process the other way around.
+
+Now node A and B talk unicast to each other.
+
+Note: In step 6, the multicast received is *any* LLAP multicast. It is not necessarily
+targeted at the receiver. It doesn't matter. That means in practice that as soon as
+traffic starts happening, all new implementations will start sending probes to each
+other.
+
+Because the bridge doesn't know (and doesn't want to know) the Mac's node(s) (it may
+have more than one), the probe mechanism relies on sending back to the original
+multicast sender its own node ID, which then comes back along with the probe
+response. This is also why Node A discovering Node B doesn't mean B knows about A
+yet.
+
+
+Refinement(s)
+-------------
+
+Only one refinement suggested at this point:
+
+The last_received timestamp. You notice it wasn't used, just set. The idea is
+to deal with cases where a node goes away completely and gets replaced by a new
+machine on the same node numbers. That new machine may not support our protocol.
+So the idea here is to discard a cache entry if no unicast packet has been seen from
+that node for NODE_TIMEOUT time (tentatively a few seconds as well). This could
+be done lazily (at send time check the timestamp before considering an entry
+valid) or via a background scrubber, but lazily is probably sufficient and
+simpler.
+
+
+Probe packet format
+-------------------
+
+The probe is a 14-byte unicast sent from the U socket:
+
+  offset  size  field
+  0       4     sender ID      As in every LToUDP packet
+  4       1     destination    LLAP destination (see below)
+  5       1     source         LLAP source (see below)
+  6       1     0x00           Invalid LLAP type
+  7       2     length         bytes after LLAP header: 7 (big endian, see below)
+  9       4     signature      'L' 'T' 'U' 0x01  (0x01 = version)
+  13      1     capabilities   bit 0 = unicast supported
+
+The idea is that existing Localtalk implementations will discard the probe packet
+due to its invalid LLAP type.
+
+The "length" field is there because the SCC localtalk implementations will read it
+whenever bit 7 of the type is not set and interpret it as the DDP length
+and use it to know how many bytes to read. So if the probe packet is sent to the
+Mac accidentally (by an old implementation) on an actual SCC bridge, not doing
+this would cause the probes to show as receive errors on the Mac. Not a huge
+deal but...
+
+The capabilities field is 8 bits, leaving room for future extensions, it has one
+bit defined so far: bit 0, CAP_UNICAST, "accepts unicast"
+
+The signature is there just in case some existing software or device we don't
+know about plays games with type 0x00 packets already (though I am not aware
+of any).
+
+I have verified (using an AI agent to disassemble Apple's localtalk drivers
+for a variety of ROM and System versions, including Open Transport) that a
+packet of type 0x00 is dropped by every driver checked: Plus ROM, AppleTalk
+58 on System 7.x, Open Transport 1.1.2 and 1.3.
+
+Remaining issues
+----------------
+
+This doesn't fix packets that must remain multicast, ie, LLAP broadcasts, ENQs
+and ACKs. So the ENQ packets used for node number discovery are unfortunately
+going to remain delayed and lossy, increasing the risk of duplicate node assignment.
+
+A subsequent refinement could be done that is orthogonal to this proposal to help
+with this, which is to have LToUDP bridges maintain their own network "map" by
+regularly sending ENQs in the background, increasing the chance that by the time
+the Mac starts its own AppleTalk discovery, the bridge has learned enough to
+manufacture "node used" answers for node numbers it knows are not free (nodes
+it doesn't know about still go to the network). Like any real discovery protocol
+this is more complex and error prone, as the bridge would have to keep its map
+up to date, deal with nodes disappearing, re-appearing, and is not 100% fool proof.
+It's beyond the scope of this proposal.
