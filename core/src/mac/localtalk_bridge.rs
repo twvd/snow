@@ -143,7 +143,7 @@ impl std::fmt::Display for LocalTalkStatus {
 pub struct LocalTalkBridge {
     /// UDP socket for multicast communication (None in private mode)
     socket: Option<UdpSocket>,
-    /// Sender ID for loopback detection (typically process ID)
+    /// Sender ID for loopback detection, random at start
     sender_id: u32,
     /// Our node address (set from SCC WR6, also learned from outgoing packets)
     node_address: u8,
@@ -204,13 +204,12 @@ impl LocalTalkBridge {
         // Join the multicast group
         socket.join_multicast_v4(&LTOUDP_MULTICAST, &Ipv4Addr::UNSPECIFIED)?;
 
+        let bridge = Self::with_socket(socket)?;
         info!(
-            "LocalTalk bridge started on port {}, multicast {}, sender_id={}",
-            LTOUDP_PORT,
-            LTOUDP_MULTICAST,
-            std::process::id()
+            "LocalTalk bridge started on port {}, multicast {}, sender_id={:08x}",
+            LTOUDP_PORT, LTOUDP_MULTICAST, bridge.sender_id
         );
-        Self::with_socket(socket)
+        Ok(bridge)
     }
 
     /// Create a bridge on an already bound socket
@@ -218,8 +217,9 @@ impl LocalTalkBridge {
         // Set non-blocking for polling
         socket.set_nonblocking(true)?;
 
-        // Use process ID as sender ID for loopback detection
-        let sender_id = std::process::id();
+        // A random sender ID: process IDs can be the same on two hosts,
+        // and a peer with our ID drops everything we send as its own
+        let sender_id = rand::random();
 
         Ok(Self {
             socket: Some(socket),
@@ -290,7 +290,7 @@ impl LocalTalkBridge {
 
         Ok(Self {
             socket: None,
-            sender_id: std::process::id(),
+            sender_id: rand::random(),
             node_address: 0,
             server_node,
             address_search_mode: false,
