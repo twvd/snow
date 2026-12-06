@@ -1394,6 +1394,18 @@ impl SnowGui {
                         egui::Slider::new(&mut self.displays[0].scale, 0.5..=4.0)
                             .text("Display scale"),
                     );
+                    ui.checkbox(&mut self.displays[0].frame_enabled, "Macintosh frame");
+                    ui.checkbox(&mut self.displays[0].real_size, "Real size (with frame)");
+                    if self.displays[0].real_size {
+                        ui.add(
+                            egui::Slider::new(&mut self.displays[0].real_diag_cm, 10.0..=40.0)
+                                .text("Screen diagonal (cm)"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.displays[0].monitor_diag_in, 10.0..=40.0)
+                                .text("Monitor diagonal (inch)"),
+                        );
+                    }
                     ui.menu_button("Display position", |ui| {
                         ui.radio_value(
                             &mut self.workspace.framebuffer_mode,
