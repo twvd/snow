@@ -11,7 +11,7 @@ use crate::devices::{
     DisplayStatus, FunctionConfig, FunctionInfo, FunctionMut, ModelInfo, RomInfo,
 };
 use crate::emulator::EmuContext;
-use crate::mac::MacModel;
+use crate::mac::{MacModel, VideoTiming};
 use crate::renderer::channel::ChannelRenderer;
 use crate::renderer::{DisplayBuffer, FrameReceiver, MONOCHROME_LUT, render_packed};
 use crate::tickable::{Tickable, Ticks};
@@ -40,6 +40,9 @@ impl SE30Video {
 
     /// Visible lines in one frame
     const V_VISIBLE_LINES: usize = 342;
+
+    /// As the compact Macs: 704 x 370 dots at 15.6672 MHz (60.15 Hz)
+    const TIMING: VideoTiming = VideoTiming::new(704, 370, 15_667_200);
 
     /// Total visible dots in one frame.
     const FRAME_VISIBLE_DOTS: usize = Self::H_VISIBLE_DOTS * Self::V_VISIBLE_LINES;
@@ -224,12 +227,13 @@ impl Tickable<&dyn EmuContext> for SE30Video {
         if !self.vblank_enable {
             self.vblank_irq = false;
         }
-        if self.vblank_ticks >= ctx.bus_frequency() / 60 {
+        let period = Self::TIMING.frame_period(ctx.bus_frequency());
+        if self.vblank_ticks >= period {
             if self.renderer.frame_wanted() {
                 self.render()?;
             }
 
-            self.vblank_ticks -= ctx.bus_frequency() / 60;
+            self.vblank_ticks -= period;
             if self.vblank_enable {
                 self.vblank_irq = true;
             }

@@ -11,8 +11,7 @@
 //! is where those are expected to start from. Only PrimeTime is here for now.
 
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::bus::access::{Bus68040, BusAccess, BusResponse, bus_access_long};
 use crate::bus::native_clock::{C16M_FREQUENCY, DeviceCycle, NativeClock};
@@ -31,6 +30,7 @@ use crate::mac::cuda::Cuda;
 use crate::mac::dma::{self, DmaOps, DmaOutcome, DmaRam};
 use crate::mac::macii::via2::Via2;
 use crate::mac::maclc::via::Via;
+use crate::mac::pace_frame;
 use crate::mac::pds::Pds;
 use crate::mac::quadra::dafb::Dafb;
 use crate::mac::rtc::Rtc;
@@ -1060,6 +1060,12 @@ impl Lc475Bus {
         BUS_FREQUENCY
     }
 
+    /// Time the machine has run, in ticks of bus_frequency(), however fast the
+    /// CPU is overclocked
+    pub fn native_ticks(&self) -> Ticks {
+        self.native_clock.native_ticks()
+    }
+
     /// Sets the frequency of the bus, or goes back to the one of the real
     /// hardware
     pub fn set_overclock(&mut self, bus_frequency: Option<u64>) {
@@ -1322,27 +1328,7 @@ impl Tickable for Lc475Bus {
         while self.vblank_clock >= ctx.bus_frequency / 60 {
             self.vblank_clock -= ctx.bus_frequency / 60;
 
-            match self.speed {
-                EmulatorSpeed::Video => {
-                    // Sync to 60 fps video
-                    let frametime = self.vblank_time.elapsed().as_micros() as u64;
-                    const DESIRED_FRAMETIME: u64 = 1_000_000 / 60;
-                    self.vblank_time = Instant::now();
-                    if frametime < DESIRED_FRAMETIME {
-                        thread::sleep(Duration::from_micros(DESIRED_FRAMETIME - frametime));
-                    }
-                }
-                EmulatorSpeed::FastForward(max_speed) => {
-                    // Cap to the requested speedup multiplier
-                    let frametime = self.vblank_time.elapsed().as_micros() as u64;
-                    let desired_frametime = (1_000_000.0 / (60.0 * max_speed)) as u64;
-                    self.vblank_time = Instant::now();
-                    if frametime < desired_frametime {
-                        thread::sleep(Duration::from_micros(desired_frametime - frametime));
-                    }
-                }
-                _ => {}
-            }
+            pace_frame(self.speed, &mut self.vblank_time);
         }
 
         self.scc.tick(native_ticks, ctx.bus_frequency);

@@ -328,6 +328,9 @@ impl SnowGui {
     const MODE_TOAST_KIND: u32 = 0;
     const ZOOM_FACTORS: [f32; 8] = [0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0];
     const SUBMENU_WIDTH: f32 = 175.0;
+    /// Whether the variable refresh rate option is offered. Not on macOS, where
+    /// a display link paces the redraws (frame_pacer).
+    const VRR_AVAILABLE: bool = cfg!(not(target_os = "macos"));
     const DYNAMIC_FF_RESUME_MS: u64 = 500;
 
     /// Returns the target fast-forward speed based on current limit settings.
@@ -1174,6 +1177,25 @@ impl SnowGui {
                         "Hide fullscreen/zen mode toasts",
                     )
                     .clicked()
+                {
+                    self.settings.save();
+                }
+                if Self::VRR_AVAILABLE
+                    && ui
+                        .checkbox(
+                            &mut self.settings.vrr,
+                            if crate::vrr::active() {
+                                "Variable refresh rate in fullscreen (active)"
+                            } else {
+                                "Variable refresh rate in fullscreen"
+                            },
+                        )
+                        .on_hover_text(
+                            "On a variable refresh rate (FreeSync, G-Sync) display, show each \
+                            frame as the machine makes it, so the display refreshes at the \
+                            machine's own rate, such as 66.67 or 75 Hz. Only in fullscreen.",
+                        )
+                        .clicked()
                 {
                     self.settings.save();
                 }
@@ -5118,6 +5140,10 @@ impl eframe::App for SnowGui {
             // A display that the guest doesn't use takes no input from the absolute mouse
             ctx.set_cursor_icon(egui::CursorIcon::NotAllowed);
         }
+
+        // With VRR, in fullscreen only: on Windows, a windowed OpenGL app is
+        // composed by the desktop window manager at the display's fixed rate
+        crate::vrr::set_active(Self::VRR_AVAILABLE && self.settings.vrr && self.in_fullscreen);
 
         // Re-render to keep the display updating, but cap the repaint interval so the
         // render thread cannot run away. request_repaint_after bounds the rate; the cap

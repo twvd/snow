@@ -984,14 +984,19 @@ where
     }
 
     /// Runs up to `steps` instructions in one go. Stops after an instruction
-    /// that asked for a reset of the machine, hit a breakpoint, or made the
-    /// LocalTalk bridge want a poll. Returns how many instructions ran, and
-    /// whether a reset was asked for.
+    /// that asked for a reset of the machine, hit a breakpoint, made the
+    /// LocalTalk bridge want a poll, or finished a frame that is held until it
+    /// is due. Returns how many instructions ran, and whether a reset was asked
+    /// for.
     pub fn run_steps(&mut self, steps: u32) -> Result<(u32, bool)> {
         for done in 1..=steps {
             self.step()?;
             let reset = self.bus.take_reset_request();
-            if reset || self.breakpoint_hit.peek() || self.bus.localtalk_poll_needed() {
+            if reset
+                || self.breakpoint_hit.peek()
+                || self.bus.localtalk_poll_needed()
+                || crate::renderer::channel::frame_held()
+            {
                 return Ok((done, reset));
             }
         }
