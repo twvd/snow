@@ -855,6 +855,7 @@ impl Tickable for CompactMacBus {
         struct BusEmuContext {
             speed: EmulatorSpeed,
             bus_frequency: Ticks,
+            native_ticks: Ticks,
         }
 
         impl EmuContext for BusEmuContext {
@@ -865,11 +866,16 @@ impl Tickable for CompactMacBus {
             fn bus_frequency(&self) -> Ticks {
                 self.bus_frequency
             }
+
+            fn native_ticks(&self) -> Ticks {
+                self.native_ticks
+            }
         }
 
         let ctx = &BusEmuContext {
             speed: self.speed,
             bus_frequency: self.bus_frequency(),
+            native_ticks: self.native_ticks(),
         };
 
         // The devices run at the native frequency, whatever the CPU is
@@ -892,7 +898,8 @@ impl Tickable for CompactMacBus {
             }
 
             // Pixel clock (15.6672 MHz) is roughly 2x CPU speed
-            self.video.tick(2 * ticks, ())?;
+            self.video
+                .tick(2 * ticks, self.native_clock.native_ticks())?;
 
             // Sync VIA registers
             if self.model <= MacModel::Plus {

@@ -18,7 +18,10 @@ mod audio_sdl2;
 mod capped_log;
 mod consts;
 mod dialogs;
+#[cfg(windows)]
+mod dwm_timing;
 mod emulator;
+mod frame_choice;
 #[cfg(target_os = "macos")]
 mod frame_pacer;
 #[cfg(not(target_os = "macos"))]
@@ -42,6 +45,11 @@ mod frame_pacer {
 
     /// No display link to give the window to
     pub const fn set_window(_cc: &eframe::CreationContext<'_>) {}
+
+    /// No display link to tell the refreshes
+    pub const fn last_refresh() -> Option<(std::time::Instant, std::time::Duration)> {
+        None
+    }
 }
 mod helpers;
 mod joystick;
@@ -235,6 +243,8 @@ fn main() -> eframe::Result {
             event_loop: &winit::event_loop::ActiveEventLoop,
             window_id: winit::window::WindowId,
         ) {
+            // Where vsync paces the redraws, they tell when the display refreshes
+            crate::frame_choice::note_redraw(std::time::Instant::now());
             self.app.window_event(
                 event_loop,
                 window_id,

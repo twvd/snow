@@ -461,6 +461,8 @@ fn security_jumper(devices: &[DeviceConfig]) -> bool {
 pub trait EmuContext {
     fn speed(&self) -> EmulatorSpeed;
     fn bus_frequency(&self) -> Ticks;
+    /// The machine's time, in native ticks of `bus_frequency()`, at this tick of the bus
+    fn native_ticks(&self) -> Ticks;
 }
 
 /// Emulator runner
@@ -1998,6 +2000,7 @@ impl Tickable for Emulator {
             if !paced {
                 self.pacer.reset();
             }
+            crate::renderer::channel::set_clock(self.pacer.clock());
             let batch = if paced { 1000 } else { 10000 };
             let mut steps = 10000;
             while steps > 0 && self.run {
@@ -2021,6 +2024,8 @@ impl Tickable for Emulator {
                         self.config.bus_frequency(),
                         queued,
                     );
+                    // Frames are due by the machine's time
+                    crate::renderer::channel::set_clock(self.pacer.clock());
                     // Take the input that came during the batch or the sleep
                     // now, rather than up to 10000 steps later
                     if !self.command_recv.is_empty() {

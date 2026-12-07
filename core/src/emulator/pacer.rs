@@ -53,6 +53,8 @@ pub struct Pacer {
     /// The native ticks at the last batch, and when the machine was due to
     /// reach them
     last: Option<(Ticks, Instant)>,
+    /// Seconds per native tick at the last batch, trimmed
+    per_tick: f64,
     /// Average of the blocks queued to the host, None without a stream that
     /// plays
     queued: Option<f64>,
@@ -62,6 +64,7 @@ impl Pacer {
     /// Forgets the time of the machine, for when it was not paced
     pub fn reset(&mut self) {
         self.last = None;
+        self.per_tick = 0.0;
         self.queued = None;
     }
 
@@ -70,14 +73,17 @@ impl Pacer {
     /// ahead of the host's clock
     pub fn pace(&mut self, ticks: Ticks, frequency: Ticks, queued: Option<usize>) {
         let now = Instant::now();
+        let mut per_tick = 1.0 / frequency as f64;
         let due = match self.last {
             Some((last, due)) if ticks >= last => {
                 let seconds = (ticks - last) as f64 / frequency as f64;
                 let trim = self.trim(seconds, queued);
+                per_tick *= 1.0 + trim;
                 due + Duration::from_secs_f64(seconds * (1.0 + trim))
             }
             _ => now,
         };
+        self.per_tick = per_tick;
         // Start again from now rather than run flat out to catch up, or wait
         // for a time that jumped
         let due = if now > due + MAX_BEHIND || due > now + MAX_AHEAD {
@@ -91,6 +97,12 @@ impl Pacer {
         if ahead >= MIN_SLEEP {
             thread::sleep(ahead);
         }
+    }
+
+    /// The machine's time on the host's clock at the last batch: its native ticks, when
+    /// it was due to reach them, and the seconds per tick. None when not paced.
+    pub fn clock(&self) -> Option<(Ticks, Instant, f64)> {
+        self.last.map(|(ticks, due)| (ticks, due, self.per_tick))
     }
 
     /// Takes the blocks queued after `seconds` more of the machine, and
@@ -157,6 +169,23 @@ mod tests {
         // the 200 ms it lost
         let elapsed = run(&mut pacer, 0.05, 0.0001);
         assert!(elapsed >= Duration::from_millis(48), "{elapsed:?}");
+    }
+
+    #[test]
+    fn tells_the_machines_time() {
+        let mut pacer = Pacer::default();
+        assert!(pacer.clock().is_none());
+        pacer.pace(0, FREQUENCY, None);
+        let (_, start, _) = pacer.clock().unwrap();
+        pacer.pace(FREQUENCY / 1000, FREQUENCY, None);
+        let (ticks, due, per_tick) = pacer.clock().unwrap();
+        assert_eq!(ticks, FREQUENCY / 1000);
+        // A millisecond of the machine after the first batch, untrimmed without sound
+        let ms = (due - start).as_secs_f64() * 1000.0;
+        assert!((ms - 1.0).abs() < 0.001, "{ms}");
+        assert!(per_tick.mul_add(FREQUENCY as f64, -1.0).abs() < 1e-12);
+        pacer.reset();
+        assert!(pacer.clock().is_none());
     }
 
     #[test]

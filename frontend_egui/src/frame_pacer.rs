@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, available, define_class, msg_send, sel};
@@ -25,7 +26,7 @@ use objc2_app_kit::NSView;
 use objc2_foundation::{
     MainThreadMarker, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
 };
-use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
 
 thread_local! {
     /// Refreshes of the display so far
@@ -36,6 +37,15 @@ thread_local! {
 
     /// The NSView of the main window, from eframe's creation context
     static VIEW: Cell<Option<NonNull<c_void>>> = const { Cell::new(None) };
+
+    /// When the display last refreshed, and the time to the next refresh
+    static LAST_REFRESH: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
+
+/// When the display last refreshed, and the time to the next refresh, as the display link
+/// last told. While the link is paused, the refreshes go on from there.
+pub fn last_refresh() -> Option<(Instant, Duration)> {
+    LAST_REFRESH.get()
 }
 
 /// Takes the main window from eframe, for its display link
@@ -61,6 +71,21 @@ define_class!(
         #[unsafe(method(refresh:))]
         fn refresh(&self, link: &CADisplayLink) {
             REFRESHES.set(REFRESHES.get() + 1);
+            // The link's times are of CACurrentMediaTime's clock: placed on the
+            // Instant's clock by taking both together
+            let now = Instant::now();
+            let ago = CACurrentMediaTime() - link.timestamp();
+            let period = link.targetTimestamp() - link.timestamp();
+            let refresh = if ago >= 0.0 {
+                now.checked_sub(Duration::from_secs_f64(ago))
+            } else {
+                Some(now + Duration::from_secs_f64(-ago))
+            };
+            if let Some(refresh) = refresh
+                && period > 0.0
+            {
+                LAST_REFRESH.set(Some((refresh, Duration::from_secs_f64(period))));
+            }
             // No redraw waits: rest until one does
             if !WAITING.get() {
                 link.setPaused(true);
