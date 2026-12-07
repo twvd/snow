@@ -12,7 +12,7 @@ use log::*;
 use serde::{Deserialize, Serialize};
 
 use super::cops_sim::{self, CopsSim};
-use super::fdc_sim::FdcSim;
+use super::fdc_sim::{FdcSim, ROM_ID_2_5, ROM_ID_2_10};
 use super::mmu::{LisaMmu, Space};
 use super::profile_sim::ParallelDevice;
 use super::via::{KeyboardVia, ParallelVia};
@@ -42,6 +42,10 @@ const SCC_RTXC_FREQUENCY: Ticks = 3_686_400;
 
 /// CPU clock: the 20.37504 MHz dot clock divided by 4
 const BUS_FREQUENCY: Ticks = 5_093_760;
+
+/// The VIAs of the 2/10 run at DOTCK/16, the CPU at DOTCK/4. Its I/O board makes
+/// their clock from CPUCK with two flip-flops (050-4033-C sheet 2).
+const CPU_PER_FAST_VIA: Ticks = 4;
 
 /// CPU clocks per slot of the memory cycle, which alternates between the CPU
 /// and the video
@@ -120,6 +124,8 @@ pub struct LisaBus {
 
     #[serde(skip, default = "Instant::now")]
     frame_time: Instant,
+    /// CPU clocks towards a tick of the VIAs of the 2/10
+    fast_via_clock: Ticks,
 }
 
 impl LisaBus {
@@ -157,7 +163,11 @@ impl LisaBus {
             keyboard_via: KeyboardVia::new(),
             parallel_via: ParallelVia::new(),
             cops: CopsSim::new(),
-            fdc: FdcSim::new(),
+            fdc: FdcSim::new(if model == MacModel::Lisa210 {
+                ROM_ID_2_10
+            } else {
+                ROM_ID_2_5
+            }),
             profile: None,
             profile_not_reset: true,
             profile_not_busy: true,
@@ -174,6 +184,7 @@ impl LisaBus {
             nmi: false,
             access_ahead: 0,
             frame_time: Instant::now(),
+            fast_via_clock: 0,
         })
     }
 
@@ -676,9 +687,17 @@ impl Tickable for LisaBus {
                 break;
             }
             cpu -= step.cpu_used;
-            if step.via_tick {
-                self.keyboard_via.tick(1, ())?;
-                self.parallel_via.tick(1, ())?;
+            let via_ticks = if self.model == MacModel::Lisa210 {
+                self.fast_via_clock += step.cpu_used;
+                let via_ticks = self.fast_via_clock / CPU_PER_FAST_VIA;
+                self.fast_via_clock %= CPU_PER_FAST_VIA;
+                via_ticks
+            } else {
+                Ticks::from(step.via_tick)
+            };
+            if via_ticks > 0 {
+                self.keyboard_via.tick(via_ticks, ())?;
+                self.parallel_via.tick(via_ticks, ())?;
             }
         }
 
