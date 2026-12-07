@@ -1039,14 +1039,13 @@ mod tests {
         swim.write(Q7H, 0xAA);
         swim.tick(10_000, ()).unwrap();
         // The handshake register: the write buffer still holds the byte
-        swim.read(Q6L);
-        assert_eq!(swim.read(Q7H).unwrap() & 0x80, 0);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0);
 
         // Once the disk spins, the byte goes to it
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
         swim.tick(10_000, ()).unwrap();
-        assert_eq!(swim.read(Q7H).unwrap() & 0x80, 0x80);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0x80);
     }
 
     #[test]
@@ -1359,9 +1358,10 @@ mod tests {
         swim.tick(5, ()).unwrap();
         swim.read(LSTRBH);
         // The status register has the sense line of the selected device in bit 7
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
+        swim.read(Q6H);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x80, 0x80);
         swim.read(CA0H);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x00);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x80, 0x00);
         // The other device is selected, and learns the lines
         swim.read(EXTDRIVEH);
 
@@ -1389,10 +1389,11 @@ mod tests {
         swim.read(EXTDRIVEH);
         swim.read(Q6H);
         for lines in [CA0H, CA1H, CA2H] {
-            assert_eq!(swim.read(lines).unwrap() & 0x80, 0x80);
+            swim.read(lines);
+            assert_eq!(swim.read(Q7L).unwrap() & 0x80, 0x80);
         }
         swim.sel = true;
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x80, 0x80);
         // A strobe goes nowhere
         swim.read(LSTRBH);
         swim.tick(100, ()).unwrap();
