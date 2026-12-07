@@ -172,4 +172,8 @@ impl EmuContext for TestContext {
     fn bus_frequency(&self) -> Ticks {
         16_000_000
     }
+
+    fn native_ticks(&self) -> Ticks {
+        0
+    }
 }

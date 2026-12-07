@@ -5,6 +5,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Audio frame buffer
 pub type AudioBuffer = Box<[f32]>;
@@ -32,6 +33,13 @@ pub trait AudioProvider: Send {
         channels: u8,
         samples: u16,
     ) -> Result<Box<dyn AudioSink>>;
+
+    /// Blocks queued to the host on the first stream, or None when it is not
+    /// playing. The emulator holds this at half the queue in the Accurate
+    /// speed.
+    fn queued_blocks(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Audio sink for produced buffers
@@ -55,6 +63,11 @@ impl ChannelAudioSink {
 
     pub fn receiver(&self) -> AudioReceiver {
         self.receiver.clone()
+    }
+
+    /// Blocks in the queue
+    pub fn queued(&self) -> usize {
+        self.receiver.len()
     }
 
     /// Clears/flushes the entire current content in the sink
@@ -98,8 +111,16 @@ pub fn null_audio_sink() -> Box<dyn AudioSink> {
     Box::new(NullAudioSink())
 }
 
-/// Where a frontend picks up the frames of a display: the last finished frame, until it is taken
-pub type FrameReceiver = Arc<Mutex<Option<DisplayBuffer>>>;
+/// Where a frontend picks up the frames of a display.
+///
+/// The finished frames not taken yet, oldest first, at most [`FRAME_QUEUE_LEN`]
+pub type FrameReceiver = Arc<Mutex<std::collections::VecDeque<DisplayBuffer>>>;
+
+/// Frames that wait for the frontend at most.
+///
+/// Two, so that a frame finished just before the frontend picks one up isn't lost to the
+/// next one: the frontend draws each when it's due.
+pub const FRAME_QUEUE_LEN: usize = 2;
 
 /// Display buffer for a single frame
 /// Always 24-bit color, RRGGBBAA
@@ -107,6 +128,8 @@ pub struct DisplayBuffer {
     width: usize,
     height: usize,
     frame: Vec<u8>,
+    /// When the frame is due on screen, once finished
+    pub(crate) due: Option<Instant>,
 }
 
 impl DisplayBuffer {
@@ -118,6 +141,7 @@ impl DisplayBuffer {
             width,
             height,
             frame: Self::allocate_buffer(width, height),
+            due: None,
         }
     }
 
@@ -133,7 +157,13 @@ impl DisplayBuffer {
             width: self.width,
             height: self.height,
             frame: Self::allocate_buffer(self.width, self.height),
+            due: None,
         }
+    }
+
+    /// When the frame is due on screen, by the machine's time on the host's clock
+    pub const fn due(&self) -> Option<Instant> {
+        self.due
     }
 
     pub fn width(&self) -> u16 {

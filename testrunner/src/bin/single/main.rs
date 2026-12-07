@@ -174,7 +174,7 @@ fn main() -> Result<()> {
     while emulator.get_cycles() < args.cycles {
         while let Some(buf) = {
             let mut lock = frame_recv.lock().unwrap();
-            lock.take()
+            lock.pop_front()
         } {
             assert!(display_height == 0 || display_height == buf.height());
             assert!(display_width == 0 || display_width == buf.width());

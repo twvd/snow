@@ -1,6 +1,5 @@
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::normandy::Normandy;
 use super::pmgr::Pmgr;
@@ -17,6 +16,7 @@ use crate::emulator::comm::EmulatorSpeed;
 use crate::emulator::{EmuContext, MachineConfig, MouseMode};
 use crate::keymap::KeyEvent;
 use crate::mac::adb::{AdbEvent, AdbKeyboard, AdbMouse};
+use crate::mac::pace_frame;
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
 use crate::mac::scsi::controller::ScsiController;
@@ -229,7 +229,11 @@ impl MacPortableBus {
 
     pub fn set_audio_provider(&mut self, provider: &mut dyn AudioProvider) -> Result<()> {
         let sink = provider
-            .create_stream(22050, AUDIO_CHANNELS as u8, AUDIO_BUFFER_SAMPLES as u16)
+            .create_stream(
+                (C16M_FREQUENCY / self.asc.sample_period()) as i32,
+                AUDIO_CHANNELS as u8,
+                AUDIO_BUFFER_SAMPLES as u16,
+            )
             .unwrap_or_else(|_| null_audio_sink());
         self.asc.set_sink(sink);
 
@@ -581,6 +585,12 @@ impl MacPortableBus {
         BUS_FREQUENCY
     }
 
+    /// Time the machine has run, in ticks of bus_frequency(), however fast the
+    /// CPU is overclocked
+    pub fn native_ticks(&self) -> Ticks {
+        self.native_clock.native_ticks()
+    }
+
     /// Sets the frequency of the bus, or goes back to the one of the real
     /// hardware
     pub fn set_overclock(&mut self, bus_frequency: Option<u64>) {
@@ -781,6 +791,7 @@ impl Tickable for MacPortableBus {
         struct BusEmuContext {
             speed: EmulatorSpeed,
             bus_frequency: Ticks,
+            native_ticks: Ticks,
         }
 
         impl EmuContext for BusEmuContext {
@@ -791,11 +802,16 @@ impl Tickable for MacPortableBus {
             fn bus_frequency(&self) -> Ticks {
                 self.bus_frequency
             }
+
+            fn native_ticks(&self) -> Ticks {
+                self.native_ticks
+            }
         }
 
         let ctx = &BusEmuContext {
             speed: self.speed,
             bus_frequency: self.bus_frequency(),
+            native_ticks: self.native_ticks(),
         };
 
         // The devices run at the native frequency, whatever the CPU is
@@ -824,17 +840,7 @@ impl Tickable for MacPortableBus {
             self.via.set_line(ViaLine::CA1, LineState::Pulse);
             self.pmgr.tick_60hz();
 
-            if self.speed == EmulatorSpeed::Video {
-                // Sync to 60 fps video
-                let frametime = self.vblank_time.elapsed().as_micros() as u64;
-                const DESIRED_FRAMETIME: u64 = 1_000_000 / 60;
-
-                self.vblank_time = Instant::now();
-
-                if frametime < DESIRED_FRAMETIME {
-                    thread::sleep(Duration::from_micros(DESIRED_FRAMETIME - frametime));
-                }
-            }
+            pace_frame(self.speed, &mut self.vblank_time);
         }
 
         self.asc_clock += native_ticks * C16M_FREQUENCY;

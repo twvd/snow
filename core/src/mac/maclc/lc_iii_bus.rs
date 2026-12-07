@@ -291,9 +291,12 @@ impl LcIIIBus {
     }
 
     pub fn set_audio_provider(&mut self, provider: &mut dyn AudioProvider) -> Result<()> {
-        // The sample rate is 22.257 kHz, rounded down to a commonly used value
         let sink = provider
-            .create_stream(22050, AUDIO_CHANNELS as u8, AUDIO_BUFFER_SAMPLES as u16)
+            .create_stream(
+                (C16M_FREQUENCY / self.sound.sample_period()) as i32,
+                AUDIO_CHANNELS as u8,
+                AUDIO_BUFFER_SAMPLES as u16,
+            )
             .unwrap_or_else(|_| null_audio_sink());
         self.sound.set_sink(sink);
 
@@ -763,6 +766,12 @@ impl LcIIIBus {
         BUS_FREQUENCY
     }
 
+    /// Time the machine has run, in ticks of bus_frequency(), however fast the
+    /// CPU is overclocked
+    pub fn native_ticks(&self) -> Ticks {
+        self.native_clock.native_ticks()
+    }
+
     /// Sets the frequency of the bus, or goes back to the one of the real
     /// hardware
     pub fn set_overclock(&mut self, bus_frequency: Option<u64>) {
@@ -947,6 +956,7 @@ impl Tickable for LcIIIBus {
         struct BusEmuContext {
             speed: EmulatorSpeed,
             bus_frequency: Ticks,
+            native_ticks: Ticks,
         }
 
         impl EmuContext for BusEmuContext {
@@ -957,11 +967,16 @@ impl Tickable for LcIIIBus {
             fn bus_frequency(&self) -> Ticks {
                 self.bus_frequency
             }
+
+            fn native_ticks(&self) -> Ticks {
+                self.native_ticks
+            }
         }
 
         let ctx = &BusEmuContext {
             speed: self.speed,
             bus_frequency: self.bus_frequency(),
+            native_ticks: self.native_ticks(),
         };
 
         // The devices run at the native frequency, whatever the CPU is
@@ -1043,6 +1058,7 @@ impl Tickable for LcIIIBus {
             self.video_regs.frame_period(),
         ) {
             if self.video.frame_wanted() {
+                self.video.set_time(self.native_ticks());
                 match self.video_regs.video_mode() {
                     Some(mode) => self.video.render(&mode)?,
                     None => self.video.blank()?,

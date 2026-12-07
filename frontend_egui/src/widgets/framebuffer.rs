@@ -12,6 +12,7 @@ use egui::mutex::Mutex;
 use serde::{Deserialize, Serialize};
 use snow_core::mac::MacModel;
 use snow_core::renderer::{DisplayBuffer, FrameReceiver};
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::sync::Arc;
 use strum::EnumIter;
@@ -43,6 +44,8 @@ impl Display for ScalingAlgorithm {
 pub struct FramebufferWidget {
     frame: Option<DisplayBuffer>,
     frame_recv: Option<FrameReceiver>,
+    /// Frames from the emulator not yet due on screen, oldest first
+    pending: VecDeque<DisplayBuffer>,
     viewport_texture: egui::TextureHandle,
     pub scale: f32,
     pub scaling_algorithm: ScalingAlgorithm,
@@ -62,6 +65,7 @@ impl FramebufferWidget {
         Self {
             frame: None,
             frame_recv: None,
+            pending: VecDeque::new(),
             viewport_texture: egui_ctx.load_texture(
                 "viewport",
                 egui::ColorImage::filled([0, 0], egui::Color32::BLACK),
@@ -101,15 +105,32 @@ impl FramebufferWidget {
 
     pub fn connect_receiver(&mut self, recv: FrameReceiver) {
         self.frame_recv = Some(recv);
+        self.pending.clear();
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> egui::Response {
-        if let Some(ref frame_recv) = self.frame_recv
-            && let Some(frame) = {
-                let mut lock = frame_recv.lock().unwrap();
-                lock.take()
+        if let Some(recv) = &self.frame_recv {
+            self.pending.extend(recv.lock().unwrap().drain(..));
+        }
+        // The newest frame that's due by the cutoff. One that isn't waits for a later
+        // redraw. Without the display's refreshes, a frame is drawn once it's due.
+        let now = std::time::Instant::now();
+        let cutoff = crate::frame_choice::cutoff().unwrap_or(now);
+        let mut new_frame = None;
+        while let Some(frame) = self.pending.front() {
+            if frame.due().is_some_and(|due| due > cutoff)
+                // Against a clock gone wrong, never more than a few frames behind
+                && self.pending.len() <= 3
+            {
+                break;
             }
-        {
+            new_frame = self.pending.pop_front();
+        }
+        if let Some(due) = self.pending.front().and_then(DisplayBuffer::due) {
+            ui.ctx()
+                .request_repaint_after(due.saturating_duration_since(now));
+        }
+        if let Some(frame) = new_frame {
             self.display_size = [frame.width(), frame.height()];
             self.viewport_texture.set(
                 egui::ColorImage::new(

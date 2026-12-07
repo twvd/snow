@@ -76,7 +76,7 @@ const H_VISIBLE_DOTS: usize = 512;
 const HBLANK_DOTS: usize = 192;
 
 /// Total scanline length, including HBlank, in dots.
-const H_DOTS: usize = H_VISIBLE_DOTS + HBLANK_DOTS;
+pub const H_DOTS: usize = H_VISIBLE_DOTS + HBLANK_DOTS;
 
 /// Visible lines in one frame
 const V_VISIBLE_LINES: usize = 342;
@@ -328,8 +328,9 @@ impl DisplayFunction for Video {
     }
 }
 
-impl Tickable for Video {
-    fn tick(&mut self, ticks: Ticks, _: ()) -> Result<Ticks> {
+/// Ticked with the machine's time, in native ticks, at the end of the ticks
+impl Tickable<Ticks> for Video {
+    fn tick(&mut self, ticks: Ticks, native_ticks: Ticks) -> Result<Ticks> {
         // Advance up to the next blanking edge at a time so none is missed
         let mut left = ticks;
         while left > 0 {
@@ -353,6 +354,7 @@ impl Tickable for Video {
 
             if before_vblank && !self.in_vblank() && self.renderer.frame_wanted() {
                 // Just left VBlank
+                self.renderer.set_time(native_ticks);
                 self.render()?;
             }
         }
@@ -397,24 +399,24 @@ mod tests {
         assert!(v.in_vblank());
 
         // Last dot in VBlank
-        v.tick((28 * (512 + 192)) - 1, ()).unwrap();
+        v.tick((28 * (512 + 192)) - 1, 0).unwrap();
         assert!(v.in_vblank());
         assert_eq!(v.get_scanline(), 27);
 
         // Exit VBlank
-        v.tick(1, ()).unwrap();
+        v.tick(1, 0).unwrap();
         assert_eq!(v.get_scanline(), 28);
         assert!(!v.in_vblank());
         assert!(!v.get_clr_vblank());
 
         // Last dot in visible area before next VBlank
-        v.tick((342 * (512 + 192)) - 1, ()).unwrap();
+        v.tick((342 * (512 + 192)) - 1, 0).unwrap();
         assert_eq!(v.get_scanline(), 369);
         assert!(!v.in_vblank());
         assert!(!v.get_clr_vblank());
 
         // Enter VBlank
-        v.tick(1, ()).unwrap();
+        v.tick(1, 0).unwrap();
         assert_eq!(v.get_scanline(), 0);
         assert!(v.in_vblank());
         assert!(v.get_clr_vblank());
@@ -427,9 +429,9 @@ mod tests {
 
         for _ in 0..370 {
             assert!(!v.in_hblank());
-            v.tick(512, ()).unwrap();
+            v.tick(512, 0).unwrap();
             assert!(v.in_hblank());
-            v.tick(192, ()).unwrap();
+            v.tick(192, 0).unwrap();
         }
     }
 
@@ -438,11 +440,11 @@ mod tests {
         let saved = serde_json::to_string(&Video::default()).unwrap();
         let mut video: Video = serde_json::from_str(&saved).unwrap();
         let frames = video.frames();
-        assert!(frames.lock().unwrap().is_none());
+        assert!(frames.lock().unwrap().is_empty());
 
         // The machine draws the last frame again once a state is loaded
         video.render().unwrap();
-        let frame = frames.lock().unwrap().take().unwrap();
+        let frame = frames.lock().unwrap().pop_front().unwrap();
         assert_eq!(
             (usize::from(frame.width()), usize::from(frame.height())),
             (H_VISIBLE_DOTS, V_VISIBLE_LINES)
