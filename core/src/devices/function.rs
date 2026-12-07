@@ -89,6 +89,12 @@ pub trait HardDiskFunction {
     fn set_scsi_name(&mut self, _name: Option<String>) -> Result<()> {
         bail!("This disk has no SCSI name")
     }
+    /// Sets `HardDiskConfig::full_size`, on a disk that has a size limit. Called when the user
+    /// changes it; the guest sees it the next time it asks the disk for its size. Refused by
+    /// default.
+    fn set_full_size(&mut self, _full_size: bool) -> Result<()> {
+        bail!("This disk has no size limit")
+    }
 }
 
 pub trait CdromFunction {
@@ -310,6 +316,11 @@ pub struct HardDiskConfig {
     /// to 16 for the product. None: `DEFAULT_SCSI_NAME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scsi_name: Option<String>,
+    /// The disk reports all of its image, beyond the largest size the software of its machine
+    /// takes. Only a disk with such a limit uses it: a Lisa's ProFile or Widget reports at most
+    /// 30000 blocks, about 16 MB, unless this is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_size: bool,
 }
 
 /// The name of a SCSI hard disk for which none is chosen
