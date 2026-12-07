@@ -1899,6 +1899,24 @@ impl NatEngine {
         Ok(forwarded)
     }
 
+    /// The plain connection that takes over an HTTPS stripping one: to the address and port
+    /// that the emulator asked for, with what the emulator sent so far
+    #[cfg(feature = "https_stripping")]
+    fn plain_http(entry: &TcpHttpsStrippingEntry) -> std::io::Result<TcpEntry> {
+        let IpAddress::Ipv4(ip) = entry.remote_endpoint.addr;
+        let addr = SocketAddr::new(std::net::IpAddr::V4(ip), entry.remote_endpoint.port);
+        let mut os_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+        os_socket.write_all(&entry.initial_buffer)?;
+        os_socket.set_nonblocking(true)?;
+        Ok(TcpEntry {
+            os_socket,
+            remote_endpoint: entry.remote_endpoint,
+            local_endpoint: entry.local_endpoint,
+            expires_at: Instant::now() + NAT_TIMEOUT_TCP_OPEN,
+            local_fin_forwarded: false,
+        })
+    }
+
     /// Forward data from smoltcp TCP sockets (emulator side) to TLS sockets
     ///
     /// Returns whether any data was forwarded.
@@ -1936,6 +1954,7 @@ impl NatEngine {
 
                 let mut tls_failed = false;
                 let mut write_failed = false;
+                let mut no_host = false;
 
                 match socket.recv(|buffer| {
                     if buffer.is_empty() {
@@ -1948,8 +1967,8 @@ impl NatEngine {
                         entry.initial_buffer.extend_from_slice(buffer);
 
                         // Try to parse Host header
-                        match https_stripping::extract_http_host(&entry.initial_buffer) {
-                            Ok(hostname) => {
+                        match https_stripping::request_host(&entry.initial_buffer) {
+                            https_stripping::RequestHost::Name(hostname) => {
                                 log::debug!("HTTPS stripping: Extracted Host: {}", hostname);
 
                                 // Establish TLS connection using the hostname for SNI
@@ -2004,8 +2023,12 @@ impl NatEngine {
                                     }
                                 }
                             }
-                            Err(_e) => {
-                                // Not enough data yet or parse error
+                            https_stripping::RequestHost::Incomplete => {
+                                return (buffer.len(), buffer.len());
+                            }
+                            https_stripping::RequestHost::Missing => {
+                                // No name for TLS: the request goes as it is, below
+                                no_host = true;
                                 return (buffer.len(), buffer.len());
                             }
                         }
@@ -2054,6 +2077,26 @@ impl NatEngine {
                 // If TLS failed, mark for abort
                 if tls_failed {
                     failed_handles.push(handle);
+                }
+
+                // A request without a host name goes to the address and port the emulator
+                // asked for, unchanged, as with HTTPS stripping off
+                if no_host {
+                    forwarded = true;
+                    let IpAddress::Ipv4(ip) = entry.remote_endpoint.addr;
+                    log::info!(
+                        "HTTPS stripping: no Host header in the request to {}, sending it as plain HTTP",
+                        ip
+                    );
+                    match Self::plain_http(entry) {
+                        Ok(plain) => {
+                            self.nat_table.insert(handle, NatEntry::Tcp(plain));
+                        }
+                        Err(e) => {
+                            log::error!("Failed to connect to {}:80: {}", ip, e);
+                            failed_handles.push(handle);
+                        }
+                    }
                 }
             } else if let Some(NatEntry::TcpHttpsStripping(entry)) = self.nat_table.get_mut(&handle)
                 && !entry.local_fin_forwarded
@@ -2986,5 +3029,31 @@ mod tests {
             ),
             Some(Ipv4Address::new(10, 0, 0, 2))
         );
+    }
+
+    #[cfg(feature = "https_stripping")]
+    #[test]
+    fn a_request_without_a_host_goes_on_as_plain_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = b"GET / HTTP/1.0\r\nAccept: */*\r\n\r\n";
+        let stripping = TcpHttpsStrippingEntry {
+            os_socket: Box::new(None),
+            remote_endpoint: IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), port),
+            local_endpoint: IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 40000),
+            expires_at: Instant::now(),
+            initial_buffer: request.to_vec(),
+            local_fin_forwarded: false,
+        };
+
+        let plain = NatEngine::plain_http(&stripping).unwrap();
+        assert_eq!(plain.remote_endpoint, stripping.remote_endpoint);
+        assert_eq!(plain.local_endpoint, stripping.local_endpoint);
+
+        // The server gets the request as the emulator sent it
+        let (mut server, _) = listener.accept().unwrap();
+        let mut received = vec![0; request.len()];
+        server.read_exact(&mut received).unwrap();
+        assert_eq!(received, request);
     }
 }

@@ -180,6 +180,9 @@ Name Indication (SNI). In the following plaintext stream, Snow will scan for `ht
 and rewrite that to ` http://` so hyperlinks follow the correct protocol from the
 emulated system side.
 
+A request without a `Host:` header leaves no name for TLS: old browsers that speak HTTP/1.0, such as MacLynx, may not
+send one. Snow then sends the request unchanged to port 80, as plain HTTP, as in the normal NAT mode.
+
 <div class="warning">
 By using this mode, you lose encryption for part of the network route. Be aware of the risks before you
 submit any sensitive information over the internet from within the emulated system.

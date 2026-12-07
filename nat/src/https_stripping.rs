@@ -5,38 +5,47 @@
 //!
 //! Supports SNI and will attempt to rewrite protocols
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rustls::pki_types::ServerName;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Parse HTTP request headers to extract the Host header value
-///
-/// This function looks for the "Host:" header in the HTTP request.
-/// It returns the hostname if found, or an error if the Host header is missing
-/// or if the data doesn't look like an HTTP request.
-pub fn extract_http_host(data: &[u8]) -> Result<String> {
-    let request = std::str::from_utf8(data).context("Invalid UTF-8 in HTTP request")?;
+/// What the start of an HTTP request says about the host it is for
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestHost {
+    /// The name in its Host header, without the port
+    Name(String),
+    /// Its headers haven't all arrived yet
+    Incomplete,
+    /// Its headers are complete, with no Host header, or an empty one: an HTTP/1.0 request
+    /// doesn't need it (RFC 1945)
+    Missing,
+}
 
-    // Look for host header
-    for line in request.lines() {
-        let line = line.trim();
-        if line.to_lowercase().starts_with("host:") {
-            // Extract the hostname after "Host:"
-            let host = line[5..].trim();
-            // Strip port
-            let host = if let Some(colon_pos) = host.find(':') {
-                &host[..colon_pos]
-            } else {
-                host
-            };
-            return Ok(host.to_string());
+/// Finds the Host header in the start of an HTTP request. Only complete lines count, and the
+/// bytes needn't be UTF-8: an old client may send other text in its headers.
+pub fn request_host(data: &[u8]) -> RequestHost {
+    let mut rest = data;
+    while let Some(end) = rest.iter().position(|&b| b == b'\n') {
+        let line = rest[..end].strip_suffix(b"\r").unwrap_or(&rest[..end]);
+        rest = &rest[end + 1..];
+        // An empty line ends the headers
+        if line.is_empty() {
+            return RequestHost::Missing;
+        }
+        if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"host:") {
+            let value = String::from_utf8_lossy(&line[5..]);
+            // Strip the port
+            let host = value.trim().split(':').next().unwrap_or_default();
+            if host.is_empty() {
+                return RequestHost::Missing;
+            }
+            return RequestHost::Name(host.to_string());
         }
     }
-
-    bail!("No Host header found in HTTP request")
+    RequestHost::Incomplete
 }
 
 const HTTPS_PATTERN: &[u8] = b"https://";
@@ -261,15 +270,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_http_host() {
+    fn test_request_host() {
+        let name = |name: &str| RequestHost::Name(name.to_string());
+
         let request = b"GET / HTTP/1.1\r\nHost: snowemu.com\r\n\r\n";
-        assert_eq!(extract_http_host(request).unwrap(), "snowemu.com");
+        assert_eq!(request_host(request), name("snowemu.com"));
 
         let request = b"GET / HTTP/1.1\r\nHost: snowemu.com:80\r\n\r\n";
-        assert_eq!(extract_http_host(request).unwrap(), "snowemu.com");
+        assert_eq!(request_host(request), name("snowemu.com"));
 
         let request = b"GET / HTTP/1.1\r\nhost: snowemu.com\r\n\r\n";
-        assert_eq!(extract_http_host(request).unwrap(), "snowemu.com");
+        assert_eq!(request_host(request), name("snowemu.com"));
+
+        // Text that isn't UTF-8 in another header, here Mac OS Roman
+        let request = b"GET / HTTP/1.0\r\nUser-Agent: Caf\x8e\r\nHost: snowemu.com\r\n\r\n";
+        assert_eq!(request_host(request), name("snowemu.com"));
+    }
+
+    #[test]
+    fn a_request_host_is_known_once_its_line_or_the_headers_end() {
+        // Headers still to come, or a Host line cut short
+        assert_eq!(request_host(b"GET / HTTP/1.0\r\n"), RequestHost::Incomplete);
+        assert_eq!(
+            request_host(b"GET / HTTP/1.1\r\nHost: snow"),
+            RequestHost::Incomplete
+        );
+        // An HTTP/1.0 request without one, or with an empty one
+        assert_eq!(
+            request_host(b"GET / HTTP/1.0\r\nAccept: */*\r\n\r\n"),
+            RequestHost::Missing
+        );
+        assert_eq!(
+            request_host(b"GET / HTTP/1.0\r\nHost:\r\n\r\n"),
+            RequestHost::Missing
+        );
+        // Lines that end with LF alone
+        assert_eq!(request_host(b"GET / HTTP/1.0\n\n"), RequestHost::Missing);
     }
 
     #[test]
