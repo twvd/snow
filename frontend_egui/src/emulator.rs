@@ -1409,6 +1409,19 @@ impl EmulatorState {
         &self.status.as_ref().unwrap().regs
     }
 
+    /// Presses and releases the Power key of an ADB keyboard
+    pub fn power_key(&self) {
+        self.update_power_key(true);
+        self.update_power_key(false);
+    }
+
+    /// Presses or releases the Power key of an ADB keyboard
+    pub fn update_power_key(&self, pressed: bool) {
+        // The Power key in the universal keymap, as on the M0115
+        const POWER: Scancode = 0x7F;
+        self.update_key(POWER, pressed);
+    }
+
     pub fn progkey(&self) {
         self.cmdsender
             .as_ref()

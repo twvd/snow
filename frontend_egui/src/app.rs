@@ -248,6 +248,8 @@ pub struct SnowGui {
     mouse_grab_applied: bool,
     mouse_grab_hint_shown: bool,
     mouse_button_down: bool,
+    /// The toolbar's Power key button holds the key down
+    power_key_down: bool,
 
     wev_recv: crossbeam_channel::Receiver<egui_winit::winit::event::WindowEvent>,
 
@@ -483,6 +485,7 @@ impl SnowGui {
             mouse_grab_applied: false,
             mouse_grab_hint_shown: false,
             mouse_button_down: false,
+            power_key_down: false,
 
             wev_recv,
             mode_toast_hide_requested: mode_toast_hide_requested.clone(),
@@ -1073,6 +1076,13 @@ impl SnowGui {
                         && ui.button("On-off button").clicked()
                     {
                         self.emu.lisa_on_off_button();
+                    }
+                    if self.emu.get_model().is_some_and(MacModel::has_adb)
+                        && ui
+                            .add_enabled(self.emu.is_running(), egui::Button::new("Power key"))
+                            .clicked()
+                    {
+                        self.emu.power_key();
                     }
 
                     if let Some(joy) = &mut self.iie_joystick
@@ -2943,6 +2953,28 @@ impl SnowGui {
                         .clicked()
                 {
                     self.emu.lisa_on_off_button();
+                }
+                // The Power key's symbol on Apple's keyboards. Only the
+                // monospace font has the hollow triangle.
+                if self.emu.get_model().is_some_and(MacModel::has_adb) {
+                    // egui gives up on a click held for long, but not on a drag
+                    let button = ui
+                        .add_enabled(
+                            self.emu.is_running(),
+                            egui::Button::new(
+                                egui::RichText::new("◁").family(egui::FontFamily::Monospace),
+                            )
+                            .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_text("Power key");
+                    let down = button.is_pointer_button_down_on();
+                    if down != self.power_key_down {
+                        self.power_key_down = down;
+                        self.emu.update_power_key(down);
+                    } else if button.clicked() {
+                        // Pressed and released within a frame
+                        self.emu.power_key();
+                    }
                 }
                 if ui
                     .add(egui::Button::new(
