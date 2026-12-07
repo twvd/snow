@@ -66,6 +66,11 @@ The Power key of the Apple Desktop Bus keyboards (the triangle key) is on the
 Menu key of PC keyboards. On the Macintosh LC with the Apple IIe Card,
 Control-Power is the Apple IIe's Control-Reset.
 
+The 'Machine > Power key' menu item and the ◁ toolbar button press the
+Power key too. The toolbar button holds the key down until the mouse
+button is released. Under System 7, the key brings up the dialog that
+asks whether to shut down.
+
 ## Mouse
 
 Snow supports two ways of emulating the mouse, which can be chosen under
