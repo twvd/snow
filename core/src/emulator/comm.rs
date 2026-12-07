@@ -83,6 +83,8 @@ pub enum EmulatorCommand {
     BranchDisk(String, String, PathBuf),
     /// Changes the name the SCSI hard disk in a slot reports. None: the default name.
     SetScsiName(String, String, Option<String>),
+    /// Sets `HardDiskConfig::full_size` of the hard disk in a slot
+    HardDiskSetFullSize(String, String, bool),
     /// Gives the CD-ROM drive in a slot a folder of disc images
     CdromSetFolder(String, String, PathBuf),
     EthernetSetLink(String, String, EthernetLinkType),

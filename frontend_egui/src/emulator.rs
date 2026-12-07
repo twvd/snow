@@ -1105,7 +1105,7 @@ impl EmulatorState {
     }
 
     /// Attaches a hard disk with this image to an empty slot of a bus other than SCSI
-    pub fn attach_hdd(&self, bus: &str, slot: &str, path: &Path) {
+    pub fn attach_hdd(&self, bus: &str, slot: &str, config: HardDiskConfig) {
         let (Some(sender), Some(info)) = (self.cmdsender.as_ref(), self.hard_disk_model(bus))
         else {
             return;
@@ -1116,10 +1116,7 @@ impl EmulatorState {
                 slot: slot.into(),
                 model: Some(info.model),
                 rom: None,
-                function: FunctionConfig::HardDisk(HardDiskConfig {
-                    media: Some(path.to_path_buf()),
-                    ..Default::default()
-                }),
+                function: FunctionConfig::HardDisk(config),
             }))
             .unwrap();
     }
@@ -1152,6 +1149,20 @@ impl EmulatorState {
 
         self.scsi_attach_hdd(slot.id, path);
         true
+    }
+
+    /// Sets whether the hard disk in a slot reports all of its image
+    pub fn set_hard_disk_full_size(&self, bus: &str, slot: &str, full_size: bool) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+        sender
+            .send(EmulatorCommand::HardDiskSetFullSize(
+                bus.to_string(),
+                slot.to_string(),
+                full_size,
+            ))
+            .unwrap();
     }
 
     /// Makes the hard disk in a slot carry on from a copy of its image, in this file

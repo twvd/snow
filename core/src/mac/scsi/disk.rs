@@ -107,6 +107,7 @@ impl DeviceOps for ScsiTargetDisk {
         FunctionConfig::HardDisk(HardDiskConfig {
             media: self.status().media,
             scsi_name: self.scsi_name.clone(),
+            ..Default::default()
         })
     }
 

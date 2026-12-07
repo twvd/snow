@@ -180,10 +180,7 @@ impl DeviceOps for ScsiTargetSyQuest {
     }
 
     fn config(&self) -> FunctionConfig {
-        FunctionConfig::HardDisk(HardDiskConfig {
-            media: /* its image file */,
-            scsi_name: None,
-        })
+        FunctionConfig::HardDisk(HardDiskConfig { media: /* its image file */, ..Default::default() })
     }
 
     fn function(&mut self) -> FunctionMut<'_> {
