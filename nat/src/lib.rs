@@ -52,6 +52,25 @@ pub type Packet = Vec<u8>;
 /// UDP port of DNS
 const DNS_PORT: u16 = 53;
 
+/// Whether an address is one where local machines are: private (RFC 1918) or link-local
+/// (RFC 3927)
+#[cfg(feature = "https_stripping")]
+fn is_local(ip: Ipv4Address) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
+/// What HTTPS stripping does where HTTPS can't serve
+#[cfg(feature = "https_stripping")]
+#[derive(Debug, Clone, Copy)]
+pub struct StrippingOptions {
+    /// A request goes on as plain HTTP when the server's HTTPS fails: nothing on port 443, or
+    /// a failed TLS handshake or certificate check
+    pub plain_fallback: bool,
+    /// Connections to private and link-local addresses, where local machines are, stay plain
+    /// HTTP
+    pub skip_local: bool,
+}
+
 /// The host's DNS server: the first one in /etc/resolv.conf
 #[cfg(not(windows))]
 pub fn host_dns_server() -> Option<std::net::IpAddr> {
@@ -1029,6 +1048,9 @@ pub struct NatEngine {
 
     /// Where DNS queries to the gateway go
     dns: DnsServer,
+
+    #[cfg(feature = "https_stripping")]
+    stripping: StrippingOptions,
 }
 
 /// The addresses that the gateway hands out (DHCP, BOOTP, RARP): one for each Ethernet address,
@@ -1131,13 +1153,15 @@ impl NatNetwork {
     /// Starts a gateway at `gateway_ip`, on a network of `gateway_subnet` bits, with the
     /// Ethernet address `gateway_mac`. DNS queries to it go to `dns`, or with None to the host's
     /// DNS server. With `host_at_gateway`, its other TCP and UDP goes to the host's 127.0.0.1.
-    /// The queue of the frames from the adapters holds `queue_size` frames.
+    /// HTTPS stripping, for the adapters that have it, works with `stripping`. The queue of the
+    /// frames from the adapters holds `queue_size` frames.
     pub fn start(
         gateway_mac: [u8; 6],
         gateway_ip: [u8; 4],
         gateway_subnet: u8,
         dns: Option<std::net::IpAddr>,
         host_at_gateway: bool,
+        #[cfg(feature = "https_stripping")] stripping: StrippingOptions,
         queue_size: usize,
     ) -> Self {
         let (to_gateway, from_guests) = crossbeam_channel::bounded(queue_size);
@@ -1150,6 +1174,8 @@ impl NatNetwork {
             gateway_subnet,
             dns,
             host_at_gateway,
+            #[cfg(feature = "https_stripping")]
+            stripping,
         );
         let stats = engine.stats();
         std::thread::spawn(move || engine.run());
@@ -1200,6 +1226,8 @@ impl NatEngine {
     /// * `dns` - The DNS server that DNS queries to the gateway go to; None: the host's
     /// * `host_at_gateway` - Whether the other TCP and UDP to the gateway goes to the host's
     ///   127.0.0.1
+    /// * `stripping` - What HTTPS stripping does where HTTPS can't serve
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rx: Receiver<Packet>,
         tx: GuestTx,
@@ -1208,6 +1236,7 @@ impl NatEngine {
         gateway_subnet: u8,
         dns: Option<std::net::IpAddr>,
         host_at_gateway: bool,
+        #[cfg(feature = "https_stripping")] stripping: StrippingOptions,
     ) -> Self {
         let stats = Arc::new(NatEngineStats::default());
         let gateway_mac_addr = EthernetAddress(gateway_mac);
@@ -1283,6 +1312,8 @@ impl NatEngine {
             lease,
             addresses,
             dns,
+            #[cfg(feature = "https_stripping")]
+            stripping,
         }
     }
 
@@ -1694,10 +1725,12 @@ impl NatEngine {
         }
 
         // Check if this is a port 80 connection and HTTPS stripping is enabled, but not one to
-        // the host's own web server at the gateway
+        // the host's own web server at the gateway, nor, as an option, to a local machine,
+        // which has no certificate from a public authority
         #[cfg(feature = "https_stripping")]
         let use_https_stripping = dst_port == 80
             && dst_ip != self.device.gateway_ip
+            && !(self.stripping.skip_local && is_local(dst_ip))
             && self.device.tx.strips_https(_eth_frame.src_addr());
         #[cfg(not(feature = "https_stripping"))]
         let use_https_stripping = false;
@@ -1954,7 +1987,9 @@ impl NatEngine {
 
                 let mut tls_failed = false;
                 let mut write_failed = false;
-                let mut no_host = false;
+                // Whether the request goes on as plain HTTP instead
+                let mut go_plain = false;
+                let plain_fallback = self.stripping.plain_fallback;
 
                 match socket.recv(|buffer| {
                     if buffer.is_empty() {
@@ -2005,12 +2040,32 @@ impl NatEngine {
                                                 entry.initial_buffer.clear();
                                                 return (buffer.len(), buffer.len());
                                             }
+                                            // The TLS handshake runs here, with the
+                                            // check of the server's certificate
+                                            Err(e) if plain_fallback => {
+                                                log::info!(
+                                                    "HTTPS stripping: HTTPS to {} failed ({}), sending the request as plain HTTP",
+                                                    hostname,
+                                                    e
+                                                );
+                                                go_plain = true;
+                                                return (buffer.len(), buffer.len());
+                                            }
                                             Err(e) => {
                                                 log::error!("Failed to write buffered data: {}", e);
                                                 tls_failed = true;
                                                 return (buffer.len(), buffer.len());
                                             }
                                         }
+                                    }
+                                    Err(e) if plain_fallback => {
+                                        log::info!(
+                                            "HTTPS stripping: no HTTPS at {}:443 ({}), sending the request as plain HTTP",
+                                            hostname,
+                                            e
+                                        );
+                                        go_plain = true;
+                                        return (buffer.len(), buffer.len());
                                     }
                                     Err(e) => {
                                         log::error!(
@@ -2028,7 +2083,12 @@ impl NatEngine {
                             }
                             https_stripping::RequestHost::Missing => {
                                 // No name for TLS: the request goes as it is, below
-                                no_host = true;
+                                let IpAddress::Ipv4(ip) = entry.remote_endpoint.addr;
+                                log::info!(
+                                    "HTTPS stripping: no Host header in the request to {}, sending it as plain HTTP",
+                                    ip
+                                );
+                                go_plain = true;
                                 return (buffer.len(), buffer.len());
                             }
                         }
@@ -2079,15 +2139,12 @@ impl NatEngine {
                     failed_handles.push(handle);
                 }
 
-                // A request without a host name goes to the address and port the emulator
-                // asked for, unchanged, as with HTTPS stripping off
-                if no_host {
+                // A request without a host name, or one to a server whose HTTPS failed, goes to
+                // the address and port the emulator asked for, unchanged, as with HTTPS
+                // stripping off
+                if go_plain {
                     forwarded = true;
                     let IpAddress::Ipv4(ip) = entry.remote_endpoint.addr;
-                    log::info!(
-                        "HTTPS stripping: no Host header in the request to {}, sending it as plain HTTP",
-                        ip
-                    );
                     match Self::plain_http(entry) {
                         Ok(plain) => {
                             self.nat_table.insert(handle, NatEntry::Tcp(plain));
@@ -2785,6 +2842,11 @@ mod tests {
                 8,
                 Some("192.0.2.53".parse().unwrap()),
                 host_at_gateway,
+                #[cfg(feature = "https_stripping")]
+                StrippingOptions {
+                    plain_fallback: true,
+                    skip_local: true,
+                },
             );
             to_nat.send(tcp_syn_frame([10, 0, 0, 1], tcp_port)).unwrap();
             to_nat.send(udp_frame([10, 0, 0, 1], udp_port)).unwrap();
@@ -3029,6 +3091,22 @@ mod tests {
             ),
             Some(Ipv4Address::new(10, 0, 0, 2))
         );
+    }
+
+    #[cfg(feature = "https_stripping")]
+    #[test]
+    fn local_machines_are_on_private_and_link_local_addresses() {
+        for local in [
+            [10, 1, 1, 1],
+            [172, 16, 0, 1],
+            [192, 168, 1, 1],
+            [169, 254, 3, 4],
+        ] {
+            assert!(is_local(Ipv4Address::from(local)), "{local:?}");
+        }
+        for public in [[176, 9, 99, 214], [172, 32, 0, 1], [8, 8, 8, 8]] {
+            assert!(!is_local(Ipv4Address::from(public)), "{public:?}");
+        }
     }
 
     #[cfg(feature = "https_stripping")]
