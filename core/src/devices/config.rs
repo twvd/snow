@@ -25,6 +25,8 @@ pub mod bus_id {
     pub const HD20: &str = "HD20";
     /// The floppy controller of a Lisa
     pub const LISA_FDC: &str = "LisaFDC";
+    /// The parallel port of a Lisa
+    pub const LISA_PARALLEL: &str = "LisaParallel";
 }
 
 /// The ids of the slots of the `Built-in` bus. They are written in the files a frontend saves:
