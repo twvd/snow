@@ -979,6 +979,7 @@ impl Tickable for LcIBus {
         struct BusEmuContext {
             speed: EmulatorSpeed,
             bus_frequency: Ticks,
+            native_ticks: Ticks,
         }
 
         impl EmuContext for BusEmuContext {
@@ -989,11 +990,16 @@ impl Tickable for LcIBus {
             fn bus_frequency(&self) -> Ticks {
                 self.bus_frequency
             }
+
+            fn native_ticks(&self) -> Ticks {
+                self.native_ticks
+            }
         }
 
         let ctx = &BusEmuContext {
             speed: self.speed,
             bus_frequency: self.bus_frequency(),
+            native_ticks: self.native_ticks(),
         };
 
         // The devices run at the native frequency, whatever the CPU is
@@ -1077,6 +1083,7 @@ impl Tickable for LcIBus {
             v8::frame_period(monitor),
         ) {
             if self.video.frame_wanted() {
+                self.video.set_time(self.native_ticks());
                 let mode = v8::video_mode(monitor, self.pseudovia.exp(), self.pseudovia.monp());
                 self.video.render(&mode)?;
             }

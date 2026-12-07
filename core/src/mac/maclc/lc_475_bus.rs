@@ -1274,6 +1274,7 @@ impl Tickable for Lc475Bus {
         struct BusEmuContext {
             speed: EmulatorSpeed,
             bus_frequency: Ticks,
+            native_ticks: Ticks,
         }
 
         impl EmuContext for BusEmuContext {
@@ -1284,11 +1285,16 @@ impl Tickable for Lc475Bus {
             fn bus_frequency(&self) -> Ticks {
                 self.bus_frequency
             }
+
+            fn native_ticks(&self) -> Ticks {
+                self.native_ticks
+            }
         }
 
         let ctx = &BusEmuContext {
             speed: self.speed,
             bus_frequency: self.bus_frequency(),
+            native_ticks: self.native_ticks(),
         };
 
         // The devices run at the native frequency, whatever the CPU is

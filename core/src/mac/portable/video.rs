@@ -111,6 +111,7 @@ impl Tickable<&dyn EmuContext> for Video {
         self.vblank_ticks += ticks;
         while self.vblank_ticks > frametime {
             if self.renderer.frame_wanted() {
+                self.renderer.set_time(ctx.native_ticks());
                 self.render()?;
             }
 

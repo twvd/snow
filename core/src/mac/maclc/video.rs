@@ -384,6 +384,11 @@ impl Video {
         }
     }
 
+    /// Tells the machine's time, in native ticks, at which the next frame is rendered
+    pub const fn set_time(&mut self, ticks: Ticks) {
+        self.renderer.set_time(ticks);
+    }
+
     pub fn render(&mut self, mode: &Mode) -> Result<()> {
         let shown = Some((mode.width, mode.height, mode.depth));
         if shown != self.shown {

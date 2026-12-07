@@ -956,6 +956,7 @@ impl Tickable for LcIIIBus {
         struct BusEmuContext {
             speed: EmulatorSpeed,
             bus_frequency: Ticks,
+            native_ticks: Ticks,
         }
 
         impl EmuContext for BusEmuContext {
@@ -966,11 +967,16 @@ impl Tickable for LcIIIBus {
             fn bus_frequency(&self) -> Ticks {
                 self.bus_frequency
             }
+
+            fn native_ticks(&self) -> Ticks {
+                self.native_ticks
+            }
         }
 
         let ctx = &BusEmuContext {
             speed: self.speed,
             bus_frequency: self.bus_frequency(),
+            native_ticks: self.native_ticks(),
         };
 
         // The devices run at the native frequency, whatever the CPU is
@@ -1052,6 +1058,7 @@ impl Tickable for LcIIIBus {
             self.video_regs.frame_period(),
         ) {
             if self.video.frame_wanted() {
+                self.video.set_time(self.native_ticks());
                 match self.video_regs.video_mode() {
                     Some(mode) => self.video.render(&mode)?,
                     None => self.video.blank()?,
