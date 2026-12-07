@@ -332,7 +332,7 @@ pub struct EthernetConfig {
     pub link: EthernetLinkType,
 }
 
-/// The network of the machine's NAT gateway, and its DNS server
+/// The network of the machine's NAT gateway, its DNS server, and whether it stands for the host
 ///
 /// The adapters on a NAT link get the addresses after the gateway's. The gateway passes the DNS
 /// queries sent to it on to the DNS server.
@@ -348,15 +348,21 @@ pub struct NatConfig {
     /// out through).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<std::net::IpAddr>,
+    /// Whether the other TCP and UDP sent to the gateway goes to the host's 127.0.0.1, which
+    /// opens the host's services that listen there alone to the emulated system
+    #[serde(default)]
+    pub host_at_gateway: bool,
 }
 
 impl Default for NatConfig {
-    /// The gateway at 10.0.0.1, on 10.0.0.0/8, and the host's DNS server
+    /// The gateway at 10.0.0.1, on 10.0.0.0/8, the host's DNS server, and the host's 127.0.0.1
+    /// out of reach
     fn default() -> Self {
         Self {
             gateway: [10, 0, 0, 1],
             prefix_len: 8,
             dns: None,
+            host_at_gateway: false,
         }
     }
 }

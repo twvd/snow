@@ -1,11 +1,12 @@
-//! The dialog for the NAT gateway: its network and its DNS server
+//! The dialog for the NAT gateway: its network, its DNS server, and whether it stands for the
+//! host
 
 use eframe::egui;
 use snow_core::devices::NatConfig;
 
-/// The network of the NAT gateway: its address, the length of the network's prefix and the DNS
-/// server, for the workspace and, with "Save as default", for the workspaces that have none of
-/// their own
+/// The network of the NAT gateway: its address, the length of the network's prefix, the DNS
+/// server, and whether the gateway's address reaches the host's 127.0.0.1, for the workspace and,
+/// with "Save as default", for the workspaces that have none of their own
 #[derive(Default)]
 pub struct NatDialog {
     open: bool,
@@ -15,6 +16,7 @@ pub struct NatDialog {
     dns: String,
     /// The host's, when the dialog opened
     host_dns: Option<std::net::IpAddr>,
+    host_at_gateway: bool,
     save_default: bool,
     result: Option<NatDialogResult>,
 }
@@ -32,6 +34,7 @@ impl NatDialog {
         self.prefix_len = config.prefix_len;
         self.dns = config.dns.map(|dns| dns.to_string()).unwrap_or_default();
         self.host_dns = snow_core::net::host_dns_server();
+        self.host_at_gateway = config.host_at_gateway;
         self.save_default = false;
     }
 
@@ -61,17 +64,20 @@ impl NatDialog {
             gateway: gateway.octets(),
             prefix_len: self.prefix_len,
             dns,
+            host_at_gateway: self.host_at_gateway,
         };
         config.check().map_err(|e| e.to_string())?;
         Ok(config)
     }
 
-    /// Puts back the defaults: 10.0.0.1/8 and the host's DNS server
+    /// Puts back the defaults: 10.0.0.1/8, the host's DNS server, and the host's 127.0.0.1 out
+    /// of reach
     fn reset(&mut self) {
         let config = NatConfig::default();
         self.gateway = std::net::Ipv4Addr::from(config.gateway).to_string();
         self.prefix_len = config.prefix_len;
         self.dns.clear();
+        self.host_at_gateway = config.host_at_gateway;
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
@@ -106,6 +112,7 @@ impl NatDialog {
                             gateway: [0; 4],
                             prefix_len: self.prefix_len,
                             dns: None,
+                            host_at_gateway: false,
                         }
                         .netmask();
                         let class = match self.prefix_len {
@@ -162,6 +169,18 @@ impl NatDialog {
                     });
                     ui.end_row();
                 });
+
+            ui.add_space(8.0);
+            ui.strong("Host");
+            ui.checkbox(
+                &mut self.host_at_gateway,
+                "Connections to the gateway reach the host's localhost",
+            )
+            .on_hover_text(
+                "TCP and UDP sent to the gateway's address, but for DNS, go to 127.0.0.1 on the \
+                 host: the emulated system reaches the host's services that only listen there. \
+                 Leave it off unless you trust the software in the emulated system.",
+            );
 
             ui.add_space(8.0);
             ui.checkbox(&mut self.save_default, "Save as default for new workspaces")

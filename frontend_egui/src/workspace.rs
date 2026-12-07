@@ -829,11 +829,20 @@ mod tests {
             gateway: [192, 168, 200, 1],
             prefix_len: 24,
             dns: Some("192.168.1.53".parse().unwrap()),
+            host_at_gateway: true,
         };
         workspace.nat_network = Some(network);
         let saved = serde_json::to_string(&workspace).unwrap();
         let workspace: Workspace = serde_json::from_str(&saved).unwrap();
         assert_eq!(workspace.nat_network, Some(network));
+
+        // A network saved before the host option keeps the host's localhost out of reach
+        let old = r#"{"nat_network":{"gateway":[192,168,200,1],"prefix_len":24}}"#;
+        let workspace: Workspace = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            workspace.nat_network.map(|n| n.host_at_gateway),
+            Some(false)
+        );
     }
 
     /// The shared folder survives a save and a reload, and the empty path

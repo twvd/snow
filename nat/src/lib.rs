@@ -14,7 +14,8 @@
 //! Currently only supports TCP and UDP. The gateway also answers BOOTP and DHCP requests
 //! (dhcp.rs), and passes DNS queries sent to it on to the host's DNS server. Broadcasts and
 //! multicast stay on the emulated network, and the host's own addresses (127.0.0.0/8,
-//! 0.0.0.0/8) can't be reached through it.
+//! 0.0.0.0/8) can't be reached through it. As an option, the other TCP and UDP traffic to the
+//! gateway's address goes to the host's 127.0.0.1.
 //!
 //! The MacOS TCP/IP stack seems to struggle with ARP requests during already
 //! active TCP sessions which can stall connections and leave smoltcp in a
@@ -396,6 +397,8 @@ struct VirtualDevice {
     gateway_ip: Ipv4Address,
     /// The broadcast address of the gateway's subnet
     subnet_broadcast: Ipv4Address,
+    /// Whether TCP and UDP to the gateway, but for its DNS, go to the host's 127.0.0.1
+    host_at_gateway: bool,
     /// Learned local nodes (for gratuitous ARP): one address per adapter
     local_nodes: Vec<(EthernetAddress, Ipv4Address)>,
     /// The address that each Ethernet address on the emulated network uses, the last one its
@@ -418,6 +421,7 @@ impl VirtualDevice {
         stats: Arc<NatEngineStats>,
         gateway_ip: Ipv4Address,
         subnet_broadcast: Ipv4Address,
+        host_at_gateway: bool,
     ) -> Self {
         Self {
             rx,
@@ -427,6 +431,7 @@ impl VirtualDevice {
             smoltcp_queue: Vec::new(),
             gateway_ip,
             subnet_broadcast,
+            host_at_gateway,
             local_nodes: Vec::new(),
             arp_addresses: Vec::new(),
             next_gratuitous_arp: Instant::now(),
@@ -609,9 +614,10 @@ impl VirtualDevice {
         };
 
         // Check if destination is NOT the gateway (i.e., it's being routed). DNS queries to
-        // the gateway go to the host's DNS server, as routed UDP.
+        // the gateway go to the host's DNS server, as routed UDP. With `host_at_gateway`, the
+        // rest of its TCP and UDP is routed too, to the host's 127.0.0.1.
         let dst_ip = ipv4_packet.dst_addr();
-        if dst_ip == self.gateway_ip {
+        if dst_ip == self.gateway_ip && !self.host_at_gateway {
             return ipv4_packet.next_header() == IpProtocol::Udp
                 && UdpPacket::new_checked(ipv4_packet.payload())
                     .is_ok_and(|udp| udp.dst_port() == DNS_PORT);
@@ -1124,12 +1130,14 @@ impl Drop for NatAttachment {
 impl NatNetwork {
     /// Starts a gateway at `gateway_ip`, on a network of `gateway_subnet` bits, with the
     /// Ethernet address `gateway_mac`. DNS queries to it go to `dns`, or with None to the host's
-    /// DNS server. The queue of the frames from the adapters holds `queue_size` frames.
+    /// DNS server. With `host_at_gateway`, its other TCP and UDP goes to the host's 127.0.0.1.
+    /// The queue of the frames from the adapters holds `queue_size` frames.
     pub fn start(
         gateway_mac: [u8; 6],
         gateway_ip: [u8; 4],
         gateway_subnet: u8,
         dns: Option<std::net::IpAddr>,
+        host_at_gateway: bool,
         queue_size: usize,
     ) -> Self {
         let (to_gateway, from_guests) = crossbeam_channel::bounded(queue_size);
@@ -1141,6 +1149,7 @@ impl NatNetwork {
             gateway_ip,
             gateway_subnet,
             dns,
+            host_at_gateway,
         );
         let stats = engine.stats();
         std::thread::spawn(move || engine.run());
@@ -1189,6 +1198,8 @@ impl NatEngine {
     /// * `gateway_ip` - IP address of the NAT gateway
     /// * `gateway_subnet` - NAT gateway subnet mask (CIDR)
     /// * `dns` - The DNS server that DNS queries to the gateway go to; None: the host's
+    /// * `host_at_gateway` - Whether the other TCP and UDP to the gateway goes to the host's
+    ///   127.0.0.1
     fn new(
         rx: Receiver<Packet>,
         tx: GuestTx,
@@ -1196,6 +1207,7 @@ impl NatEngine {
         gateway_ip: [u8; 4],
         gateway_subnet: u8,
         dns: Option<std::net::IpAddr>,
+        host_at_gateway: bool,
     ) -> Self {
         let stats = Arc::new(NatEngineStats::default());
         let gateway_mac_addr = EthernetAddress(gateway_mac);
@@ -1207,7 +1219,14 @@ impl NatEngine {
             .checked_shl(32 - u32::from(gateway_subnet))
             .unwrap_or(0);
         let subnet_broadcast = Ipv4Address::from(u32::from_be_bytes(gateway_ip) | !netmask);
-        let mut device = VirtualDevice::new(tx, rx, stats.clone(), gateway_ipv4, subnet_broadcast);
+        let mut device = VirtualDevice::new(
+            tx,
+            rx,
+            stats.clone(),
+            gateway_ipv4,
+            subnet_broadcast,
+            host_at_gateway,
+        );
 
         let config = Config::new(gateway_mac_addr.into());
         let mut iface = Interface::new(config, &mut device, smoltcp::time::Instant::now());
@@ -1510,6 +1529,16 @@ impl NatEngine {
         }
     }
 
+    /// The host address that a packet to `dst_ip` goes to: the host's 127.0.0.1 for the gateway,
+    /// which only gets here with `host_at_gateway`
+    fn host_address(&self, dst_ip: Ipv4Address) -> std::net::IpAddr {
+        if dst_ip == self.device.gateway_ip {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(dst_ip)
+        }
+    }
+
     /// Handle an outbound UDP packet that needs NAT
     fn handle_outbound_udp(
         &mut self,
@@ -1555,7 +1584,7 @@ impl NatEngine {
                 };
                 SocketAddr::new(dns, DNS_PORT)
             } else {
-                SocketAddr::new(std::net::IpAddr::V4(dst_ip), dst_port)
+                SocketAddr::new(self.host_address(dst_ip), dst_port)
             };
             let os_socket = UdpSocket::bind(if remote_addr.is_ipv6() {
                 "[::]:0"
@@ -1664,10 +1693,12 @@ impl NatEngine {
             return Ok(());
         }
 
-        // Check if this is a port 80 connection and HTTPS stripping is enabled
+        // Check if this is a port 80 connection and HTTPS stripping is enabled, but not one to
+        // the host's own web server at the gateway
         #[cfg(feature = "https_stripping")]
-        let use_https_stripping =
-            dst_port == 80 && self.device.tx.strips_https(_eth_frame.src_addr());
+        let use_https_stripping = dst_port == 80
+            && dst_ip != self.device.gateway_ip
+            && self.device.tx.strips_https(_eth_frame.src_addr());
         #[cfg(not(feature = "https_stripping"))]
         let use_https_stripping = false;
 
@@ -1714,7 +1745,7 @@ impl NatEngine {
             unreachable!()
         } else {
             // Normal TCP connection
-            let remote_addr = SocketAddr::new(std::net::IpAddr::V4(dst_ip), dst_port);
+            let remote_addr = SocketAddr::new(self.host_address(dst_ip), dst_port);
 
             let os_socket = match TcpStream::connect_timeout(&remote_addr, Duration::from_secs(5)) {
                 Ok(s) => s,
@@ -2525,6 +2556,18 @@ mod tests {
         Receiver<Packet>,
         NatAttachment,
     ) {
+        device_with(false)
+    }
+
+    /// The same, with or without `host_at_gateway`
+    fn device_with(
+        host_at_gateway: bool,
+    ) -> (
+        VirtualDevice,
+        Sender<Packet>,
+        Receiver<Packet>,
+        NatAttachment,
+    ) {
         let (to_nat, from_guest) = crossbeam_channel::unbounded();
         let tx = GuestTx::default();
         let (from_nat, attachment) = attach(&tx, GUEST_MAC);
@@ -2534,6 +2577,7 @@ mod tests {
             Arc::new(NatEngineStats::default()),
             Ipv4Address::new(10, 0, 0, 1),
             Ipv4Address::new(10, 255, 255, 255),
+            host_at_gateway,
         );
         (device, to_nat, from_nat, attachment)
     }
@@ -2649,6 +2693,77 @@ mod tests {
         assert_eq!(tcp.seq_number(), TcpSeqNumber(0));
         // The SYN counts for one
         assert_eq!(tcp.ack_number(), TcpSeqNumber(1001));
+    }
+
+    /// Whether the device, with or without `host_at_gateway`, takes a frame from the guest for
+    /// a host socket
+    fn routed(host_at_gateway: bool, frame: Packet) -> bool {
+        let (mut device, to_nat, _from_nat, _guest) = device_with(host_at_gateway);
+        to_nat.send(frame).unwrap();
+        device.receive(smoltcp::time::Instant::now());
+        !device.intercepted_packets.is_empty()
+    }
+
+    #[test]
+    fn the_gateway_passes_its_tcp_and_udp_to_the_host_as_an_option() {
+        const GATEWAY: [u8; 4] = [10, 0, 0, 1];
+        // Without the option, only DNS queries to the gateway go further
+        assert!(routed(false, udp_frame(GATEWAY, DNS_PORT)));
+        assert!(!routed(false, udp_frame(GATEWAY, 7000)));
+        assert!(!routed(false, tcp_syn_frame(GATEWAY, 8080)));
+        // With it, its TCP and UDP too
+        assert!(routed(true, udp_frame(GATEWAY, DNS_PORT)));
+        assert!(routed(true, udp_frame(GATEWAY, 7000)));
+        assert!(routed(true, tcp_syn_frame(GATEWAY, 8080)));
+        // Not the host's loopback addresses themselves
+        assert!(!routed(true, udp_frame([127, 0, 0, 1], 7000)));
+    }
+
+    #[test]
+    fn the_gateway_reaches_the_hosts_localhost_as_an_option() {
+        use std::io::ErrorKind;
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+
+        for host_at_gateway in [false, true] {
+            let (to_nat, from_guest) = crossbeam_channel::unbounded();
+            let guests = GuestTx::default();
+            let (_from_nat, _guest) = attach(&guests, GUEST_MAC);
+            let mut engine = NatEngine::new(
+                from_guest,
+                guests,
+                GATEWAY_MAC,
+                [10, 0, 0, 1],
+                8,
+                Some("192.0.2.53".parse().unwrap()),
+                host_at_gateway,
+            );
+            to_nat.send(tcp_syn_frame([10, 0, 0, 1], tcp_port)).unwrap();
+            to_nat.send(udp_frame([10, 0, 0, 1], udp_port)).unwrap();
+            for _ in 0..4 {
+                engine.process().unwrap();
+            }
+
+            let mut buf = [0; 16];
+            if host_at_gateway {
+                assert!(tcp.accept().is_ok());
+                let n = udp.recv(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"test");
+            } else {
+                assert_eq!(tcp.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+                udp.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    udp.recv(&mut buf).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                udp.set_nonblocking(false).unwrap();
+            }
+        }
     }
 
     const OTHER_MAC: [u8; 6] = [0x08, 0x00, 0x07, 0xAB, 0xCD, 0xEF];

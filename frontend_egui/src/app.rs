@@ -1764,10 +1764,15 @@ impl SnowGui {
                 None => "no DNS server".to_string(),
             };
             ui.weak(format!(
-                "{}/{} \u{b7} {}",
+                "{}/{} \u{b7} {}{}",
                 std::net::Ipv4Addr::from(nat.gateway),
                 nat.prefix_len,
-                dns
+                dns,
+                if nat.host_at_gateway {
+                    " \u{b7} host's localhost"
+                } else {
+                    ""
+                }
             ));
             if ui.button("Settings...").clicked() {
                 self.nat_dialog.open(nat);
