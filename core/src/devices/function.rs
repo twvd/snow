@@ -332,7 +332,8 @@ pub struct EthernetConfig {
     pub link: EthernetLinkType,
 }
 
-/// The network of the machine's NAT gateway, its DNS server, and whether it stands for the host
+/// The network of the machine's NAT gateway, its DNS server, whether it stands for the host, and
+/// how its HTTPS stripping works
 ///
 /// The adapters on a NAT link get the addresses after the gateway's. The gateway passes the DNS
 /// queries sent to it on to the DNS server.
@@ -352,17 +353,32 @@ pub struct NatConfig {
     /// opens the host's services that listen there alone to the emulated system
     #[serde(default)]
     pub host_at_gateway: bool,
+    /// With HTTPS stripping: whether a request goes on as plain HTTP when the server's HTTPS
+    /// fails, as at a server without HTTPS
+    #[serde(default = "bool_true")]
+    pub strip_plain_fallback: bool,
+    /// With HTTPS stripping: whether connections to private and link-local addresses, where
+    /// local machines are, stay plain HTTP
+    #[serde(default = "bool_true")]
+    pub strip_skip_local: bool,
+}
+
+/// The default of the NatConfig settings that a workspace saved before them has on
+fn bool_true() -> bool {
+    true
 }
 
 impl Default for NatConfig {
-    /// The gateway at 10.0.0.1, on 10.0.0.0/8, the host's DNS server, and the host's 127.0.0.1
-    /// out of reach
+    /// The gateway at 10.0.0.1, on 10.0.0.0/8, the host's DNS server, the host's 127.0.0.1 out
+    /// of reach, and HTTPS stripping that leaves local machines and servers without HTTPS alone
     fn default() -> Self {
         Self {
             gateway: [10, 0, 0, 1],
             prefix_len: 8,
             dns: None,
             host_at_gateway: false,
+            strip_plain_fallback: true,
+            strip_skip_local: true,
         }
     }
 }

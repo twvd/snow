@@ -183,6 +183,14 @@ emulated system side.
 A request without a `Host:` header leaves no name for TLS: old browsers that speak HTTP/1.0, such as MacLynx, may not
 send one. Snow then sends the request unchanged to port 80, as plain HTTP, as in the normal NAT mode.
 
+The NAT gateway's settings have two HTTPS stripping options, both on by default:
+
+- 'Use plain HTTP when the server's HTTPS fails': for a server with nothing on port 443, or whose TLS handshake or
+  certificate check fails, the request goes on unencrypted to port 80, instead of the connection being dropped.
+- 'Leave local machines alone (private addresses)': connections to 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and
+  169.254.0.0/16, where routers, printers and other local machines are, stay plain HTTP. A local machine rarely has
+  HTTPS, and never a certificate that Snow can check.
+
 <div class="warning">
 By using this mode, you lose encryption for part of the network route. Be aware of the risks before you
 submit any sensitive information over the internet from within the emulated system.

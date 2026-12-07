@@ -830,19 +830,21 @@ mod tests {
             prefix_len: 24,
             dns: Some("192.168.1.53".parse().unwrap()),
             host_at_gateway: true,
+            strip_plain_fallback: false,
+            strip_skip_local: false,
         };
         workspace.nat_network = Some(network);
         let saved = serde_json::to_string(&workspace).unwrap();
         let workspace: Workspace = serde_json::from_str(&saved).unwrap();
         assert_eq!(workspace.nat_network, Some(network));
 
-        // A network saved before the host option keeps the host's localhost out of reach
+        // A network saved before the host and HTTPS stripping options keeps the host's
+        // localhost out of reach, and has the stripping options on
         let old = r#"{"nat_network":{"gateway":[192,168,200,1],"prefix_len":24}}"#;
         let workspace: Workspace = serde_json::from_str(old).unwrap();
-        assert_eq!(
-            workspace.nat_network.map(|n| n.host_at_gateway),
-            Some(false)
-        );
+        let network = workspace.nat_network.unwrap();
+        assert!(!network.host_at_gateway);
+        assert!(network.strip_plain_fallback && network.strip_skip_local);
     }
 
     /// The shared folder survives a save and a reload, and the empty path

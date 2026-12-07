@@ -185,6 +185,11 @@ impl SharedNat {
                 config.prefix_len,
                 config.dns,
                 config.host_at_gateway,
+                #[cfg(feature = "ethernet_nat_https_stripping")]
+                snow_nat::StrippingOptions {
+                    plain_fallback: config.strip_plain_fallback,
+                    skip_local: config.strip_skip_local,
+                },
                 PACKET_QUEUE_SIZE,
             )
         });
@@ -714,6 +719,8 @@ mod tests {
             prefix_len: 24,
             dns: None,
             host_at_gateway: false,
+            strip_plain_fallback: true,
+            strip_skip_local: true,
         });
         a.set_shared_nat(nat.clone());
         b.set_shared_nat(nat);
@@ -729,6 +736,8 @@ mod tests {
             prefix_len,
             dns: None,
             host_at_gateway: false,
+            strip_plain_fallback: true,
+            strip_skip_local: true,
         };
         assert!(config([192, 168, 1, 254], 24).check().is_ok());
         assert!(config([192, 168, 1, 0], 24).check().is_err());

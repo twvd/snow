@@ -1,12 +1,13 @@
-//! The dialog for the NAT gateway: its network, its DNS server, and whether it stands for the
-//! host
+//! The dialog for the NAT gateway: its network, its DNS server, whether it stands for the host,
+//! and the options of HTTPS stripping
 
 use eframe::egui;
 use snow_core::devices::NatConfig;
 
 /// The network of the NAT gateway: its address, the length of the network's prefix, the DNS
-/// server, and whether the gateway's address reaches the host's 127.0.0.1, for the workspace and,
-/// with "Save as default", for the workspaces that have none of their own
+/// server, whether the gateway's address reaches the host's 127.0.0.1, and the options of HTTPS
+/// stripping, for the workspace and, with "Save as default", for the workspaces that have none
+/// of their own
 #[derive(Default)]
 pub struct NatDialog {
     open: bool,
@@ -17,6 +18,8 @@ pub struct NatDialog {
     /// The host's, when the dialog opened
     host_dns: Option<std::net::IpAddr>,
     host_at_gateway: bool,
+    strip_plain_fallback: bool,
+    strip_skip_local: bool,
     save_default: bool,
     result: Option<NatDialogResult>,
 }
@@ -35,6 +38,8 @@ impl NatDialog {
         self.dns = config.dns.map(|dns| dns.to_string()).unwrap_or_default();
         self.host_dns = snow_core::net::host_dns_server();
         self.host_at_gateway = config.host_at_gateway;
+        self.strip_plain_fallback = config.strip_plain_fallback;
+        self.strip_skip_local = config.strip_skip_local;
         self.save_default = false;
     }
 
@@ -65,19 +70,23 @@ impl NatDialog {
             prefix_len: self.prefix_len,
             dns,
             host_at_gateway: self.host_at_gateway,
+            strip_plain_fallback: self.strip_plain_fallback,
+            strip_skip_local: self.strip_skip_local,
         };
         config.check().map_err(|e| e.to_string())?;
         Ok(config)
     }
 
-    /// Puts back the defaults: 10.0.0.1/8, the host's DNS server, and the host's 127.0.0.1 out
-    /// of reach
+    /// Puts back the defaults: 10.0.0.1/8, the host's DNS server, the host's 127.0.0.1 out of
+    /// reach, and HTTPS stripping that leaves local machines and servers without HTTPS alone
     fn reset(&mut self) {
         let config = NatConfig::default();
         self.gateway = std::net::Ipv4Addr::from(config.gateway).to_string();
         self.prefix_len = config.prefix_len;
         self.dns.clear();
         self.host_at_gateway = config.host_at_gateway;
+        self.strip_plain_fallback = config.strip_plain_fallback;
+        self.strip_skip_local = config.strip_skip_local;
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
@@ -113,6 +122,8 @@ impl NatDialog {
                             prefix_len: self.prefix_len,
                             dns: None,
                             host_at_gateway: false,
+                            strip_plain_fallback: true,
+                            strip_skip_local: true,
                         }
                         .netmask();
                         let class = match self.prefix_len {
@@ -181,6 +192,30 @@ impl NatDialog {
                  host: the emulated system reaches the host's services that only listen there. \
                  Leave it off unless you trust the software in the emulated system.",
             );
+
+            #[cfg(feature = "ethernet_nat_https_stripping")]
+            {
+                ui.add_space(8.0);
+                ui.strong("HTTPS stripping options");
+                ui.checkbox(
+                    &mut self.strip_plain_fallback,
+                    "Use plain HTTP when the server's HTTPS fails",
+                )
+                .on_hover_text(
+                    "For a server with no HTTPS, or whose TLS handshake or certificate check \
+                     fails, the request goes on unencrypted to its port 80 instead of the \
+                     connection being dropped",
+                );
+                ui.checkbox(
+                    &mut self.strip_skip_local,
+                    "Leave local machines alone (private addresses)",
+                )
+                .on_hover_text(
+                    "Connections to 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and \
+                     169.254.0.0/16, where routers, printers and other local machines are, \
+                     stay plain HTTP",
+                );
+            }
 
             ui.add_space(8.0);
             ui.checkbox(&mut self.save_default, "Save as default for new workspaces")
