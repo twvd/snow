@@ -184,6 +184,7 @@ impl SharedNat {
                 config.gateway,
                 config.prefix_len,
                 config.dns,
+                config.host_at_gateway,
                 PACKET_QUEUE_SIZE,
             )
         });
@@ -712,6 +713,7 @@ mod tests {
             gateway: [192, 168, 77, 1],
             prefix_len: 24,
             dns: None,
+            host_at_gateway: false,
         });
         a.set_shared_nat(nat.clone());
         b.set_shared_nat(nat);
@@ -726,6 +728,7 @@ mod tests {
             gateway,
             prefix_len,
             dns: None,
+            host_at_gateway: false,
         };
         assert!(config([192, 168, 1, 254], 24).check().is_ok());
         assert!(config([192, 168, 1, 0], 24).check().is_err());

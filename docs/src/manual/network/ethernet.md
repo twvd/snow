@@ -119,6 +119,14 @@ The gateway keeps broadcasts and multicast on the emulated network. It doesn't l
 host's own loopback addresses (127.0.0.0/8, and 0.0.0.0, which stands for the host itself): a connection to them is
 refused. Services of the host can be reached at its address on its own network.
 
+To reach the host's services that only listen on its loopback address, as many local servers do, tick 'Connections to
+the gateway reach the host's localhost' in the 'Host' group of the NAT gateway's settings. TCP and UDP sent to the
+gateway's address, 10.0.0.1, then go to 127.0.0.1 on the host, except the gateway's own DNS, DHCP and BOOTP. For
+example, a web server on the host at `http://localhost:8080/` is at `http://10.0.0.1:8080/` for the emulated system,
+with no HTTPS stripping. The host sees these connections on its loopback interface, like those of its own programs. The
+option is off by default: it opens these services to any software that runs in the emulated system. The workspace keeps
+it with the network.
+
 Snow includes a RARP server that provides the emulated system with a valid IP address, mask, and gateway. To use auto configuration, choose ` Server` to the `Obtain Address` section.
 
 Snow also includes a DHCP and BOOTP server. It gives each Ethernet adapter of the emulated system an IP-address of
