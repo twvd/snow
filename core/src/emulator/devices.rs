@@ -334,6 +334,18 @@ impl Emulator {
         }
     }
 
+    pub(super) fn hard_disk_set_full_size(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        full_size: bool,
+    ) -> Result<()> {
+        match self.device_function(bus, slot)? {
+            FunctionMut::HardDisk(disk) => disk.set_full_size(full_size),
+            _ => bail!("This device isn't a hard disk"),
+        }
+    }
+
     /// The floppy drive in a slot
     pub(super) fn floppy_in(&mut self, bus: &str, slot: &str) -> Result<&mut dyn FloppyFunction> {
         match self.device_function(bus, slot)? {
@@ -745,7 +757,7 @@ mod tests {
 
     /// The device configs that a machine of these tests needs to have a screen, with `rom` as
     /// the ROM file of its video: the video of an SE/30, and an 8-24 card in the first slot of
-    /// a Macintosh II
+    /// a Macintosh II.
     fn video_configs(model: MacModel, rom: &Path) -> Vec<DeviceConfig> {
         match model {
             MacModel::SE30 => vec![DeviceConfig {
@@ -1276,6 +1288,7 @@ mod tests {
             Some(DeviceModel::ScsiHardDisk),
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(dir.0.join("no such image")),
+                ..Default::default()
             }),
         );
         let no_folder = cdrom("3", Some(&dir.0.join("no such folder")));
@@ -1486,6 +1499,8 @@ mod tests {
                 | MacModel::LCII
                 | MacModel::Quadra700 => (MacSuperDrive, 2),
                 MacModel::LCIII | MacModel::LC475 | MacModel::Quadra800 => (MacSuperDrive, 1),
+                // No `SWIM` bus: its floppy controller is its own
+                MacModel::Lisa1 | MacModel::Lisa25 | MacModel::Lisa210 => continue,
             };
             let mut emu = machine(model);
             assert_eq!(floppy_drives(&mut emu), vec![drive; count], "{model}");
@@ -1642,7 +1657,10 @@ mod tests {
         let disk = scsi(
             "0",
             Some(DeviceModel::ScsiHardDisk),
-            FunctionConfig::HardDisk(HardDiskConfig { media: Some(image) }),
+            FunctionConfig::HardDisk(HardDiskConfig {
+                media: Some(image),
+                ..Default::default()
+            }),
         );
         let configs = vec![disk, cdrom("3", Some(&dir.0)), cdrom("5", None)];
         for config in &configs {
@@ -1688,6 +1706,7 @@ mod tests {
             Some(DeviceModel::ScsiHardDisk),
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(image.clone()),
+                ..Default::default()
             }),
         );
         emu.add_device(&disk).unwrap();
@@ -2102,6 +2121,7 @@ mod tests {
             Some(DeviceModel::ScsiHardDisk),
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some("no such file".into()),
+                ..Default::default()
             }),
         );
         assert!(emu.add_device(&disk).is_err());
@@ -2161,6 +2181,7 @@ mod tests {
             rom: None,
             function: FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(media.to_path_buf()),
+                ..Default::default()
             }),
         }
     }
@@ -2189,7 +2210,11 @@ mod tests {
         ];
         for model in MacModel::iter() {
             let has_chain = model.buses().iter().any(|bus| bus.id == HD20);
-            assert_eq!(has_chain, !without.contains(&model), "{model}");
+            assert_eq!(
+                has_chain,
+                !without.contains(&model) && !model.is_lisa(),
+                "{model}"
+            );
         }
 
         // The chain comes after SCSI
@@ -2263,6 +2288,68 @@ mod tests {
         assert_eq!(refused.len(), 2);
     }
 
+    /// 5 MB, in blocks of 532 bytes
+    const LISA_DISK_SIZE: usize = 9728 * 532;
+
+    /// The device config of a hard disk on the parallel port of a Lisa
+    fn lisa_disk(model: DeviceModel, media: PathBuf) -> DeviceConfig {
+        DeviceConfig {
+            bus: bus_id::LISA_PARALLEL.into(),
+            slot: "0".into(),
+            model: Some(model),
+            rom: None,
+            function: FunctionConfig::HardDisk(HardDiskConfig {
+                media: Some(media),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn a_lisa_hard_disk_is_added_and_removed() {
+        let dir = TestDir::new("lisa_disk");
+        let mut emu = machine(MacModel::Lisa25);
+        let video = emu.devices();
+        let image = dir.file("p.image", LISA_DISK_SIZE);
+        let disk = lisa_disk(DeviceModel::ProFile, image.clone());
+        emu.add_device(&disk).unwrap();
+        let status = emu
+            .device_function(bus_id::LISA_PARALLEL, "0")
+            .unwrap()
+            .status();
+        let FunctionStatus::HardDisk(status) = status else {
+            panic!("Not a hard disk");
+        };
+        assert_eq!(status.media, Some(image));
+        assert_eq!(status.capacity, LISA_DISK_SIZE);
+        assert_eq!(emu.devices(), [vec![disk.clone()], video.clone()].concat());
+
+        // The port has one place
+        assert!(emu.add_device(&disk).is_err());
+        let other = lisa_disk(DeviceModel::ProFile, dir.file("q.image", LISA_DISK_SIZE));
+        emu.remove_device(bus_id::LISA_PARALLEL, "0").unwrap();
+        assert_eq!(emu.devices(), video);
+        emu.add_device(&other).unwrap();
+        assert_eq!(emu.devices(), [vec![other], video.clone()].concat());
+
+        // A disk is made with its size setting, which the list of devices keeps
+        let mut whole = disk.clone();
+        let FunctionConfig::HardDisk(config) = &mut whole.function else {
+            panic!("Not a hard disk");
+        };
+        config.full_size = true;
+        emu.remove_device(bus_id::LISA_PARALLEL, "0").unwrap();
+        emu.add_device(&whole).unwrap();
+        assert_eq!(emu.devices(), [vec![whole], video].concat());
+
+        // A ProFile needs its image, and only a Lisa has the port
+        let mut none = disk.clone();
+        none.function = FunctionConfig::HardDisk(HardDiskConfig::default());
+        emu.remove_device(bus_id::LISA_PARALLEL, "0").unwrap();
+        assert!(emu.add_device(&none).is_err());
+        assert!(plus().add_device(&disk).is_err());
+    }
+
     #[cfg(feature = "savestates")]
     #[test]
     fn a_save_state_holds_the_images_of_the_hd20s() {
@@ -2288,5 +2375,129 @@ mod tests {
         let copy_a = copy_a.unwrap();
         assert!(copy_a.starts_with(&tmp) && copy_b.unwrap().starts_with(&tmp));
         assert_eq!(std::fs::read(copy_a).unwrap(), vec![0xA5; 1024 * 1024]);
+    }
+
+    #[cfg(feature = "savestates")]
+    #[test]
+    fn a_save_state_holds_the_lisa_hard_disk() {
+        let dir = TestDir::new("state_lisa");
+        let mut devices = video_configs(MacModel::Lisa25, &dir.file("video.rom", 0));
+        // The list is in the order of the buses: the port comes before `Built-in`
+        devices.insert(
+            0,
+            lisa_disk(DeviceModel::ProFile, dir.file("p.image", LISA_DISK_SIZE)),
+        );
+        let mut emu = make(MacModel::Lisa25, devices.clone()).unwrap();
+        assert_eq!(emu.devices(), devices);
+        let state = dir.0.join("lisa.snows");
+        emu.save_state(&state, None).unwrap();
+        drop(emu);
+        let (mut restored, displays) = Emulator::load_state(&state, &dir.0).unwrap();
+        assert_eq!(displays.len(), 1);
+        assert_eq!(restored.devices(), devices);
+        let status = restored
+            .device_function(bus_id::LISA_PARALLEL, "0")
+            .unwrap()
+            .status();
+        assert!(matches!(status, FunctionStatus::HardDisk(d) if d.capacity == LISA_DISK_SIZE));
+    }
+
+    #[test]
+    fn a_lisa_floppy_goes_through_the_floppy_function() {
+        let dir = TestDir::new("lisa_floppy");
+        let mut emu = machine(MacModel::Lisa25);
+        let image = dir.file("disk.image", 800 * 512);
+        emu.load_media(bus_id::LISA_FDC, "1", &image, true).unwrap();
+        let status = emu.device_function(bus_id::LISA_FDC, "1").unwrap().status();
+        assert!(matches!(status, FunctionStatus::Floppy(f) if f.title == "disk.image"));
+        // A workspace doesn't keep the disk, nor the drive the machine has anyway
+        assert_eq!(emu.devices(), []);
+        // Nor can the drive be taken out or added again
+        assert!(emu.remove_device(bus_id::LISA_FDC, "1").is_err());
+        emu.eject_media(bus_id::LISA_FDC, "1").unwrap();
+        let status = emu.device_function(bus_id::LISA_FDC, "1").unwrap().status();
+        assert!(matches!(status, FunctionStatus::Floppy(f) if f.ejected));
+    }
+
+    #[test]
+    fn the_lisa_video_builds_its_prom() {
+        let kit = DeviceConfig {
+            bus: bus_id::BUILT_IN.into(),
+            slot: built_in::VIDEO.into(),
+            model: Some(DeviceModel::LisaVideo),
+            rom: None,
+            function: FunctionConfig::Display(DisplayConfig {
+                monitor: Some(MacMonitor::LisaScreenKit),
+                vram_size: None,
+            }),
+        };
+        let mut emu = make(MacModel::Lisa25, vec![kit.clone()]).unwrap();
+        assert_eq!(emu.devices(), [kit]);
+
+        // A bad serial number stops the machine
+        let rom = vec![0; 1024 * 1024];
+        let machine = MachineConfig {
+            serial_number: Some("123"),
+            ..MachineConfig::new(&rom, MacModel::Lisa25)
+        };
+        assert!(Emulator::new(&machine, vec![]).is_err());
+    }
+    #[test]
+    fn a_lisa_has_drives_of_its_own() {
+        let dir = TestDir::new("lisa");
+        let drive = DeviceConfig {
+            bus: bus_id::LISA_FDC.into(),
+            slot: "1".into(),
+            model: Some(DeviceModel::Lisa800KDrive),
+            rom: None,
+            function: FunctionConfig::Floppy,
+        };
+        let widget = lisa_disk(DeviceModel::Widget, dir.file("w.image", LISA_DISK_SIZE));
+        let mut emu = make(MacModel::Lisa210, vec![drive.clone(), widget.clone()]).unwrap();
+        let reported = emu.devices();
+        assert!(reported.contains(&drive));
+        assert!(reported.contains(&widget));
+
+        // The 2/5 has neither, and its port takes the first entry
+        let profile = lisa_disk(DeviceModel::ProFile, dir.file("p.image", LISA_DISK_SIZE));
+        let rom = vec![0; 1024 * 1024];
+        let machine = MachineConfig::new(&rom, MacModel::Lisa25);
+        let (mut emu, _, refused) =
+            Emulator::new(&machine, vec![profile.clone(), drive, widget]).unwrap();
+        assert_eq!(refused.len(), 2, "{:?}", refused);
+        assert_eq!(emu.devices(), [profile]);
+    }
+    #[test]
+    fn the_pfg_is_a_flag_of_the_lisa() {
+        let rom = vec![0; 1024 * 1024];
+        let machine = MachineConfig {
+            pfg_enabled: true,
+            ..MachineConfig::new(&rom, MacModel::Lisa25)
+        };
+        let (mut emu, _, refused) = Emulator::new(&machine, vec![]).unwrap();
+        assert!(refused.is_empty(), "{:?}", refused);
+        assert!(emu.devices().is_empty());
+    }
+    #[test]
+    fn a_lisa_1_has_two_twiggy_drives() {
+        let dir = TestDir::new("lisa_1");
+        let mut emu = machine(MacModel::Lisa1);
+        let twiggy = dir.file("twiggy.image", 1702 * 512);
+        emu.load_media(bus_id::LISA_FDC, "2", &twiggy, true)
+            .unwrap();
+        let status = emu.device_function(bus_id::LISA_FDC, "2").unwrap().status();
+        assert!(matches!(status, FunctionStatus::Floppy(f) if f.title == "twiggy.image"));
+        // A Sony disk doesn't fit
+        let sony = dir.file("sony.image", 800 * 512);
+        assert!(emu.load_media(bus_id::LISA_FDC, "1", &sony, true).is_err());
+        let buses = emu.buses();
+        let fdc = buses.iter().find(|b| b.id == bus_id::LISA_FDC).unwrap();
+        assert_eq!(fdc.slots.len(), 2);
+        for slot in &fdc.slots {
+            assert_eq!(
+                slot.device.as_ref().unwrap().model,
+                DeviceModel::LisaTwiggyDrive
+            );
+        }
     }
 }

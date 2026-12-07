@@ -28,6 +28,7 @@ use crate::mac::egret::Egret;
 use crate::mac::pds::Pds;
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
+use crate::mac::scsi::bus::ScsiBus;
 use crate::mac::scsi::controller::ScsiController;
 use crate::mac::sound::v8_sonora::{V8Sound, V8Variant};
 use crate::mac::swim::Swim;
@@ -817,6 +818,16 @@ impl LcIBus {
         self.progkey_pressed.set();
     }
 
+    /// The SCSI bus
+    pub(crate) fn scsi_mut(&mut self) -> Option<&mut ScsiBus> {
+        Some(self.scsi.bus_mut())
+    }
+
+    /// Finishes the SCSI command in flight, if any
+    pub(crate) fn scsi_settle(&mut self) {
+        self.scsi.settle();
+    }
+
     /// The bus with this id, for the emulator's device code
     pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
         match bus {
@@ -1228,34 +1239,34 @@ mod tests {
         // Pseudo-slot I/O window ($50FC 0000 in the 32-bit map): the
         // trap-code register reads 0 when not trapped.
         let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xFC_0000, 1, 0))
+            .access(BusAccess::<Bus68020>::read(0xFC_0000, 1, 0, 0))
             .unwrap();
         assert_eq!(resp, ack(0));
 
         // Keyboard register through the same window: write $18 high
         // byte, read it back (key | strobe).
         let _ = bus
-            .access(BusAccess::<Bus68020>::write(0xFC_0018, 1, 0x41, 0))
+            .access(BusAccess::<Bus68020>::write(0xFC_0018, 1, 0x41, 0, 0))
             .unwrap();
         let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xFC_0018, 1, 0))
+            .access(BusAccess::<Bus68020>::read(0xFC_0018, 1, 0, 0))
             .unwrap();
         assert_eq!(resp, ack(0xC1));
 
         // The same register block at the bottom of the 24-bit slot
         // window ($E0 0000).
         let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xE0_0018, 1, 0))
+            .access(BusAccess::<Bus68020>::read(0xE0_0018, 1, 0, 0))
             .unwrap();
         assert_eq!(resp, ack(0xC1));
 
         // Outside the register block reads open bus.
         let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xFC_0100, 1, 0))
+            .access(BusAccess::<Bus68020>::read(0xFC_0100, 1, 0, 0))
             .unwrap();
         assert_eq!(resp, ack(0xFF));
         let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xE8_0018, 1, 0))
+            .access(BusAccess::<Bus68020>::read(0xE8_0018, 1, 0, 0))
             .unwrap();
         assert_eq!(resp, ack(0xFF));
     }

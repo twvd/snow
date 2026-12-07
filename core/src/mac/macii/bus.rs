@@ -23,6 +23,7 @@ use crate::mac::nubus::se30video::SE30Video;
 use crate::mac::pds::Pds;
 use crate::mac::rtc::Rtc;
 use crate::mac::scc::{RTXC_FREQUENCY, Scc, SccCh};
+use crate::mac::scsi::bus::ScsiBus;
 use crate::mac::scsi::controller::ScsiController;
 use crate::mac::sound::asc::Asc;
 use crate::mac::swim::Swim;
@@ -848,6 +849,16 @@ impl MacIIBus {
         }
     }
 
+    /// The SCSI bus
+    pub(crate) fn scsi_mut(&mut self) -> Option<&mut ScsiBus> {
+        Some(self.scsi.bus_mut())
+    }
+
+    /// Finishes the SCSI command in flight, if any
+    pub(crate) fn scsi_settle(&mut self) {
+        self.scsi.settle();
+    }
+
     /// The bus with this id, for the emulator's device code
     pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
         match bus {
@@ -1407,8 +1418,10 @@ mod tests {
         let bus = MacIIBus::new(&machine, &[video]);
         std::fs::remove_file(video_rom).unwrap();
         let mut bus = bus.unwrap();
-        let read =
-            |bus: &mut MacIIBus, addr| bus.access(BusAccess::<Bus68020>::read(addr, 4, 0)).unwrap();
+        let read = |bus: &mut MacIIBus, addr| {
+            bus.access(BusAccess::<Bus68020>::read(addr, 4, 0, 0))
+                .unwrap()
+        };
         // An empty slot is a bus error, as the Slot Manager expects
         assert_eq!(read(&mut bus, 0xF900_1234), BusResponse::BusError);
 

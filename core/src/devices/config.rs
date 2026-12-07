@@ -23,6 +23,10 @@ pub mod bus_id {
     pub const IIE_DISK: &str = "Floppy:PDS_LC.0";
     /// The HD20s chained on the external floppy port
     pub const HD20: &str = "HD20";
+    /// The floppy controller of a Lisa
+    pub const LISA_FDC: &str = "LisaFDC";
+    /// The parallel port of a Lisa
+    pub const LISA_PARALLEL: &str = "LisaParallel";
 }
 
 /// The ids of the slots of the `Built-in` bus. They are written in the files a frontend saves:
@@ -105,6 +109,7 @@ mod tests {
             rom: None,
             function: FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some("a.img".into()),
+                ..Default::default()
             }),
         };
         let json = r#"{"bus":"SCSI","slot":"0","model":"ScsiHardDisk","function":{"HardDisk":{"media":"a.img"}}}"#;
@@ -133,6 +138,7 @@ mod tests {
             rom: Some("disk.rom".into()),
             function: FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some("a.img".into()),
+                ..Default::default()
             }),
         };
         disk.convert_paths(|path| Path::new("/there").join(path));
@@ -141,6 +147,7 @@ mod tests {
             disk.function,
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some("/there/a.img".into()),
+                ..Default::default()
             })
         );
 

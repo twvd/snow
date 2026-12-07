@@ -18,7 +18,7 @@ use strum::IntoEnumIterator;
 
 use crate::bus::{Address, Bus, InspectRun, InspectableBus};
 use crate::cpu_m68k::bus::InspectView;
-use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
+use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry, is_double_fault};
 use crate::cpu_m68k::{
     CpuM68000, CpuM68020, CpuM68030, CpuM68040, FPU_M68040, FPU_M68881, FPU_M68882, FPU_NONE,
 };
@@ -30,6 +30,7 @@ use crate::devices::{
 #[cfg(feature = "savestates")]
 use crate::emulator::save::{load_state_from, save_state_to};
 use crate::keymap::KeyEvent;
+use crate::lisa::bus::LisaBus;
 use crate::mac::compact::bus::CompactMacBus;
 use crate::mac::machine_bus::{MachineBus020, MachineBus040};
 use crate::mac::macii::bus::MacIIBus;
@@ -127,6 +128,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => &machine_target!(inner, quadra700, $($ref_target)*),
                         Self::LC475(inner) => &machine_target!(inner, lc475, $($ref_target)*),
                         Self::Quadra800(inner) => &machine_target!(inner, quadra800, $($ref_target)*),
+                        Self::Lisa(inner) => &inner.$($ref_target)*,
                     }
                 }
             )*
@@ -145,6 +147,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => &mut machine_target!(inner, quadra700_mut, $($mut_ref_target)*),
                         Self::LC475(inner) => &mut machine_target!(inner, lc475_mut, $($mut_ref_target)*),
                         Self::Quadra800(inner) => &mut machine_target!(inner, quadra800_mut, $($mut_ref_target)*),
+                        Self::Lisa(inner) => &mut inner.$($mut_ref_target)*,
                     }
                 }
             )*
@@ -163,6 +166,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => machine_target!(inner, quadra700, $($immut_call_target)*),
                         Self::LC475(inner) => machine_target!(inner, lc475, $($immut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800, $($immut_call_target)*),
+                        Self::Lisa(inner) => inner.$($immut_call_target)*,
                     }
                 }
             )*
@@ -181,12 +185,16 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => machine_target!(inner, quadra700_mut, $($mut_call_target)*),
                         Self::LC475(inner) => machine_target!(inner, lc475_mut, $($mut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800_mut, $($mut_call_target)*),
+                        Self::Lisa(inner) => inner.$($mut_call_target)*,
                     }
                 }
             )*
         }
     };
 }
+
+/// How long a Lisa with its power off waits between two looks at its COPS
+const LISA_POWERED_OFF_SLEEP: Duration = Duration::from_millis(50);
 
 /// Low memory globals the absolute mouse mode reads and writes, which are
 /// logical addresses: MTemp, Y coordinate (16 bit, signed)
@@ -330,6 +338,8 @@ enum EmulatorConfig {
     LC475(Box<CpuM68040<MachineBus040>>),
     /// Macintosh Quadra 800 (68040)
     Quadra800(Box<CpuM68040<MachineBus040>>),
+    /// Apple Lisa
+    Lisa(Box<CpuM68000<LisaBus>>),
 }
 
 dispatch! {
@@ -345,7 +355,6 @@ dispatch! {
     }
 
     immutable_calls {
-        fn scsi(&self) -> &ScsiBus { bus.scsi.bus() }
         fn model(&self) -> MacModel { bus.model() }
         fn cpu_has_pmmu(&self) -> bool { has_pmmu() }
         fn cpu_cycles(&self) -> Ticks { cycles }
@@ -364,8 +373,8 @@ dispatch! {
     }
 
     mutable_calls {
-        fn scsi_mut(&mut self) -> &mut ScsiBus { bus.scsi.bus_mut() }
-        fn scsi_settle(&mut self) -> () { bus.scsi.settle() }
+        fn scsi_mut(&mut self) -> Option<&mut ScsiBus> { bus.scsi_mut() }
+        fn scsi_settle(&mut self) -> () { bus.scsi_settle() }
         fn set_speed(&mut self, speed: EmulatorSpeed) -> () { bus.set_speed(speed) }
         fn set_overclock(&mut self, bus_frequency: Option<u64>) -> () { bus.set_overclock(bus_frequency) }
         fn set_audio_provider(&mut self, provider: &mut dyn AudioProvider) -> Result<()> { bus.set_audio_provider(provider) }
@@ -426,6 +435,11 @@ pub struct MachineConfig<'a> {
     pub pmmu_enabled: bool,
     /// A 68882 in an LC family Mac
     pub fpu_enabled: bool,
+    /// The serial number of the machine, for a machine that has one in a ROM that the core
+    /// makes. None: the core's own.
+    pub serial_number: Option<&'a str>,
+    /// An X/Lisa PFG in the SCC socket of a Lisa, for MacWorks Plus II
+    pub pfg_enabled: bool,
 }
 
 impl<'a> MachineConfig<'a> {
@@ -439,6 +453,8 @@ impl<'a> MachineConfig<'a> {
             mouse_mode: MouseMode::default(),
             pmmu_enabled: false,
             fpu_enabled: false,
+            serial_number: None,
+            pfg_enabled: false,
         }
     }
 }
@@ -622,6 +638,10 @@ impl Emulator {
                 let bus = Quadra800Bus::new(machine, &devices)?;
                 let cpu = CpuM68040::new(MachineBus040::Quadra800(bus), FPU_M68040);
                 EmulatorConfig::Quadra800(Box::new(cpu))
+            }
+            MacModel::Lisa1 | MacModel::Lisa25 | MacModel::Lisa210 => {
+                let bus = LisaBus::new(machine, &devices)?;
+                EmulatorConfig::Lisa(Box::new(CpuM68000::new(bus, FPU_NONE)))
             }
         };
 
@@ -830,9 +850,8 @@ impl Emulator {
         for (id, target) in self
             .config
             .scsi_mut()
-            .targets
-            .iter_mut()
-            .enumerate()
+            .into_iter()
+            .flat_map(|scsi| scsi.targets.iter_mut().enumerate())
             .filter_map(|(i, t)| t.as_mut().map(|t| (i, t)))
         {
             match target.take_event() {
@@ -1373,6 +1392,10 @@ impl Emulator {
     }
 
     fn step_failed(&mut self, e: &anyhow::Error) {
+        if matches!(self.config, EmulatorConfig::Lisa(_)) && is_double_fault(e) {
+            self.lisa_halted();
+            return;
+        }
         self.run = false;
         self.user_error(&format!(
             "Emulator halted: Uncaught CPU stepping error at PC {:08X}\nSee log for details",
@@ -1384,6 +1407,41 @@ impl Emulator {
             e
         );
         let _ = self.status_update();
+    }
+
+    /// A Lisa with its power off runs no instructions: its screen is blank and only its COPS
+    /// runs, which can turn the power on again (a timer). True while the power is off.
+    fn lisa_powered_off(&mut self) -> Result<bool> {
+        let EmulatorConfig::Lisa(lisa) = &mut self.config else {
+            return Ok(false);
+        };
+        if lisa.bus.powered_on() {
+            return Ok(false);
+        }
+        lisa.bus.tick_powered_off(LISA_POWERED_OFF_SLEEP);
+        if lisa.bus.powered_on() {
+            // As the on-off button does with the power off
+            self.config.bus_reset()?;
+            self.config.cpu_reset()?;
+        }
+        self.video_blank()?;
+        Ok(true)
+    }
+
+    /// On the Lisa, CPU halt starts the reset timer. The Office System restarts
+    /// the machine this way: it fills the vector table with -1 and then does a
+    /// CLR.L (-1).
+    fn lisa_halted(&mut self) {
+        let result = match &mut self.config {
+            EmulatorConfig::Lisa(lisa) => lisa.bus.reset(false).map(|_| ()),
+            _ => Ok(()),
+        }
+        .and_then(|()| self.config.cpu_reset())
+        .and_then(|()| self.video_blank());
+        if let Err(e) = result {
+            self.run = false;
+            self.user_error(&format!("Cannot reset after CPU halt: {}", e));
+        }
     }
 
     pub fn get_cycles(&self) -> Ticks {
@@ -1439,6 +1497,17 @@ impl Tickable for Emulator {
                         self.flush_pending_writebacks(true);
                         self.video_blank()?;
                         return Ok(0);
+                    }
+                    EmulatorCommand::LisaOnOffButton => {
+                        if let EmulatorConfig::Lisa(lisa) = &mut self.config {
+                            if lisa.bus.powered_on() {
+                                lisa.bus.on_off_button();
+                            } else {
+                                self.config.bus_reset()?;
+                                self.config.cpu_reset()?;
+                                self.video_blank()?;
+                            }
+                        }
                     }
                     EmulatorCommand::SetIieGamePort(port) => {
                         if let Some(card) = self.iie_card() {
@@ -1507,6 +1576,12 @@ impl Tickable for Emulator {
                                     e
                                 ));
                             }
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::HardDiskSetFullSize(bus, slot, full_size) => {
+                        if let Err(e) = self.hard_disk_set_full_size(&bus, &slot, full_size) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
                         }
                         self.status_update()?;
                     }
@@ -1737,7 +1812,9 @@ impl Tickable for Emulator {
                         self.config.cpu_enable_systrap_history(v);
                     }
                     EmulatorCommand::SetSharedDir(path) => {
-                        self.config.scsi_mut().set_shared_dir(path);
+                        if let Some(scsi) = self.config.scsi_mut() {
+                            scsi.set_shared_dir(path);
+                        }
                     }
                     EmulatorCommand::SetDefaultPrintDir(dir) => {
                         self.set_default_print_dir(dir);
@@ -1953,6 +2030,11 @@ impl Tickable for Emulator {
             {
                 self.command_sender.send(c.clone()).unwrap();
                 self.replay_input.pop_front().unwrap();
+            }
+
+            if self.lisa_powered_off()? {
+                thread::sleep(LISA_POWERED_OFF_SLEEP);
+                return Ok(ticks);
             }
 
             // Batch 10000 steps for performance reasons

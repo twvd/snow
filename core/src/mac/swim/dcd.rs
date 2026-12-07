@@ -742,6 +742,7 @@ impl DeviceOps for DcdDevice {
     fn config(&self) -> FunctionConfig {
         FunctionConfig::HardDisk(HardDiskConfig {
             media: self.status().media,
+            ..Default::default()
         })
     }
 

@@ -7,6 +7,8 @@ use crate::bus::Address;
 use crate::cpu_m68k::{CpuM68kType, M68000, M68020, M68030, M68040};
 use crate::devices::{Bus, BusKind, Device, DeviceModel, FunctionConfig, Slot, bus_id};
 use crate::keymap::Keymap;
+use crate::lisa::bus::LisaBus;
+use crate::lisa::{fdc_sim, profile_sim};
 use crate::tickable::Ticks;
 use compact::bus::CompactMacBus;
 use macii::bus::MacIIBus;
@@ -114,10 +116,19 @@ pub enum MacModel {
     Quadra700,
     /// Macintosh Quadra 800
     Quadra800,
+    /// Apple Lisa 1, with Twiggy drives
+    Lisa1,
+    /// Apple Lisa 2/5
+    Lisa25,
+    Lisa210,
 }
 
 #[allow(clippy::match_like_matches_macro)]
 impl MacModel {
+    pub const fn is_lisa(self) -> bool {
+        matches!(self, Self::Lisa1 | Self::Lisa25 | Self::Lisa210)
+    }
+
     #[rustfmt::skip]
     const ROMS: &[(&str, &[Self])] = &[
         // Macintosh 128K
@@ -156,6 +167,12 @@ impl MacModel {
         ("18c3de07ca15cf66dfbaa5984aca34b48a2d7b4d0d8c7656f79533899ccec0a0", &[Self::LCII]),
         // Macintosh LC III
         ("b2a411c1b24c92af8f6b58f745e52e0545cc0d4dcdc1e15a90e0a78937cde61e", &[Self::LCIII]),
+        // Lisa boot ROM rev H, the two halves merged
+        ("4eb245a5a133a202cb07757a7430437a996d91acddfba2c1a3b787e8b5b9d8f5", &[Self::Lisa25, Self::Lisa210, Self::Lisa1]),
+        // Lisa boot ROM rev 3A, for the Screen Kit, the two halves merged
+        ("898d6a0b577c6028c2a627da0cdcb35d13a7cf60fe1de22f6e2fa22ecd0b5c1b", &[Self::Lisa25, Self::Lisa210]),
+        // Lisa boot ROM rev F, the two halves merged
+        ("50c404fe559814324dde6f6c28b577a5115da52babcdc8bd221f9c467060c3e3", &[Self::Lisa25, Self::Lisa210, Self::Lisa1]),
         // Macintosh LC III (older)
         ("00e3b10758b01ba998bb3aba9366c29b15f52c5b0667658ec82ee674dde9b4e2", &[Self::LCIII]),
         // Macintosh Quadra 700
@@ -170,7 +187,13 @@ impl MacModel {
 
     pub const fn has_adb(self) -> bool {
         match self {
-            Self::Early128K | Self::Early512K | Self::Early512Ke | Self::Plus => false,
+            Self::Early128K
+            | Self::Early512K
+            | Self::Early512Ke
+            | Self::Plus
+            | Self::Lisa1
+            | Self::Lisa25
+            | Self::Lisa210 => false,
             _ => true,
         }
     }
@@ -193,6 +216,7 @@ impl MacModel {
             Self::Quadra700 => 8 * 1024 * 1024,
             Self::LC475 => 36 * 1024 * 1024,
             Self::Quadra800 => 40 * 1024 * 1024,
+            Self::Lisa1 | Self::Lisa25 | Self::Lisa210 => 1024 * 1024,
         }
     }
 
@@ -296,6 +320,7 @@ impl MacModel {
                 72 * 1024 * 1024,
                 136 * 1024 * 1024,
             ],
+            Self::Lisa1 | Self::Lisa25 | Self::Lisa210 => &[512 * 1024, 1024 * 1024, 2048 * 1024],
         }
     }
 
@@ -315,6 +340,7 @@ impl MacModel {
             | Self::Quadra700
             | Self::LC475
             | Self::Quadra800 => true,
+            Self::Lisa1 | Self::Lisa25 | Self::Lisa210 => false,
         }
     }
 
@@ -351,6 +377,7 @@ impl MacModel {
             | Self::LCII
             | Self::Quadra700 => &[("1", MacSuperDrive), ("2", MacSuperDrive)],
             Self::LCIII | Self::LC475 | Self::Quadra800 => &[("1", MacSuperDrive)],
+            Self::Lisa1 | Self::Lisa25 | Self::Lisa210 => &[],
         }
     }
 
@@ -377,6 +404,37 @@ impl MacModel {
                     })
                     .collect(),
             });
+        }
+        if self.is_lisa() {
+            // The Lisa 1 has two Twiggy drives, the upper one first, and the Lisa 2 one Sony
+            let (drives, drive) = if self == Self::Lisa1 {
+                (&fdc_sim::SLOT_IDS[..], DeviceModel::LisaTwiggyDrive)
+            } else {
+                (&fdc_sim::SLOT_IDS[..1], DeviceModel::Lisa400KDrive)
+            };
+            buses.push(Bus {
+                kind: BusKind::LisaFdc,
+                id: bus_id::LISA_FDC.to_string(),
+                title: "Floppy".to_string(),
+                slots: drives
+                    .iter()
+                    .map(|slot| Slot {
+                        id: slot.to_string(),
+                        device: Some(Device {
+                            model: drive,
+                            rom: None,
+                            function: FunctionConfig::Floppy,
+                            name: None,
+                        }),
+                    })
+                    .collect(),
+            });
+            buses.push(Bus::new(
+                BusKind::LisaParallel,
+                bus_id::LISA_PARALLEL,
+                "Parallel port",
+                &profile_sim::SLOT_IDS,
+            ));
         }
         if self.has_scsi() {
             buses.push(Bus::new(
@@ -445,7 +503,7 @@ impl MacModel {
     /// Whether the machine has the floppy controller of the `SWIM` bus, an IWM or a SWIM.
     /// Every Mac has one.
     pub const fn has_swim(self) -> bool {
-        true
+        !self.is_lisa()
     }
 
     /// The devices on the logic board of this model, by the id of their slot on the `Built-in`
@@ -467,6 +525,7 @@ impl MacModel {
             Self::LC475 => Lc475Bus::BUILT_IN,
             Self::Quadra700 => Quadra700Bus::BUILT_IN,
             Self::Quadra800 => Quadra800Bus::BUILT_IN,
+            Self::Lisa1 | Self::Lisa25 | Self::Lisa210 => LisaBus::BUILT_IN,
         }
     }
 
@@ -478,17 +537,29 @@ impl MacModel {
     /// Whether HD20s can be chained on the external floppy port: the Macs whose ROM, or Apple's
     /// HD20 INIT, drives an HD20 (see docs/HD20.md). The SWIM2 of the LC III, LC 475 and
     /// Quadra 800 has no IWM mode (Apple's SWIM2 ERS describes an ISM only). The LC, LC II and
-    /// Quadra 700 are left out until someone checks that their ROM drives an HD20.
+    /// Quadra 700 are left out until someone checks that their ROM drives an HD20. A Lisa has
+    /// no such port.
     pub const fn has_hd20_port(self) -> bool {
-        !matches!(
-            self,
-            Self::LC | Self::LCII | Self::LCIII | Self::LC475 | Self::Quadra700 | Self::Quadra800
-        )
+        !self.is_lisa()
+            && !matches!(
+                self,
+                Self::LC
+                    | Self::LCII
+                    | Self::LCIII
+                    | Self::LC475
+                    | Self::Quadra700
+                    | Self::Quadra800
+            )
     }
 
     pub const fn has_scsi(self) -> bool {
         match self {
-            Self::Early128K | Self::Early512K | Self::Early512Ke => false,
+            Self::Early128K
+            | Self::Early512K
+            | Self::Early512Ke
+            | Self::Lisa1
+            | Self::Lisa25
+            | Self::Lisa210 => false,
             _ => true,
         }
     }
@@ -523,7 +594,10 @@ impl MacModel {
             | Self::SeFdhd
             | Self::Classic
             | Self::Portable
-            | Self::Portable15MB => M68000,
+            | Self::Portable15MB
+            | Self::Lisa1
+            | Self::Lisa25
+            | Self::Lisa210 => M68000,
             Self::MacII | Self::MacIIFDHD | Self::LC => M68020,
             Self::MacIIx | Self::MacIIcx | Self::SE30 | Self::LCII | Self::LCIII => M68030,
             Self::Quadra700 | Self::LC475 | Self::Quadra800 => M68040,
@@ -539,7 +613,10 @@ impl MacModel {
             | Self::SE
             | Self::SeFdhd
             | Self::Portable
-            | Self::Portable15MB => via::RegisterA(0xFF),
+            | Self::Portable15MB
+            | Self::Lisa1
+            | Self::Lisa25
+            | Self::Lisa210 => via::RegisterA(0xFF),
             Self::Classic => {
                 // Mac Classic has a pulldown (R79) as model identifier
                 via::RegisterA(0xFF).with_sndpg2(false)
@@ -595,7 +672,10 @@ impl MacModel {
             | Self::Classic
             | Self::LC
             | Self::LCII
-            | Self::LCIII => panic!("Invalid operation for this model"),
+            | Self::LCIII
+            | Self::Lisa1
+            | Self::Lisa25
+            | Self::Lisa210 => panic!("Invalid operation for this model"),
             Self::MacII | Self::MacIIFDHD | Self::MacIIcx => macii::via2::RegisterB(0xFF),
             Self::MacIIx | Self::SE30 => macii::via2::RegisterB(0x87),
             Self::Quadra700 | Self::LC475 | Self::Quadra800 => macii::via2::RegisterB(0xCF),
@@ -664,6 +744,9 @@ impl Display for MacModel {
                 Self::Quadra700 => "Macintosh Quadra 700",
                 Self::LC475 => "Macintosh LC 475",
                 Self::Quadra800 => "Macintosh Quadra 800",
+                Self::Lisa1 => "Apple Lisa 1",
+                Self::Lisa25 => "Apple Lisa 2/5",
+                Self::Lisa210 => "Apple Lisa 2/10",
             }
         )
     }
@@ -702,6 +785,10 @@ pub enum MacMonitor {
     RGB19,
     /// Nothing on the connector of the video
     NoMonitor,
+    /// The Lisa's own screen
+    Lisa,
+    /// The screen of a Lisa with the Screen Kit
+    LisaScreenKit,
 }
 
 impl Display for MacMonitor {
@@ -722,6 +809,8 @@ impl Display for MacMonitor {
                 Self::VGA => "VGA monitor",
                 Self::RGB19 => "Macintosh 19\" RGB monitor",
                 Self::NoMonitor => "",
+                Self::Lisa => "Standard Lisa",
+                Self::LisaScreenKit => "Lisa Screen Kit",
             },
             self.width(),
             self.height()
@@ -746,7 +835,8 @@ impl MacMonitor {
             // No line is tied to another or to the ground: 111, then 11 11 11 for the other
             // two lines while each is driven low (Macintosh LC III Developer Note, monitor
             // sense codes)
-            Self::NoMonitor => [7, 3, 5, 6],
+            // The Lisa has no sense lines: as no monitor
+            Self::NoMonitor | Self::Lisa | Self::LisaScreenKit => [7, 3, 5, 6],
         }
     }
 
@@ -761,6 +851,8 @@ impl MacMonitor {
             Self::VGA => 640,
             Self::RGB19 => 1024,
             Self::NoMonitor => 0,
+            Self::Lisa => 720,
+            Self::LisaScreenKit => 608,
         }
     }
 
@@ -775,6 +867,8 @@ impl MacMonitor {
             Self::VGA => 480,
             Self::RGB19 => 768,
             Self::NoMonitor => 0,
+            Self::Lisa => 364,
+            Self::LisaScreenKit => 431,
         }
     }
 
@@ -783,7 +877,11 @@ impl MacMonitor {
             Self::RGB12 | Self::HiRes14 | Self::RGB16 | Self::RGB19 | Self::RGB21 | Self::VGA => {
                 true
             }
-            Self::PortraitBW | Self::TwoPageBW | Self::NoMonitor => false,
+            Self::PortraitBW
+            | Self::TwoPageBW
+            | Self::NoMonitor
+            | Self::Lisa
+            | Self::LisaScreenKit => false,
         }
     }
 }

@@ -30,6 +30,8 @@ pub type InputRecording = Vec<(Ticks, EmulatorCommand)>;
 /// A command/event that can be sent to the emulator
 #[derive(Serialize, Deserialize, Clone)]
 pub enum EmulatorCommand {
+    /// The soft power button of a Lisa
+    LisaOnOffButton,
     Quit,
     /// Sets the joystick and buttons on the Apple IIe card's game port.
     SetIieGamePort(GamePort),
@@ -58,6 +60,8 @@ pub enum EmulatorCommand {
     SetFloppyRpmAdjustment(String, String, i32),
     /// Makes the hard disk in a slot carry on from a copy of its image, in this file
     BranchDisk(String, String, PathBuf),
+    /// Sets `HardDiskConfig::full_size` of the hard disk in a slot
+    HardDiskSetFullSize(String, String, bool),
     /// Gives the CD-ROM drive in a slot a folder of disc images
     CdromSetFolder(String, String, PathBuf),
     EthernetSetLink(String, String, EthernetLinkType),
