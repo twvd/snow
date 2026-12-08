@@ -94,7 +94,7 @@ use serde::{Deserialize, Serialize};
 use crate::bus::native_clock::C16M_FREQUENCY;
 use crate::debuggable::{Debuggable, DebuggableProperties};
 use crate::devices::{
-    AppleIIeCardFunction, Bus, BusKind, BusOps, DeviceConfig, DeviceModel, DeviceOps,
+    AddedBusInfo, AppleIIeCardFunction, BusKind, BusOps, DeviceConfig, DeviceModel, DeviceOps,
     FunctionConfig, FunctionInfo, FunctionMut, MadeDevice, ModelInfo, bus_id,
 };
 use crate::emulator::EmuContext;
@@ -1510,6 +1510,13 @@ fn create(config: &DeviceConfig) -> Result<MadeDevice> {
 pub const INFO: ModelInfo = ModelInfo {
     fixed: true,
     create: Some(create),
+    buses: &[AddedBusInfo {
+        kind: BusKind::IieDisk,
+        id_prefix: "Floppy",
+        title: "Apple IIe disk",
+        slot_ids: &DiskII::SLOT_IDS,
+        made_by_device: true,
+    }],
     ..ModelInfo::base(
         DeviceModel::AppleIIePdsCard,
         "Apple IIe Card",
@@ -1536,14 +1543,8 @@ impl DeviceOps for PdsIIeCard {
     }
 
     /// The card adds its disk port to the buses of the machine.
-    fn extra_buses(&mut self) -> Vec<(Bus, &mut dyn BusOps)> {
-        let port = Bus::new(
-            BusKind::IieDisk,
-            bus_id::IIE_DISK,
-            "Apple IIe disk",
-            &DiskII::SLOT_IDS,
-        );
-        vec![(port, &mut self.cpu.bus.state.get_mut().disk)]
+    fn extra_buses(&mut self) -> Vec<&mut dyn BusOps> {
+        vec![&mut self.cpu.bus.state.get_mut().disk]
     }
 }
 
