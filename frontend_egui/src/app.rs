@@ -2619,7 +2619,7 @@ impl SnowGui {
                             ui.weak("No recent images");
                         }
                     });
-                    // The last ejected disk and write-back are the Mac's
+                    // The last ejected disk is the Mac's
                     if mac_images
                         && ui
                             .add_enabled(
@@ -2637,7 +2637,7 @@ impl SnowGui {
                                  dialog starts with write-protect checked.",
                             );
                     }
-                    if mac_images {
+                    if drive.info.writeback {
                         let mut wb = d.writeback_enabled;
                         let resp = ui.add_enabled(
                             d.writeback_supported,
@@ -2647,12 +2647,14 @@ impl SnowGui {
                             resp.on_hover_text(
                                 "When enabled, the image is written back to its source file.",
                             );
-                        } else {
+                        } else if mac_images {
                             resp.on_hover_text("Writeback only supported for MOOF files");
                         }
                         if wb != d.writeback_enabled {
                             self.emu.set_floppy_writeback(bus, slot, wb);
                         }
+                    }
+                    if mac_images {
                         ui.separator();
                         if ui
                             .add_enabled(!d.ejected && d.dirty, egui::Button::new("Save image..."))
@@ -3038,10 +3040,18 @@ impl SnowGui {
         images: FloppyImages,
         wp: bool,
     ) {
-        // The other kinds of images have no MOOF version and no write-back
+        // The other kinds of images have no MOOF version; their drive may write them back
         if images != FloppyImages::Mac {
             self.emu.load_floppy(bus, slot, path, wp);
             self.settings.add_recent_floppy_image(images, path);
+            let writeback = self
+                .emu
+                .floppy_slots()
+                .iter()
+                .any(|d| d.bus == bus && d.slot == slot && d.info.writeback);
+            if writeback {
+                self.apply_writeback_policy(bus, slot, path);
+            }
         } else if let Some(moof) = Self::moof_sibling(path) {
             self.pending_confirm = PendingConfirm::MoofVariant {
                 bus: bus.to_string(),
@@ -3158,18 +3168,19 @@ impl SnowGui {
         self.emu.load_floppy(bus, slot, path, wp);
         self.settings
             .add_recent_floppy_image(FloppyImages::Mac, path);
-        self.apply_writeback_policy(bus, slot, path);
+        // A Mac drive writes back only a MOOF image
+        if path
+            .extension()
+            .is_some_and(snow_floppy::loaders::extension_has_saver)
+        {
+            self.apply_writeback_policy(bus, slot, path);
+        }
     }
 
     /// Decides what to do about writeback for an image that was just
-    /// loaded into the drive in a slot. Honours [`AppSettings::writeback_mode`].
+    /// loaded into the drive in a slot, which can write it back. Honours
+    /// [`AppSettings::writeback_mode`].
     fn apply_writeback_policy(&mut self, bus: &str, slot: &str, path: &Path) {
-        let writeback_capable = path
-            .extension()
-            .is_some_and(snow_floppy::loaders::extension_has_saver);
-        if !writeback_capable {
-            return;
-        }
         match self.settings.writeback_mode {
             PromptChoice::Always => {
                 self.floppy_enable_writeback(bus, slot, path);

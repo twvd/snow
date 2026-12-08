@@ -277,6 +277,8 @@ pub struct FloppyInfo {
     pub rpm_control: bool,
     /// It writes to its image
     pub writable: bool,
+    /// It can write a disk back to the file it came from
+    pub writeback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

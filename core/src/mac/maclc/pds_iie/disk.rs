@@ -432,6 +432,7 @@ pub const INFO: ModelInfo = ModelInfo {
             rpm_control: false,
             // The drive never writes to its image
             writable: false,
+            writeback: false,
         }),
     )
 };

@@ -1272,6 +1272,7 @@ const LISA_FLOPPY: FloppyInfo = FloppyInfo {
     guest_ejects: true,
     rpm_control: false,
     writable: true,
+    writeback: true,
 };
 
 /// The Lisa 2's
