@@ -440,7 +440,7 @@ impl MacModel {
             buses.push(Bus::new(
                 BusKind::LisaSlot,
                 bus_id::LISA_SLOT,
-                "Expansion slot",
+                "Expansion",
                 &slots::Slots::SLOT_IDS,
             ));
         }
