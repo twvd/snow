@@ -73,7 +73,8 @@ Devices that read and write the machine's memory by themselves are in [dma.md](d
   it goes through the methods of the function. Each function defines the types of its three
   structs, and every device model that provides the function uses them. This generally spares the
   frontend any code specific to a device model: it only needs code specific to a function. A few
-  special devices have a function of their own, such as the Apple IIe Card with AppleIIeCard.
+  special devices have a function of their own, such as the Apple IIe Card with AppleIIeCard. A
+  card that only provides buses, such as the Lisa's Parallel Interface Card, has GenericAdapter.
 - **Device operations:** what the emulator can ask of any device, whichever bus it is on: which
   device model it is, its function, and what the debugger shows of it. Every device implements
   them, as the trait `DeviceOps`.
@@ -462,6 +463,7 @@ pub enum FunctionInfo {
     Printer,
     Display(DisplayInfo),
     AppleIIeCard,   // The frontend has code written for this card: nothing says what to ask yet
+    GenericAdapter, // A card that only provides buses: nothing to set, nothing to show
 }
 ```
 
@@ -673,6 +675,7 @@ pub enum FunctionMut<'a> {
     Printer(&'a mut dyn PrinterFunction),
     Display(&'a mut dyn DisplayFunction),
     AppleIIeCard(&'a mut dyn AppleIIeCardFunction),
+    GenericAdapter,
 }
 ```
 
