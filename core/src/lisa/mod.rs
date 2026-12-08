@@ -8,6 +8,7 @@ pub mod fdc_sim;
 pub mod mmu;
 pub mod pfg;
 pub mod profile_sim;
+pub mod slots;
 pub mod speaker;
 pub mod via;
 pub mod video;

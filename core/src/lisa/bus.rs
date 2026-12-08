@@ -16,6 +16,7 @@ use super::fdc_sim::{FdcSim, ROM_ID_2_5, ROM_ID_2_10, ROM_ID_LISA_1};
 use super::mmu::{LisaMmu, Space};
 use super::pfg::{self, Pfg};
 use super::profile_sim::ParallelDevice;
+use super::slots::Slots;
 use super::speaker::{Speaker, SpeakerInputs};
 use super::via::{KeyboardVia, ParallelVia};
 use super::video::LisaVideo;
@@ -103,6 +104,7 @@ pub struct LisaBus {
     profile_not_reset: bool,
     /// BSY as the VIA last saw it
     profile_not_busy: bool,
+    slots: Slots,
 
     pub(crate) scc: Scc,
     /// In the SCC's socket, with the SCC on it
@@ -185,6 +187,7 @@ impl LisaBus {
             profile: None,
             profile_not_reset: true,
             profile_not_busy: true,
+            slots: Slots::default(),
             scc: Scc::new(SCC_RTXC_FREQUENCY),
             pfg: (machine.pfg_enabled && pfg::fits(model)).then(Box::default),
             speed: EmulatorSpeed::Accurate,
@@ -220,6 +223,7 @@ impl LisaBus {
         match bus {
             bus_id::LISA_FDC => Some(&mut self.fdc),
             bus_id::LISA_PARALLEL => Some(&mut self.profile),
+            bus_id::LISA_SLOT => Some(&mut self.slots),
             bus_id::BUILT_IN => Some(self),
             _ => None,
         }
@@ -669,12 +673,11 @@ impl LisaBus {
                 debug!("I/O read {:04X}", addr);
                 Some(0)
             }
-            // Empty expansion slots
-            _ => None,
+            _ => self.slots.read(addr, len),
         }
     }
 
-    fn io_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
+    fn io_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
         match addr {
             0xE000..=0xE7FF => {
                 self.latch_strobe(addr);
@@ -689,7 +692,7 @@ impl LisaBus {
                 debug!("I/O write {:04X} {:04X}", addr, val);
                 Some(())
             }
-            _ => None,
+            _ => self.slots.write(addr, len, val),
         }
     }
 }
