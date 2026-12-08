@@ -400,6 +400,9 @@ pub struct Drive {
     inserted: bool,
     /// Disks out of the drive, for the emulator to write back
     ejected: Vec<LisaDisk>,
+    /// Disks that left the drive with writes not saved to their file, for when their file is
+    /// loaded again. An installer writes to its disk, ejects it and asks for it later.
+    kept: Vec<LisaDisk>,
     /// Where the head is, for the time a seek takes
     head: u8,
     /// Lisa 1: "inserted" was raised for the disk in the drive
@@ -1117,7 +1120,12 @@ impl Drive {
     fn take_out(&mut self) {
         self.insert_signalled = false;
         if let Some(disk) = self.disk.take() {
-            self.ejected.push(disk);
+            if disk.dirty && !disk.writeback && disk.media.is_some() {
+                self.kept.retain(|kept| kept.media != disk.media);
+                self.kept.push(disk);
+            } else {
+                self.ejected.push(disk);
+            }
         }
     }
 }
@@ -1132,10 +1140,21 @@ impl FloppyFunction for Drive {
             dirty: disk.is_some_and(|d| d.dirty),
             writeback_supported: disk.is_some_and(|d| d.media.is_some()),
             writeback_enabled: disk.is_some_and(|d| d.writeback),
+            kept: self.kept.iter().filter_map(|d| d.media.clone()).collect(),
         }
     }
 
     fn load(&mut self, media: &Path, read_only: bool) -> Result<()> {
+        let kept = self
+            .kept
+            .iter()
+            .position(|d| d.media.as_deref() == Some(media));
+        if let Some(index) = kept {
+            let mut disk = self.kept.remove(index);
+            disk.write_protect = read_only;
+            self.insert(disk);
+            return Ok(());
+        }
         let image =
             std::fs::read(media).with_context(|| format!("Cannot read {}", media.display()))?;
         let title = media
@@ -1156,6 +1175,10 @@ impl FloppyFunction for Drive {
 
     fn eject(&mut self) {
         Self::eject(self);
+    }
+
+    fn forget_writes(&mut self, path: &Path) {
+        self.kept.retain(|d| d.media.as_deref() != Some(path));
     }
 
     fn set_writeback(&mut self, enabled: bool) -> Result<()> {
@@ -1273,6 +1296,7 @@ const LISA_FLOPPY: FloppyInfo = FloppyInfo {
     rpm_control: false,
     writable: true,
     writeback: true,
+    keeps_writes: true,
 };
 
 /// The Lisa 2's
@@ -1561,6 +1585,37 @@ mod tests {
         assert_eq!(again.data[12 * SECTOR_SIZE], 0x77);
         assert_eq!(again.tags[12 * TAG_SIZE], 0x88);
         assert!(!again.dirty());
+    }
+
+    #[test]
+    fn a_disk_ejected_with_writes_comes_back_with_them() {
+        let mut fdc = ready();
+        // Never read: the disk comes back from the drive
+        let path = PathBuf::from("/nonexistent/snow-lisa-kept.image");
+        let mut written = disk();
+        written.media = Some(path.clone());
+        fdc.insert(0, written);
+        fdc.ram_write(DRIVE, DRIVE_LOWER);
+        fdc.ram_write(TRACK, 1);
+        fdc.ram_write(SECTOR, 0);
+        fdc.ram_write(DATA, 0x77);
+        fdc.perform(RWTS_WRITE);
+        fdc.perform(RWTS_UNCLAMP);
+        assert!(fdc.take_ejected().is_none());
+
+        let drive = fdc.drive_mut(0).unwrap();
+        assert_eq!(drive.status().kept, [path.clone()]);
+        drive.load(&path, true).unwrap();
+        assert!(drive.status().kept.is_empty());
+        let disk = drive.disk.as_ref().unwrap();
+        assert_eq!(disk.data[12 * SECTOR_SIZE], 0x77);
+        assert!(disk.write_protect);
+
+        drive.eject();
+        assert_eq!(drive.status().kept, [path.clone()]);
+        drive.forget_writes(&path);
+        assert!(drive.status().kept.is_empty());
+        assert!(drive.load(&path, false).is_err());
     }
 
     #[test]

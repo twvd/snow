@@ -2609,7 +2609,15 @@ impl SnowGui {
                             .settings
                             .get_recent_floppy_images_for_display(drive.info.images);
                         for (idx, path, display_name) in &recent {
-                            if ui.button(format!("{}: {}", idx, display_name)).clicked() {
+                            let writes = if d.kept.contains(path) {
+                                " (with its writes)"
+                            } else {
+                                ""
+                            };
+                            if ui
+                                .button(format!("{}: {}{}", idx, display_name, writes))
+                                .clicked()
+                            {
                                 // A drive that never writes always mounts write-protected
                                 let wp = self.floppy_wp_default || !drive.info.writable;
                                 self.request_load_floppy(bus, slot, path, drive.info.images, wp);
@@ -2619,6 +2627,9 @@ impl SnowGui {
                             ui.weak("No recent images");
                         }
                     });
+                    if drive.info.keeps_writes {
+                        self.draw_forget_writes_menu(ui, bus, slot, &d.kept);
+                    }
                     // The last ejected disk is the Mac's
                     if mac_images
                         && ui
@@ -3044,12 +3055,22 @@ impl SnowGui {
         if images != FloppyImages::Mac {
             self.emu.load_floppy(bus, slot, path, wp);
             self.settings.add_recent_floppy_image(images, path);
-            let writeback = self
-                .emu
-                .floppy_slots()
-                .iter()
-                .any(|d| d.bus == bus && d.slot == slot && d.info.writeback);
-            if writeback {
+            let drives = self.emu.floppy_slots();
+            let Some(drive) = drives.iter().find(|d| d.bus == bus && d.slot == slot) else {
+                return;
+            };
+            if drive.status.kept.iter().any(|kept| kept == path) {
+                self.toasts.add(
+                    Toast::default()
+                        .text(format!(
+                            "{}: with the writes made before it was ejected",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ))
+                        .options(ToastOptions::default().duration(Self::TOAST_DURATION))
+                        .kind(ToastKind::Info),
+                );
+            }
+            if drive.info.writeback {
                 self.apply_writeback_policy(bus, slot, path);
             }
         } else if let Some(moof) = Self::moof_sibling(path) {
@@ -3175,6 +3196,30 @@ impl SnowGui {
         {
             self.apply_writeback_policy(bus, slot, path);
         }
+    }
+
+    /// The submenu that forgets the writes a floppy drive keeps for the disks that left it,
+    /// one at a time or all of them
+    fn draw_forget_writes_menu(&self, ui: &mut egui::Ui, bus: &str, slot: &str, kept: &[PathBuf]) {
+        ui.add_enabled_ui(!kept.is_empty(), |ui| {
+            ui.menu_button("Forget writes", |ui| {
+                ui.set_min_width(Self::SUBMENU_WIDTH);
+                for path in kept {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    if ui.button(name).clicked() {
+                        self.emu.forget_floppy_writes(bus, slot, path);
+                    }
+                }
+                ui.separator();
+                if ui.button("All").clicked() {
+                    for path in kept {
+                        self.emu.forget_floppy_writes(bus, slot, path);
+                    }
+                }
+            })
+        })
+        .response
+        .on_disabled_hover_text("The drive keeps no writes of an ejected disk");
     }
 
     /// Decides what to do about writeback for an image that was just

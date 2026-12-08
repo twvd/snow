@@ -238,6 +238,7 @@ const MAC_FLOPPY: FloppyInfo = FloppyInfo {
     rpm_control: false,
     writable: true,
     writeback: true,
+    keeps_writes: false,
 };
 
 /// The drive the Mac model has on its first connector
@@ -801,6 +802,7 @@ impl FloppyFunction for FloppyDrive {
             writeback_supported: self.image_path.is_some()
                 && self.stream.floppy().supports_writeback(),
             writeback_enabled: self.writeback_enabled,
+            kept: vec![],
         }
     }
 

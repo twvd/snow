@@ -433,6 +433,7 @@ pub const INFO: ModelInfo = ModelInfo {
             // The drive never writes to its image
             writable: false,
             writeback: false,
+            keeps_writes: false,
         }),
     )
 };
@@ -525,6 +526,7 @@ impl FloppyFunction for Drive5 {
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
+            kept: vec![],
         }
     }
 

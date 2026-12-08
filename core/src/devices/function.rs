@@ -53,6 +53,9 @@ pub trait FloppyFunction {
     fn take_ejected_image(&mut self) -> Option<Box<FloppyImage>> {
         None
     }
+    /// Forgets the writes kept for the image file `path`: loading it again reads the file.
+    /// Called when the user asks. Nothing by default.
+    fn forget_writes(&mut self, _path: &Path) {}
     /// Makes the disk turn faster or slower, by `rpm` turns per minute. Called when the user
     /// changes the speed adjustment. Refused by default.
     fn set_rpm_adjustment(&mut self, _rpm: i32) -> Result<()> {
@@ -279,6 +282,9 @@ pub struct FloppyInfo {
     pub writable: bool,
     /// It can write a disk back to the file it came from
     pub writeback: bool,
+    /// It keeps the writes of a disk that leaves it without them saved, for when the disk's
+    /// image file is loaded again
+    pub keeps_writes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +310,9 @@ pub struct FloppyStatus {
     pub writeback_supported: bool,
     /// Its writes go to that file
     pub writeback_enabled: bool,
+    /// The image files whose disks left the drive with writes it keeps: loading one of them
+    /// puts that disk back, with its writes
+    pub kept: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

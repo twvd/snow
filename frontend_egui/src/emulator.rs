@@ -1025,6 +1025,19 @@ impl EmulatorState {
             .unwrap();
     }
 
+    /// Makes the floppy drive in a slot forget the writes it keeps for this image file
+    pub fn forget_floppy_writes(&self, bus: &str, slot: &str, path: &Path) {
+        if let Some(sender) = &self.cmdsender {
+            sender
+                .send(EmulatorCommand::ForgetFloppyWrites(
+                    bus.to_string(),
+                    slot.to_string(),
+                    path.to_path_buf(),
+                ))
+                .unwrap();
+        }
+    }
+
     /// Adds a SCSI device, of the device model with this function that the SCSI bus takes
     fn scsi_add_device(&self, id: usize, function: FunctionInfo, config: FunctionConfig) {
         let (Some(sender), Some(status)) = (self.cmdsender.as_ref(), self.status.as_ref()) else {

@@ -594,6 +594,7 @@ pub const INFO: ModelInfo = ModelInfo {
             rpm_control: false,
             writable: true,
             writeback: false,
+            keeps_writes: false,
         }),
     )
 };
@@ -669,6 +670,7 @@ impl FloppyFunction for UniDisk {
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
+            kept: vec![],
         }
     }
 

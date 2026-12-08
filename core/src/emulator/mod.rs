@@ -1538,6 +1538,12 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::ForgetFloppyWrites(bus, slot, path) => {
+                        if let Ok(floppy) = self.floppy_in(&bus, &slot) {
+                            floppy.forget_writes(&path);
+                        }
+                        self.status_update()?;
+                    }
                     EmulatorCommand::AddDevice(config) => {
                         if let Err(e) = self.add_device(&config) {
                             let label = self.slot_label(&config.bus, &config.slot);

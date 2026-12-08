@@ -56,6 +56,8 @@ pub enum EmulatorCommand {
     /// Toggle automatic writeback for a floppy drive.
     /// Parameters: bus id, slot id, enabled
     SetFloppyWriteback(String, String, bool),
+    /// Makes the floppy drive in a slot forget the writes it keeps for this image file
+    ForgetFloppyWrites(String, String, PathBuf),
     /// Makes the disk of the floppy drive in a slot turn faster or slower, by this many RPM
     SetFloppyRpmAdjustment(String, String, i32),
     /// Makes the hard disk in a slot carry on from a copy of its image, in this file
