@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::cops_sim::{self, CopsSim};
 use super::fdc_sim::{FdcSim, ROM_ID_2_5, ROM_ID_2_10, ROM_ID_LISA_1};
 use super::mmu::{LisaMmu, Space};
+use super::parallel_port::ParallelPort;
 use super::pfg::{self, Pfg};
-use super::profile_sim::ParallelDevice;
 use super::slots::Slots;
 use super::speaker::{Speaker, SpeakerInputs};
 use super::via::{KeyboardVia, ParallelVia};
@@ -98,12 +98,8 @@ pub struct LisaBus {
     parallel_via: ParallelVia,
     cops: CopsSim,
     fdc: FdcSim,
-    /// The drive on the parallel port
-    profile: Option<Box<dyn ParallelDevice>>,
-    /// CRES as the drive last saw it
-    profile_not_reset: bool,
-    /// BSY as the VIA last saw it
-    profile_not_busy: bool,
+    /// The built-in parallel port
+    parallel: ParallelPort,
     slots: Slots,
 
     pub(crate) scc: Scc,
@@ -184,9 +180,7 @@ impl LisaBus {
                 MacModel::Lisa210 => ROM_ID_2_10,
                 _ => ROM_ID_2_5,
             }),
-            profile: None,
-            profile_not_reset: true,
-            profile_not_busy: true,
+            parallel: ParallelPort::new(),
             slots: Slots::default(),
             scc: Scc::new(SCC_RTXC_FREQUENCY),
             pfg: (machine.pfg_enabled && pfg::fits(model)).then(Box::default),
@@ -222,7 +216,7 @@ impl LisaBus {
     pub(crate) fn bus_ops(&mut self, bus: &str) -> Option<&mut dyn BusOps> {
         match bus {
             bus_id::LISA_FDC => Some(&mut self.fdc),
-            bus_id::LISA_PARALLEL => Some(&mut self.profile),
+            bus_id::LISA_PARALLEL => Some(&mut self.parallel),
             bus_id::LISA_SLOT => Some(&mut self.slots),
             bus_id::BUILT_IN => Some(self),
             _ => None,
@@ -459,15 +453,9 @@ impl LisaBus {
         }
         self.cops
             .set_keyboard_reset(!self.keyboard_via.pb().not_reset());
-        let not_cres = self.keyboard_via.pb().not_cres();
-        if !not_cres
-            && self.profile_not_reset
-            && let Some(profile) = &mut self.profile
-        {
-            profile.reset();
-            self.sync_profile();
-        }
-        self.profile_not_reset = not_cres;
+        self.parallel
+            .set_not_reset(self.keyboard_via.pb().not_cres());
+        self.sync_parallel();
         Some(())
     }
 
@@ -475,11 +463,9 @@ impl LisaBus {
         let reg = ParallelVia::register(addr >> 3);
         let val = self.parallel_via.read(reg);
         // CA2 pulses, which clocks a byte
-        if reg == ViaReg::A
-            && let Some(profile) = &mut self.profile
-        {
-            profile.strobe_read();
-            self.sync_profile();
+        if reg == ViaReg::A {
+            self.parallel.strobe_read();
+            self.sync_parallel();
         }
         Some(u32::from(val))
     }
@@ -490,25 +476,20 @@ impl LisaBus {
         let ddra = self.parallel_via.read(ViaReg::DDRA);
         let port = self.parallel_via.pa() | !ddra;
         let cmd = !self.parallel_via.pb().not_cmd();
-        if let Some(profile) = &mut self.profile {
-            if reg == ViaReg::A {
-                profile.strobe_write(val as Byte);
-            }
-            profile.set_cmd(cmd, port);
+        if reg == ViaReg::A {
+            self.parallel.strobe_write(val as Byte);
         }
-        self.sync_profile();
+        self.parallel.set_cmd(cmd, port);
+        self.sync_parallel();
         Some(())
     }
 
     /// The lines from the drive into the parallel port VIA
-    fn sync_profile(&mut self) {
-        let profile = self.profile.as_ref();
-        self.parallel_via.b_in.set_ocd(profile.is_none());
-        let not_busy = profile.is_none_or(|p| p.not_busy());
-        self.parallel_via.b_in.set_not_bsy(not_busy);
-        self.parallel_via.a_in = profile.map_or(0xFF, |p| p.port());
-        if not_busy != self.profile_not_busy {
-            self.profile_not_busy = not_busy;
+    fn sync_parallel(&mut self) {
+        self.parallel_via.b_in.set_ocd(self.parallel.ocd());
+        self.parallel_via.b_in.set_not_bsy(self.parallel.not_busy());
+        self.parallel_via.a_in = self.parallel.data();
+        if let Some(not_busy) = self.parallel.busy_change() {
             self.parallel_via
                 .set_line(ViaLine::CA1, LineState::from(not_busy));
         }
@@ -752,10 +733,7 @@ impl Bus<Address, Byte> for LisaBus {
         self.parallel_via = ParallelVia::new();
         self.cops.machine_reset();
         self.fdc.reset();
-        if let Some(profile) = &mut self.profile {
-            profile.reset();
-        }
-        self.profile_not_reset = true;
+        self.parallel.reset();
         self.soft_error_masked = true;
         self.hard_error_masked = true;
         self.force_bad_parity = false;
@@ -805,10 +783,8 @@ impl Tickable for LisaBus {
         if let Err(e) = result {
             warn!("Cannot write parameter memory file: {:#}", e);
         }
-        if let Some(profile) = &mut self.profile {
-            profile.tick(ticks);
-        }
-        self.sync_profile();
+        self.parallel.tick(ticks);
+        self.sync_parallel();
         self.scc.tick(ticks, BUS_FREQUENCY);
         self.keyboard_via.b_in.set_fdir(self.fdc.fdir());
         self.parallel_via.b_in.set_disk_diag(self.fdc.diag());

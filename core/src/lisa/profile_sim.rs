@@ -1,8 +1,8 @@
 //! Simulation of a ProFile or Widget hard disk on the parallel port of the Lisa
 //!
-//! The parallel port is the `LisaParallel` bus of the device model. Its slot trait,
-//! `ParallelDevice`, is the lines of the port, which the machine drives from the pins of the
-//! parallel port VIA.
+//! A parallel port connector is a `LisaParallel` bus of the device model (`ParallelPort`). Its
+//! slot trait, `ParallelDevice`, is the lines of the port, which the machine drives from the
+//! pins of the VIAs behind the connector.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::devices::{
-    BusKind, BusOps, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo,
-    FunctionMut, HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
+    BusKind, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo, FunctionMut,
+    HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
 };
 use crate::mac::MacModel;
 use crate::mac::scsi::disk_image::DiskImage;
@@ -743,42 +743,6 @@ pub const INFO_WIDGET: ModelInfo = ModelInfo {
         FunctionInfo::HardDisk,
     )
 };
-
-/// The id of the parallel port's one slot
-pub(crate) const SLOT_IDS: [&str; 1] = ["0"];
-
-/// The parallel port holds a hard disk, or nothing
-impl BusOps for Option<Box<dyn ParallelDevice>> {
-    fn device(&mut self, slot: &str) -> Option<&mut dyn DeviceOps> {
-        if !SLOT_IDS.contains(&slot) {
-            return None;
-        }
-        let device = self.as_mut()?;
-        Some(&mut **device)
-    }
-
-    fn attach(&mut self, slot: &str, device: MadeDevice) -> Result<()> {
-        if !SLOT_IDS.contains(&slot) {
-            bail!("The parallel port has no such slot");
-        }
-        let MadeDevice::LisaParallel(drive) = device else {
-            bail!("This is not a device for the parallel port");
-        };
-        if self.is_some() {
-            bail!("The parallel port already has a drive");
-        }
-        *self = Some(drive);
-        Ok(())
-    }
-
-    fn detach(&mut self, slot: &str) -> Result<()> {
-        if !SLOT_IDS.contains(&slot) || self.is_none() {
-            bail!("The parallel port has no drive there");
-        }
-        *self = None;
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 mod tests {
