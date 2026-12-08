@@ -2609,10 +2609,11 @@ impl SnowGui {
                             .settings
                             .get_recent_floppy_images_for_display(drive.info.images);
                         for (idx, path, display_name) in &recent {
+                            // A pencil marks an image whose disk comes back with its writes
                             let writes = if d.kept.contains(path) {
-                                " (with its writes)"
+                                format!(" {}", egui_material_icons::icons::ICON_EDIT)
                             } else {
-                                ""
+                                String::new()
                             };
                             if ui
                                 .button(format!("{}: {}{}", idx, display_name, writes))
@@ -2620,7 +2621,14 @@ impl SnowGui {
                             {
                                 // A drive that never writes always mounts write-protected
                                 let wp = self.floppy_wp_default || !drive.info.writable;
-                                self.request_load_floppy(bus, slot, path, drive.info.images, wp);
+                                self.request_load_floppy(
+                                    bus,
+                                    slot,
+                                    path,
+                                    drive.info.images,
+                                    wp,
+                                    true,
+                                );
                             }
                         }
                         if recent.is_empty() {
@@ -3054,7 +3062,9 @@ impl SnowGui {
     }
 
     /// Loads `path`, an image of the kind `images`, into the drive in a slot, and makes it the
-    /// first of the recent images of its kind. For a Mac floppy image: if a sibling `.moof` is
+    /// first of the recent images of its kind. Picked from the `recent` images, its disk comes
+    /// back with the writes its drive kept; otherwise its file is read afresh. For a Mac
+    /// floppy image: if a sibling `.moof` is
     /// found alongside a non-MOOF image, prompts the user to choose. If the format has no
     /// writer but converting to MOOF would succeed, offers to save a sibling MOOF.
     pub fn request_load_floppy(
@@ -3064,19 +3074,21 @@ impl SnowGui {
         path: &Path,
         images: FloppyImages,
         wp: bool,
+        recent: bool,
     ) {
         // The other kinds of images have no MOOF version; their drive may write them back
         if images != FloppyImages::Mac {
-            self.emu.load_floppy(bus, slot, path, wp);
-            self.settings.add_recent_floppy_image(images, path);
-            // Writes are kept for the recent images only
-            let recent = self.settings.get_recent_floppy_images_for_display(images);
-            self.forget_kept_writes(images, |path| recent.iter().any(|(_, p, _)| p == path));
+            // As the recent images have it, for the writes a drive keeps for it
+            let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let drives = self.emu.floppy_slots();
             let Some(drive) = drives.iter().find(|d| d.bus == bus && d.slot == slot) else {
                 return;
             };
-            if drive.status.kept.iter().any(|kept| kept == path) {
+            // Only a recent image comes back with the writes its drive kept: any other load
+            // reads the file
+            if !recent || !drive.status.kept.iter().any(|kept| kept == path) {
+                self.forget_kept_writes(images, |kept| kept != path);
+            } else {
                 self.toasts.add(
                     Toast::default()
                         .text(format!(
@@ -3087,6 +3099,11 @@ impl SnowGui {
                         .kind(ToastKind::Info),
                 );
             }
+            self.emu.load_floppy(bus, slot, path, wp);
+            self.settings.add_recent_floppy_image(images, path);
+            // Writes are kept for the recent images only
+            let recent = self.settings.get_recent_floppy_images_for_display(images);
+            self.forget_kept_writes(images, |kept| recent.iter().any(|(_, p, _)| p == kept));
             if drive.info.writeback {
                 self.apply_writeback_policy(bus, slot, path);
             }
@@ -3294,7 +3311,14 @@ impl SnowGui {
     pub fn request_load_floppy_firstfree(&mut self, path: &Path, wp: bool) -> bool {
         for drive in self.emu.floppy_slots() {
             if drive.takes_mac_images() && drive.status.ejected {
-                self.request_load_floppy(&drive.bus, &drive.slot, path, FloppyImages::Mac, wp);
+                self.request_load_floppy(
+                    &drive.bus,
+                    &drive.slot,
+                    path,
+                    FloppyImages::Mac,
+                    wp,
+                    false,
+                );
                 return true;
             }
         }
@@ -4784,7 +4808,7 @@ impl eframe::App for SnowGui {
                     };
                     let wp = self.floppy_dialog_wp;
                     let (bus, slot) = (bus.clone(), slot.clone());
-                    self.request_load_floppy(&bus, &slot, &path, images, wp);
+                    self.request_load_floppy(&bus, &slot, &path, images, wp, false);
                 }
                 DialogMode::SaveFile => {
                     if !path
