@@ -593,6 +593,15 @@ impl LisaBus {
                 Self::scc_write,
             ),
             0xD800..=0xDFFF => self.via_cycle(acc),
+            // The cards don't drive the upper byte lane. When they answer, and how fast, isn't
+            // known: an access takes the time of any other.
+            0x0000..=0xBFFF => bus_access_byte_lane::<2, 1, _, _>(
+                acc,
+                waits,
+                self,
+                |bus, addr, len| bus.slots.read(addr, len),
+                |bus, addr, len, val| bus.slots.write(addr, len, val),
+            ),
             _ => bus_access_word(acc, waits, self, Self::io_read, Self::io_write),
         }
     }
@@ -654,11 +663,12 @@ impl LisaBus {
                 debug!("I/O read {:04X}", addr);
                 Some(0)
             }
-            _ => self.slots.read(addr, len),
+            // The expansion slots
+            _ => None,
         }
     }
 
-    fn io_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
+    fn io_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
         match addr {
             0xE000..=0xE7FF => {
                 self.latch_strobe(addr);
@@ -673,7 +683,7 @@ impl LisaBus {
                 debug!("I/O write {:04X} {:04X}", addr, val);
                 Some(())
             }
-            _ => self.slots.write(addr, len, val),
+            _ => None,
         }
     }
 }
@@ -734,6 +744,7 @@ impl Bus<Address, Byte> for LisaBus {
         self.cops.machine_reset();
         self.fdc.reset();
         self.parallel.reset();
+        self.slots.reset();
         self.soft_error_masked = true;
         self.hard_error_masked = true;
         self.force_bad_parity = false;
@@ -785,6 +796,7 @@ impl Tickable for LisaBus {
         }
         self.parallel.tick(ticks);
         self.sync_parallel();
+        self.slots.tick(ticks)?;
         self.scc.tick(ticks, BUS_FREQUENCY);
         self.keyboard_via.b_in.set_fdir(self.fdc.fdir());
         self.parallel_via.b_in.set_disk_diag(self.fdc.diag());
@@ -814,6 +826,9 @@ impl IrqSource for LisaBus {
         }
         if self.scc.get_irq() {
             return Some(6);
+        }
+        if let Some(level) = self.slots.irq() {
+            return Some(level);
         }
         if self.keyboard_via.irq() {
             return Some(2);
