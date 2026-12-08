@@ -896,6 +896,18 @@ impl Emulator {
             })))?;
         self.devices_update()?;
 
+        // A LocalTalk bridge only reports its status when it receives a packet, so send it
+        // here too: the node address and the packets the guest sends then show up even when
+        // nothing comes from the network
+        for ch in crate::mac::scc::SccCh::iter() {
+            if let Some(bridge) = &self.serial_bridges[ch as usize]
+                && bridge.is_localtalk()
+            {
+                self.event_sender
+                    .send(EmulatorEvent::SerialBridgeStatus(ch, Some(bridge.status())))?;
+            }
+        }
+
         // Memory notifiers. A stopped machine gets all of them looked at, so that
         // whatever happened without a notice, such as changes in the page tables
         // with no flush, shows up. While running, memory_notifiers_tick() handles
