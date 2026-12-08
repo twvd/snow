@@ -2425,6 +2425,19 @@ mod tests {
     }
 
     #[test]
+    fn a_lisa_has_three_empty_expansion_slots() {
+        let mut emu = machine(MacModel::Lisa25);
+        let buses = emu.buses();
+        let slots = buses
+            .iter()
+            .find(|bus| bus.id == bus_id::LISA_SLOT)
+            .unwrap();
+        let ids: Vec<_> = slots.slots.iter().map(|slot| slot.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        assert!(slots.slots.iter().all(|slot| slot.device.is_none()));
+    }
+
+    #[test]
     fn the_lisa_video_builds_its_prom() {
         let kit = DeviceConfig {
             bus: bus_id::BUILT_IN.into(),

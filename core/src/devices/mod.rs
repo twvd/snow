@@ -52,6 +52,8 @@ pub enum BusKind {
     LisaFdc,
     /// The parallel port of a Lisa
     LisaParallel,
+    /// The expansion slots of a Lisa
+    LisaSlot,
 }
 
 /// A bus of a machine: a list of slots

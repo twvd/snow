@@ -8,7 +8,7 @@ use crate::cpu_m68k::{CpuM68kType, M68000, M68020, M68030, M68040};
 use crate::devices::{Bus, BusKind, Device, DeviceModel, FunctionConfig, Slot, bus_id};
 use crate::keymap::Keymap;
 use crate::lisa::bus::LisaBus;
-use crate::lisa::{fdc_sim, profile_sim};
+use crate::lisa::{fdc_sim, profile_sim, slots};
 use crate::tickable::Ticks;
 use compact::bus::CompactMacBus;
 use macii::bus::MacIIBus;
@@ -436,6 +436,12 @@ impl MacModel {
                 bus_id::LISA_PARALLEL,
                 "Parallel port",
                 &profile_sim::SLOT_IDS,
+            ));
+            buses.push(Bus::new(
+                BusKind::LisaSlot,
+                bus_id::LISA_SLOT,
+                "Expansion slot",
+                &slots::Slots::SLOT_IDS,
             ));
         }
         if self.has_scsi() {
