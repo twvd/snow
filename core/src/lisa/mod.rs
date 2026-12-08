@@ -6,6 +6,7 @@ pub mod bus;
 pub mod cops_sim;
 pub mod fdc_sim;
 pub mod mmu;
+pub mod parallel_card;
 pub mod parallel_port;
 pub mod pfg;
 pub mod profile_sim;

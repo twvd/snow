@@ -75,7 +75,7 @@ fn status_properties(status: &FunctionStatus) -> DebuggableProperties {
         FunctionStatus::Display(display) => {
             vec![dbgprop_bool!("Connected", display.connected)]
         }
-        FunctionStatus::AppleIIeCard => vec![],
+        FunctionStatus::AppleIIeCard | FunctionStatus::GenericAdapter => vec![],
     }
 }
 
@@ -2435,6 +2435,47 @@ mod tests {
         let ids: Vec<_> = slots.slots.iter().map(|slot| slot.id.as_str()).collect();
         assert_eq!(ids, ["1", "2", "3"]);
         assert!(slots.slots.iter().all(|slot| slot.device.is_none()));
+    }
+
+    #[test]
+    fn a_disk_on_a_lisa_parallel_card_is_a_device_of_the_machine() {
+        let dir = TestDir::new("lisa_card");
+        let card = DeviceConfig {
+            bus: bus_id::LISA_SLOT.into(),
+            slot: "2".into(),
+            model: Some(DeviceModel::LisaParallelCard),
+            rom: Some(dir.file("card.rom", 0x800)),
+            function: FunctionConfig::GenericAdapter,
+        };
+        let image = dir.file("p.image", LISA_DISK_SIZE);
+        let disk = DeviceConfig {
+            bus: "LisaParallel:LisaSlot.2".into(),
+            slot: "1".into(),
+            ..lisa_disk(DeviceModel::ProFile, image.clone())
+        };
+        // The card comes before the disk, as in the list a workspace keeps
+        let mut emu = make(MacModel::Lisa25, vec![card.clone(), disk.clone()]).unwrap();
+        let status = emu
+            .device_function("LisaParallel:LisaSlot.2", "1")
+            .unwrap()
+            .status();
+        assert!(matches!(status, FunctionStatus::HardDisk(d) if d.media == Some(image.clone())));
+        let devices = emu.devices();
+        assert!(devices.contains(&card) && devices.contains(&disk));
+
+        // The other connector takes a disk while the machine runs
+        let other = DeviceConfig {
+            slot: "0".into(),
+            ..disk.clone()
+        };
+        emu.add_device(&other).unwrap();
+        assert!(emu.devices().contains(&other));
+
+        // With no card, the machine has no such bus
+        let rom = vec![0; 1024 * 1024];
+        let (_, _, refused) =
+            Emulator::new(&MachineConfig::new(&rom, MacModel::Lisa25), vec![disk]).unwrap();
+        assert_eq!(refused.len(), 1);
     }
 
     #[test]

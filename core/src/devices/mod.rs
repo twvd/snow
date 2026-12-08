@@ -347,6 +347,7 @@ pub enum DeviceModel {
     ProFile,
     Widget,
     LisaVideo,
+    LisaParallelCard,
 }
 
 impl DeviceModel {
@@ -392,6 +393,7 @@ impl DeviceModel {
             Self::ProFile => &lisa::profile_sim::INFO_PROFILE,
             Self::Widget => &lisa::profile_sim::INFO_WIDGET,
             Self::LisaVideo => &lisa::video::INFO,
+            Self::LisaParallelCard => &lisa::parallel_card::INFO,
         }
     }
 }
@@ -466,6 +468,8 @@ pub(crate) enum MadeDevice {
     LisaFloppy(Box<lisa::fdc_sim::Drive>),
     /// A device for the parallel port of a Lisa
     LisaParallel(Box<dyn lisa::profile_sim::ParallelDevice>),
+    /// A card for an expansion slot of a Lisa
+    LisaCard(Box<lisa::parallel_card::ParallelCard>),
 }
 
 /// The ROM file a device model needs, which the user provides

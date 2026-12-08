@@ -2169,7 +2169,8 @@ impl SnowGui {
                 // Not the functions of a SCSI device
                 FunctionStatus::Floppy(_)
                 | FunctionStatus::Display(_)
-                | FunctionStatus::AppleIIeCard => (),
+                | FunctionStatus::AppleIIeCard
+                | FunctionStatus::GenericAdapter => (),
             }
         } else {
             ui.menu_button(

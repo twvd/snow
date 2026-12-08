@@ -163,6 +163,9 @@ pub enum FunctionInfo {
     Printer,
     Display(DisplayInfo),
     AppleIIeCard,
+    /// A card that only provides buses, such as the connectors of a Lisa Parallel Interface
+    /// Card: nothing to set, nothing to show
+    GenericAdapter,
 }
 
 impl FunctionInfo {
@@ -180,6 +183,7 @@ impl FunctionInfo {
             Self::Printer => FunctionConfig::Printer(PrinterConfig::default()),
             Self::Display(_) => FunctionConfig::Display(DisplayConfig::default()),
             Self::AppleIIeCard => FunctionConfig::AppleIIeCard(IieCardSettings::default()),
+            Self::GenericAdapter => FunctionConfig::GenericAdapter,
         }
     }
 }
@@ -202,6 +206,7 @@ impl FunctionInfo {
                 | (Self::Printer, FunctionConfig::Printer(_))
                 | (Self::Display(_), FunctionConfig::Display(_))
                 | (Self::AppleIIeCard, FunctionConfig::AppleIIeCard(_))
+                | (Self::GenericAdapter, FunctionConfig::GenericAdapter)
         )
     }
 }
@@ -216,6 +221,7 @@ pub enum FunctionConfig {
     Printer(PrinterConfig),
     Display(DisplayConfig),
     AppleIIeCard(IieCardSettings),
+    GenericAdapter,
 }
 
 /// A device, seen through its function
@@ -227,6 +233,7 @@ pub enum FunctionMut<'a> {
     Printer(&'a mut dyn PrinterFunction),
     Display(&'a mut dyn DisplayFunction),
     AppleIIeCard(&'a mut dyn AppleIIeCardFunction),
+    GenericAdapter,
 }
 
 /// The live state of a device, for the frontend to show
@@ -239,6 +246,7 @@ pub enum FunctionStatus {
     Printer(PrinterStatus),
     Display(DisplayStatus),
     AppleIIeCard,
+    GenericAdapter,
 }
 
 impl FunctionMut<'_> {
@@ -251,6 +259,7 @@ impl FunctionMut<'_> {
             Self::Printer(printer) => FunctionStatus::Printer(printer.status()),
             Self::Display(display) => FunctionStatus::Display(display.status()),
             Self::AppleIIeCard(_) => FunctionStatus::AppleIIeCard,
+            Self::GenericAdapter => FunctionStatus::GenericAdapter,
         }
     }
 }
