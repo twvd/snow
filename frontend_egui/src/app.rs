@@ -2626,10 +2626,24 @@ impl SnowGui {
                         if recent.is_empty() {
                             ui.weak("No recent images");
                         }
+                        if drive.info.keeps_writes {
+                            ui.separator();
+                            let images = drive.info.images;
+                            let kept = drives
+                                .iter()
+                                .any(|d| d.info.images == images && !d.status.kept.is_empty());
+                            if ui
+                                .add_enabled(kept, egui::Button::new("Forget all writes"))
+                                .on_hover_text(
+                                    "Loading an image again reads its file, without the \
+                                     writes made before its disk was ejected.",
+                                )
+                                .clicked()
+                            {
+                                self.forget_kept_writes(images, |_| false);
+                            }
+                        }
                     });
-                    if drive.info.keeps_writes {
-                        self.draw_forget_writes_menu(ui, bus, slot, &d.kept);
-                    }
                     // The last ejected disk is the Mac's
                     if mac_images
                         && ui
@@ -3055,6 +3069,9 @@ impl SnowGui {
         if images != FloppyImages::Mac {
             self.emu.load_floppy(bus, slot, path, wp);
             self.settings.add_recent_floppy_image(images, path);
+            // Writes are kept for the recent images only
+            let recent = self.settings.get_recent_floppy_images_for_display(images);
+            self.forget_kept_writes(images, |path| recent.iter().any(|(_, p, _)| p == path));
             let drives = self.emu.floppy_slots();
             let Some(drive) = drives.iter().find(|d| d.bus == bus && d.slot == slot) else {
                 return;
@@ -3198,28 +3215,17 @@ impl SnowGui {
         }
     }
 
-    /// The submenu that forgets the writes a floppy drive keeps for the disks that left it,
-    /// one at a time or all of them
-    fn draw_forget_writes_menu(&self, ui: &mut egui::Ui, bus: &str, slot: &str, kept: &[PathBuf]) {
-        ui.add_enabled_ui(!kept.is_empty(), |ui| {
-            ui.menu_button("Forget writes", |ui| {
-                ui.set_min_width(Self::SUBMENU_WIDTH);
-                for path in kept {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    if ui.button(name).clicked() {
-                        self.emu.forget_floppy_writes(bus, slot, path);
-                    }
-                }
-                ui.separator();
-                if ui.button("All").clicked() {
-                    for path in kept {
-                        self.emu.forget_floppy_writes(bus, slot, path);
-                    }
-                }
-            })
-        })
-        .response
-        .on_disabled_hover_text("The drive keeps no writes of an ejected disk");
+    /// Makes the drives that take images of the kind `images` forget the writes they keep
+    /// for the image files that `keep` refuses
+    fn forget_kept_writes(&self, images: FloppyImages, keep: impl Fn(&Path) -> bool) {
+        for drive in self.emu.floppy_slots() {
+            if drive.info.images != images {
+                continue;
+            }
+            for path in drive.status.kept.iter().filter(|path| !keep(path)) {
+                self.emu.forget_floppy_writes(&drive.bus, &drive.slot, path);
+            }
+        }
     }
 
     /// Decides what to do about writeback for an image that was just
