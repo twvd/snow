@@ -471,19 +471,35 @@ impl ModelSelectionDialog {
     fn choose(&mut self, bus: &str, slot: &str, model: Option<DeviceModel>) {
         if let Some(index) = self.config_index(bus, slot) {
             let old = self.devices.remove(index);
-            if let (Some(model), Some(rom)) = (old.model, old.rom) {
-                self.device_roms.push((model, rom));
+            if let Some(old_model) = old.model {
+                // The devices on the buses the old one added go with it
+                let added: Vec<String> = old_model
+                    .info()
+                    .buses
+                    .iter()
+                    .map(|added| added.bus(bus, slot).id)
+                    .collect();
+                self.devices.retain(|config| !added.contains(&config.bus));
+                if let Some(rom) = old.rom {
+                    self.device_roms.push((old_model, rom));
+                }
             }
         }
         if let Some(model) = model {
             let info = model.info();
-            self.devices.push(DeviceConfig {
+            let config = DeviceConfig {
                 bus: bus.to_string(),
                 slot: slot.to_string(),
                 model: Some(model),
                 rom: self.remembered_rom(model),
                 function: default_config(info),
-            });
+            };
+            // A device that adds buses comes before the devices on them
+            if info.buses.is_empty() {
+                self.devices.push(config);
+            } else {
+                self.devices.insert(0, config);
+            }
         }
         self.do_validate_device_roms();
     }
@@ -1009,8 +1025,10 @@ impl ModelSelectionDialog {
                 })
         });
         let slots = mac.buses().iter().any(|bus| {
-            matches!(bus.kind, BusKind::Nubus | BusKind::LcPds | BusKind::Se30Pds)
-                && models_for(bus.kind, mac).next().is_some()
+            matches!(
+                bus.kind,
+                BusKind::Nubus | BusKind::LcPds | BusKind::Se30Pds | BusKind::LisaSlot
+            ) && models_for(bus.kind, mac).next().is_some()
         });
         display_choice
             || slots
@@ -1027,8 +1045,8 @@ impl ModelSelectionDialog {
     }
 
     /// The rows of "Select peripherals": the LC 475's CPU, the monitor and the video RAM of
-    /// the built-in video, the NuBus slots, the processor-direct slot, then the FPU and the
-    /// PMMU of the Macs where they are a choice
+    /// the built-in video, the expansion slots of a Lisa, the NuBus slots, the
+    /// processor-direct slot, then the FPU and the PMMU of the Macs where they are a choice
     fn peripheral_rows(&mut self, ui: &mut egui::Ui, settings: &AppSettings) {
         let buses = self.selected_model.buses();
         if self.selected_model == MacModel::LC475 {
@@ -1064,6 +1082,14 @@ impl ModelSelectionDialog {
                 .color(ui.visuals().warn_fg_color),
             );
             ui.end_row();
+        }
+
+        // Each expansion slot of a Lisa, with the ROM file of its card
+        for bus in buses.iter().filter(|bus| bus.kind == BusKind::LisaSlot) {
+            for slot in &bus.slots {
+                self.card_row(ui, bus, &slot.id);
+                self.rom_row(ui, settings, &bus.id, &slot.id);
+            }
         }
 
         // Each NuBus slot, with the ROM file, the monitor and the video RAM of its card
@@ -1129,7 +1155,8 @@ impl ModelSelectionDialog {
         }
     }
 
-    /// The row where the card of a NuBus slot is chosen, among the cards that fit
+    /// The row where the card of a NuBus slot or of a Lisa expansion slot is chosen, among the
+    /// cards that fit
     fn card_row(&mut self, ui: &mut egui::Ui, bus: &Bus, slot: &str) {
         let current = self
             .config_index(&bus.id, slot)

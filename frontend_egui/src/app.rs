@@ -1904,7 +1904,10 @@ impl SnowGui {
                         self.draw_hard_disk_items(ui, &device.bus, &device.slot, disk, fixed);
                         // A disk of the Lisa reports at most what the Office System takes
                         if let FunctionConfig::HardDisk(config) = &device.device.function
-                            && device.bus == bus_id::LISA_PARALLEL
+                            && matches!(
+                                device.device.model,
+                                DeviceModel::ProFile | DeviceModel::Widget
+                            )
                         {
                             ui.separator();
                             let mut limited = !config.full_size;
