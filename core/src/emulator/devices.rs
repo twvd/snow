@@ -98,22 +98,19 @@ impl Emulator {
         if self.model.buses().iter().any(|bus| bus.id == id) {
             return self.config.bus_ops(id);
         }
-        let (_, bus, slot) = self
+        let (bus, slot, index) = self
             .added_buses()
             .into_iter()
-            .find(|(added, _, _)| added.id == id)?;
+            .find(|(added, _, _, _)| added.id == id)
+            .map(|(_, bus, slot, index)| (bus, slot, index))?;
         let device = self.config.bus_ops(&bus)?.device(&slot)?;
-        device
-            .extra_buses()
-            .into_iter()
-            .find(|(added, _)| added.id == id)
-            .map(|(_, ops)| ops)
+        device.extra_buses().into_iter().nth(index)
     }
 
     /// The buses that devices in the slots of the Mac model's buses add, as the Apple IIe Card
     /// adds its disk port: each with the ids of the bus and of the slot of the device that adds
-    /// it
-    fn added_buses(&mut self) -> Vec<(Bus, String, String)> {
+    /// it, and its place in the device's `ModelInfo::buses`
+    fn added_buses(&mut self) -> Vec<(Bus, String, String, usize)> {
         let mut added = vec![];
         for bus in self.model.buses() {
             let Some(ops) = self.config.bus_ops(&bus.id) else {
@@ -123,8 +120,13 @@ impl Emulator {
                 let Some(device) = ops.device(&slot.id) else {
                     continue;
                 };
-                for (extra, _) in device.extra_buses() {
-                    added.push((extra, bus.id.clone(), slot.id.clone()));
+                for (index, extra) in device.info().buses.iter().enumerate() {
+                    added.push((
+                        extra.bus(&bus.id, &slot.id),
+                        bus.id.clone(),
+                        slot.id.clone(),
+                        index,
+                    ));
                 }
             }
         }
@@ -149,10 +151,12 @@ impl Emulator {
         let mut index = 0;
         while index < buses.len() {
             let mut added = vec![];
-            if let Some(ops) = self.bus_ops(&buses[index].id) {
+            let bus_id = buses[index].id.clone();
+            if let Some(ops) = self.bus_ops(&bus_id) {
                 for slot in &mut buses[index].slots {
                     slot.device = ops.device(&slot.id).map(|device| {
-                        added.extend(device.extra_buses().into_iter().map(|(bus, _)| bus));
+                        let info = device.info();
+                        added.extend(info.buses.iter().map(|extra| extra.bus(&bus_id, &slot.id)));
                         Device {
                             model: device.info().model,
                             rom: device.rom().map(Path::to_path_buf),
@@ -442,9 +446,10 @@ impl Emulator {
     /// then takes the device models that are `fixed` too
     pub(super) fn add_device_to(&mut self, config: &DeviceConfig, new_machine: bool) -> Result<()> {
         let mac = self.model;
-        let buses = mac.buses();
-        let kind = buses
-            .iter()
+        // A bus of the Mac model's, or one that a device adds
+        let kind = self
+            .buses()
+            .into_iter()
             .find(|bus| bus.id == config.bus)
             .context("This machine has no such bus")?
             .kind;

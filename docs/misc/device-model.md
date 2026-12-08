@@ -120,7 +120,8 @@ A Macintosh LC with the Apple IIe Card:
 | `PDS_LC` | `0` | `AppleIIePdsCard` | AppleIIeCard |
 
 The buses are one flat list. The Apple IIe Card adds a bus for its drives, `Floppy:PDS_LC.0`, to
-that same list. It makes those drives itself, from its own Config, so they have no device config. A
+that same list. It makes those drives itself, from its own Config, so they have no device config.
+A card can also add a bus whose devices have device configs of their own, as any device. A
 device on the logic board is in a named slot of the `Built-in` bus: every machine's own video is at
 `Built-in` / `video`. A controller with nothing to configure, such as the SCSI chip, isn't a device:
 it only provides a bus.
@@ -423,6 +424,7 @@ pub struct ModelInfo {
     pub function: FunctionInfo,                   // Its function, and what that function supports
     /// How a device of this device model is made. None: it is on the logic board.
     pub(crate) create: Option<fn(&DeviceConfig) -> Result<MadeDevice>>,
+    pub buses: &'static [AddedBusInfo],           // The buses it adds to the machine
 }
 
 pub struct RomInfo {
@@ -730,8 +732,8 @@ pub(crate) trait DeviceOps {
     fn config(&self) -> FunctionConfig;                  // The Config of its function, as it is now
     fn name(&self) -> Option<String>;                    // Its name for the user. None by default.
     fn debug_properties(&self) -> DebuggableProperties;  // For the debugger. Nothing by default.
-    // The buses this device adds to the machine. None by default.
-    fn extra_buses(&mut self) -> Vec<(Bus, &mut dyn BusOps)>;
+    // The objects of the buses this device adds to the machine. None by default.
+    fn extra_buses(&mut self) -> Vec<&mut dyn BusOps>;
 }
 ```
 
@@ -1018,21 +1020,37 @@ Each machine's bus has `bus_ops(bus)`, which returns the object for the id of on
 machine's own buses.
 
 **A device can add buses to the machine**, as the Apple IIe Card adds the bus of its drives,
-`Floppy:PDS_LC.0`. Most devices add none. One that does gives them with
-`DeviceOps::extra_buses()`, each as a pair:
+`Floppy:PDS_LC.0`. Most devices add none. One that does says so in two places:
 
-- a `Bus`, the description of the bus, with its slots and no device in them;
-- the object that implements `BusOps` for it. For the card, that is `DiskII`, its disk controller.
+- its `ModelInfo` describes each bus in `buses`, so the buses are known before any device exists;
+- `DeviceOps::extra_buses()` gives the object that implements `BusOps` for each, in the same
+  order. For the card, that is `DiskII`, its disk controller.
 
-So a device that describes a bus always provides it too. The emulator uses the pairs twice:
+```rust
+pub struct AddedBusInfo {
+    pub kind: BusKind,
+    pub id_prefix: &'static str,             // "Floppy": the bus is "Floppy:PDS_LC.0"
+    pub title: &'static str,                 // In the menus
+    pub slot_ids: &'static [&'static str],
+    pub made_by_device: bool,                // The device makes the devices of this bus itself
+}
+```
 
-- **To build the list of buses.** It goes through the machine's own buses, and asks each device
-  it finds for its extra buses. It puts their descriptions at the end of the list, and fills in
-  their slots as for any bus.
+The id of an added bus is its `id_prefix`, then the ids of the bus and slot of the device that
+adds it, so two cards of one device model add buses with different ids. The emulator uses the
+descriptions in three ways:
+
+- **To build the list of buses.** It goes through the machine's own buses, and for each device
+  it finds, makes the buses its `ModelInfo` describes. It puts them at the end of the list, and
+  fills in their slots as for any bus.
 - **To reach an added bus.** A machine knows nothing of the buses its devices add. The emulator
   first tells by the id whether a bus is one of the Mac model's. For the id of an added bus, it
-  finds the device that added it, by asking the devices in the slots of the machine's buses for
-  their extra buses, then asks that device again and takes the object of the pair with that id.
+  finds the device that added it among the devices in the slots of the machine's buses, then
+  takes the object at the same place in that device's `extra_buses()`.
+- **To take device configs for it.** A device config may name a bus that a device adds, unless
+  `made_by_device` is set: the Apple IIe Card makes its drives from its own Config. Such a device
+  config comes after the device config of the device that adds the bus, as the list of buses has
+  it. The device on it is then made, saved and restored like any other.
 
 The device owns the buses it adds: the card's disk controller is part of the card, and the guest
 reaches it through the card. So the emulator keeps no reference to an added bus, nor a record of
@@ -1208,10 +1226,11 @@ list:
 ```
 
 1. **The list is checked and completed.** Each device config is compared with what
-   `MacModel::buses()` gives for the Mac model. One is refused when the Mac model has no such bus,
-   or the bus no such slot; when an earlier one names the same slot; when its device model is
-   unknown, or doesn't fit that bus on that Mac model; or when its Config is that of another
-   function than its device model's. Then each slot in which the Mac model has a
+   `MacModel::buses()` gives for the Mac model, and with the buses that the devices kept before it
+   add ([How the emulator reaches a device](#how-the-emulator-reaches-a-device-busops-and-deviceops)).
+   One is refused when the machine has no such bus, or the bus no such slot; when an earlier one
+   names the same slot; when its device model is unknown, or doesn't fit that bus on that Mac
+   model; or when its Config is that of another function than its device model's. Then each slot in which the Mac model has a
    device without being asked, and that no device config names, gets a device config for that
    device model. In the example, this adds the LC's two floppy drives, a `MacSuperDrive` in `SWIM`
    slots `1` and `2`. No device exists yet.

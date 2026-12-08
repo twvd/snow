@@ -118,18 +118,22 @@ impl Bus {
 /// The machine that has these buses, as the list of device configs it can be made from again.
 ///
 /// It leaves out a device that the Mac model has in its slot without being asked, and the
-/// devices on a bus that a device adds: that device makes them.
+/// devices on a bus whose device makes them itself, from its own Config. `buses` lists a bus
+/// that a device adds after the bus of that device, as `Emulator::buses()` does.
 pub fn device_configs(buses: &[Bus], mac: MacModel) -> Vec<DeviceConfig> {
-    let defaults = mac.buses();
+    // The Mac model's buses, then those added by the devices seen so far
+    let mut defaults = mac.buses();
     let mut configs = vec![];
     for bus in buses {
         let Some(default_bus) = defaults.iter().find(|b| b.id == bus.id) else {
             continue;
         };
+        let default_bus = default_bus.clone();
         for slot in &bus.slots {
             let Some(device) = &slot.device else {
                 continue;
             };
+            defaults.extend(buses_with_configs(device.model, &bus.id, &slot.id));
             // A device only gives its name once it exists
             let unnamed = Device {
                 name: None,
@@ -231,12 +235,18 @@ pub(crate) fn complete_device_configs(
     mac: MacModel,
     configs: Vec<DeviceConfig>,
 ) -> (Vec<DeviceConfig>, Vec<RefusedDevice>) {
-    let buses = mac.buses();
+    let mut buses = mac.buses();
     let mut kept = vec![];
     let mut refused = vec![];
     for mut config in configs {
         match check_device_config(mac, &buses, &kept, &mut config) {
-            Ok(()) => kept.push(config),
+            Ok(()) => {
+                // Device configs after this one may name a bus this device adds
+                if let Some(model) = config.model {
+                    buses.extend(buses_with_configs(model, &config.bus, &config.slot));
+                }
+                kept.push(config);
+            }
             Err(e) => refused.push(RefusedDevice {
                 config,
                 reason: format!("{:#}", e),
@@ -401,6 +411,43 @@ pub struct ModelInfo {
     pub function: FunctionInfo,
     /// How a device of this device model is made. None: it is on the logic board.
     pub(crate) create: Option<fn(&DeviceConfig) -> Result<MadeDevice>>,
+    /// The buses a device of this device model adds to the machine, in the order of
+    /// `DeviceOps::extra_buses()`
+    pub buses: &'static [AddedBusInfo],
+}
+
+/// A bus that a device adds to the machine, as the Apple IIe Card adds its disk port
+pub struct AddedBusInfo {
+    pub kind: BusKind,
+    /// The start of its id. The ids of the device's bus and slot follow: "Floppy" gives
+    /// "Floppy:PDS_LC.0".
+    pub id_prefix: &'static str,
+    /// In the menus
+    pub title: &'static str,
+    pub slot_ids: &'static [&'static str],
+    /// The device makes the devices on this bus itself, from its own Config: no device config
+    /// names them
+    pub made_by_device: bool,
+}
+
+impl AddedBusInfo {
+    /// The bus, with empty slots, that a device in `slot` of `bus` adds
+    pub fn bus(&self, bus: &str, slot: &str) -> Bus {
+        let id = format!("{}:{}.{}", self.id_prefix, bus, slot);
+        Bus::new(self.kind, &id, self.title, self.slot_ids)
+    }
+}
+
+/// The buses that a device of `model` in `slot` of `bus` adds, and whose devices device
+/// configs name
+fn buses_with_configs(model: DeviceModel, bus: &str, slot: &str) -> Vec<Bus> {
+    model
+        .info()
+        .buses
+        .iter()
+        .filter(|added| !added.made_by_device)
+        .map(|added| added.bus(bus, slot))
+        .collect()
 }
 
 /// A new device, tagged with the type of bus it goes on
@@ -450,6 +497,7 @@ impl ModelInfo {
             rom: None,
             function,
             create: None,
+            buses: &[],
         }
     }
 
@@ -511,11 +559,10 @@ pub(crate) trait DeviceOps {
         vec![]
     }
 
-    /// The buses this device adds to the machine, as the Apple IIe Card adds its disk port:
-    /// each with its description, its slots empty, and the object that implements it. Called
-    /// to reach a bus whose id isn't one of the Mac model's, and when the list of buses is
-    /// built. None by default.
-    fn extra_buses(&mut self) -> Vec<(Bus, &mut dyn BusOps)> {
+    /// The objects that implement the buses this device adds to the machine, as the Apple IIe
+    /// Card adds its disk port, in the order of `ModelInfo::buses`. Called to reach a bus
+    /// whose id isn't one of the Mac model's. None by default.
+    fn extra_buses(&mut self) -> Vec<&mut dyn BusOps> {
         vec![]
     }
 }
