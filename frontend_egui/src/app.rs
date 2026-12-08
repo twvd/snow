@@ -338,6 +338,8 @@ pub struct SnowGui {
 impl SnowGui {
     const TOAST_DURATION: Duration = Duration::from_secs(3);
     const MODE_TOAST_KIND: u32 = 0;
+    /// The widest a toast's text gets before it wraps
+    const TOAST_TEXT_WIDTH: f32 = 450.0;
     const ZOOM_FACTORS: [f32; 8] = [0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0];
     const SUBMENU_WIDTH: f32 = 175.0;
     const DYNAMIC_FF_RESUME_MS: u64 = 500;
@@ -438,6 +440,10 @@ impl SnowGui {
                 egui_toast::Toasts::new()
                     .anchor(egui::Align2::CENTER_BOTTOM, (0.0, -30.0))
                     .direction(egui::Direction::BottomUp)
+                    .custom_contents(ToastKind::Info, Self::draw_toast)
+                    .custom_contents(ToastKind::Warning, Self::draw_toast)
+                    .custom_contents(ToastKind::Error, Self::draw_toast)
+                    .custom_contents(ToastKind::Success, Self::draw_toast)
                     .custom_contents(Self::MODE_TOAST_KIND, move |ui, toast| {
                         egui::Frame::window(ui.style())
                             .inner_margin(10.0)
@@ -825,6 +831,53 @@ impl SnowGui {
         let whole = egui::Vec2::new(scaled.x.trunc(), scaled.y.trunc());
         self.mouse_rel_remainder = scaled - whole;
         whole.to_pos2()
+    }
+
+    /// Draws a toast as egui-toast does, except that its text wraps at `TOAST_TEXT_WIDTH`
+    fn draw_toast(ui: &mut egui::Ui, toast: &mut Toast) -> egui::Response {
+        let response = egui::Frame::window(ui.style())
+            .inner_margin(10.0)
+            .stroke(egui::Stroke::NONE)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if toast.options.show_icon {
+                        ui.label(match toast.kind {
+                            ToastKind::Warning => toast.style.warning_icon.clone(),
+                            ToastKind::Error => toast.style.error_icon.clone(),
+                            ToastKind::Success => toast.style.success_icon.clone(),
+                            _ => toast.style.info_icon.clone(),
+                        });
+                    }
+                    ui.set_max_width(Self::TOAST_TEXT_WIDTH);
+                    ui.add(egui::Label::new(toast.text.clone()).wrap());
+                    if ui.button(toast.style.close_button_text.clone()).clicked() {
+                        toast.close();
+                    }
+                })
+            })
+            .response;
+        if toast.options.show_progress {
+            let mut bar = response.rect;
+            bar.set_top(bar.bottom() - 2.0);
+            bar.set_width(bar.width() * toast.options.progress() as f32);
+            let corners = egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                ..ui.visuals().window_corner_radius
+            };
+            ui.painter().with_clip_rect(bar).rect_filled(
+                response.rect,
+                corners,
+                ui.visuals().text_color(),
+            );
+        }
+        ui.painter().rect_stroke(
+            response.rect,
+            ui.visuals().window_corner_radius,
+            ui.visuals().window_stroke,
+            egui::StrokeKind::Inside,
+        );
+        response
     }
 
     /// Warns of an image larger than a hard disk on the parallel port of a Lisa reports
