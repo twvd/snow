@@ -156,8 +156,16 @@ impl ScsiTarget for SlowTarget {
 
     fn write(&mut self, _block_offset: usize, _data: &[u8]) {}
 
-    fn specific_cmd(&mut self, _cmd: &[u8], _outdata: Option<&[u8]>) -> Result<ScsiCmdResult> {
-        bail!("not supported")
+    /// $0D takes 4 bytes of data out, and then, from the same command, 8 more: two data out phases
+    fn specific_cmd(&mut self, cmd: &[u8], outdata: Option<&[u8]>) -> Result<ScsiCmdResult> {
+        if cmd[0] != 0x0D {
+            bail!("not supported");
+        }
+        Ok(match outdata.map(<[u8]>::len) {
+            None => ScsiCmdResult::DataOut(4),
+            Some(4) => ScsiCmdResult::DataOut(8),
+            Some(_) => ScsiCmdResult::Status(STATUS_GOOD),
+        })
     }
 }
 
