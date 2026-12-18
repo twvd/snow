@@ -26,14 +26,45 @@ menu does with them is in [frontend.md](frontend.md).
 - **Writeback**: the guest's writes go back to the image the disk came from, while the guest uses
   the disk. It is off unless the user turns it on.
 
+## Disks and the floppy manager
+
+Core (`core/src/devices/floppy_manager.rs`) holds a disk as a **`FloppyDisk<D>`**: its floppy
+data `D`, in the form the drive works on, and what goes with it:
+
+- `image`: the `ImageFile` the disk came from, or none for a disk that has no file;
+- `title`: the name of the disk, for the user;
+- `write_protected`: the drive records nothing on the disk;
+- `dirty`: the disk has writes that aren't saved to a file;
+- `writeback`: the writes go to the image file, as the drive stops.
+
+A disk has one owner at a time. While it is in a drive, the drive owns it, in the form it works
+on: a Mac drive holds a `FloppyDisk<FloppyBitData>`. When a disk moves, it is an
+**`AnyFloppyDisk`**, an enum with one case for each form, boxed: a drive checks the form when it
+takes the disk, and never again. A drive lends its disk to the manager as a **`FloppyDiskMut`**,
+the same cases with a borrow.
+
+The **`FloppyManager`** does the file work for the drives. The emulator holds one, and calls it
+for the requests of the frontend that concern a floppy drive. It:
+
+- **loads** an image file with `files::load()`, turns the floppy data into the form the drive
+  works on, and puts the disk in the drive (`FloppyFunction::insert()`);
+- **writes back** a disk, after each batch of instructions: when its writeback is on, it has
+  writes, and its drive's motor stopped (`FloppyFunction::take_activity()`); at once at
+  quit;
+- **takes the ejected disks** of the drives (`FloppyFunction::take_ejected()`), writes them back
+  if their writeback is on, and hands their floppy data to the frontend;
+- **saves** the disk in a drive to a new MOOF image.
+
+A drive whose `FloppyInfo` has no `form` loads its own files, with `FloppyFunction::load()`: the
+manager passes the request on.
+
 ## The floppy crate
 
 The `floppy` crate holds what isn't tied to a drive:
 
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
-  (`FloppyType`: 400K, 800K, 1.44MB), its title, its metadata, a write-protect flag and a dirty
-  flag, set by a write and cleared by a save.
+  (`FloppyType`: 400K, 800K, 1.44MB), its title, its metadata and a write-protect flag.
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
   order, with the tags of a GCR disk, its type, its title, and whether its image says it is
   write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
@@ -72,24 +103,21 @@ The 400K, 800K and SuperDrive drives sit on the connectors of the IWM or SWIM, t
 controller. The controller reads and writes the bit cells of the disk, one at a time, as the
 disk turns. A call through a trait for each bit would be too slow, so the drive hands the
 controller a struct, `FloppyStream` (`core/src/mac/swim/stream.rs`), which holds the drive's
-disk. The disk is a `FloppyBitData`, in line in the stream: reading a bit follows no pointer.
-An empty drive holds no disk.
+disk. The disk is a `FloppyDisk<FloppyBitData>`, in line in the stream: reading a bit follows no
+pointer. An empty drive holds no disk.
 
-A Mac drive does its own file work:
+A Mac drive knows nothing of files:
 
-- **Loading**: `FloppyFunction::load()` reads the image with `files::load()`, encodes sectors
-  into tracks, and inserts the floppy data. The drive keeps the `ImageFile` while the disk is in.
-  A disk already in the drive is ejected first.
+- **Insert**: the drive takes a disk of bits. A disk already in the drive is ejected first.
 - **Write-protect**: a disk is write-protected when the user mounts it so, when its image says
-  so (a WOZ header, a locked 2IMG), or when it has flux tracks, which can't be written. The drive
-  reads this once at insert. It then records nothing the guest writes to the disk.
+  so (a WOZ header, a locked 2IMG), or when it has flux tracks, which can't be written. This is
+  worked out once, when the disk is made. The drive then records nothing the guest writes to
+  the disk. Each write it records sets the disk's `dirty`.
 - **Writeback**: only when the disk's `ImageFile` can save, and only when the user turns it on.
-  The drive saves the disk to its image when its motor stops after a write, when the disk is
-  ejected, and at once before the frontend ejects it or when the emulator quits.
-- **Eject**: the drive hands the ejected disk to the emulator, which sends it to the frontend in
-  the `FloppyEjected` event. The frontend keeps the last ejected disk of each drive, for
-  "Re-insert last ejected floppy" and "Save last ejected image...".
-- **Save**: "Save image..." writes the disk in the drive to a new MOOF image.
+  The drive tells the manager when its motor stops.
+- **Eject**: the drive keeps the ejected disk until the manager takes it. The manager hands its
+  floppy data to the frontend in the `FloppyEjected` event. The frontend keeps the last ejected
+  disk of each drive, for "Re-insert last ejected floppy" and "Save last ejected image...".
 
 ### The drives of the Apple IIe Card
 
@@ -108,13 +136,14 @@ Neither is in save states: the user inserts the disk again after loading a state
 
 ## The frontend
 
-The frontend asks a drive to load an image, eject its disk, or save it, through
-`FloppyFunction`. After a load it offers writeback for a MOOF image, as the user chose in
+The frontend asks the emulator to load an image into a drive, eject its disk, save it, or turn
+its writeback on or off. After a load it offers writeback for a MOOF image, as the user chose in
 Floppy > Writeback (ask, always, never). For an image it can't write back, it can offer to save a
 MOOF copy next to the image and load that instead (Floppy > Convert to MOOF).
 
 ## Save states
 
-A Mac drive is in a save state with its disk: every track of its floppy data. The disk's image
-and its writeback setting are not: after a restore, the disk is the same, but writeback is off
+A Mac drive is in a save state with its disk: every track of its floppy data, its title, and
+whether it is write-protected and has unsaved writes. The disk's image and its writeback
+setting are not: after a restore, the disk is the same, but writeback is off
 and nothing ties it to its image. So a restored state never writes to an image.
