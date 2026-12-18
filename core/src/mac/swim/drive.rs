@@ -1253,6 +1253,57 @@ mod tests {
     }
 
     #[test]
+    fn writeback_saves_a_second_after_the_last_write() {
+        use crate::devices::floppy_manager::WRITEBACK_DELAY;
+        use std::time::Instant;
+
+        let dir = TestDir::new("delay");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        drv.disk_mut().unwrap().set_writeback(true).unwrap();
+
+        // The disk still turns, and the write is new: nothing is saved yet
+        let bit = flip_bit(&mut drv);
+        manager.write_back(&mut drv, false).unwrap();
+        assert!(drv.status().dirty);
+        assert!(drv.stream.disk().unwrap().last_write.is_some());
+
+        // A second later, it is
+        let disk = drv.stream.disk_mut().unwrap();
+        disk.last_write = Instant::now().checked_sub(WRITEBACK_DELAY);
+        manager.write_back(&mut drv, false).unwrap();
+        assert!(!drv.status().dirty);
+        assert_eq!(file_bit(&path), bit);
+        assert!(drv.stream.disk().unwrap().last_write.is_none());
+    }
+
+    #[test]
+    fn writeback_turned_on_saves_the_writes_the_disk_has() {
+        use crate::devices::floppy_manager::WRITEBACK_DELAY;
+        use std::time::Instant;
+
+        let dir = TestDir::new("turned_on");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+
+        // A disk with writes, but no time of the last one, as after a failed writeback
+        let bit = flip_bit(&mut drv);
+        let disk = drv.stream.disk_mut().unwrap();
+        disk.written = false;
+        disk.last_write = None;
+
+        // Turning writeback on starts the delay
+        drv.disk_mut().unwrap().set_writeback(true).unwrap();
+        manager.write_back(&mut drv, false).unwrap();
+        let disk = drv.stream.disk_mut().unwrap();
+        assert!(disk.last_write.is_some());
+        disk.last_write = Instant::now().checked_sub(WRITEBACK_DELAY);
+        manager.write_back(&mut drv, false).unwrap();
+        assert!(!drv.status().dirty);
+        assert_eq!(file_bit(&path), bit);
+    }
+
+    #[test]
     fn writeback_saves_a_turning_disk_when_forced() {
         let dir = TestDir::new("force");
         let path = dir.moof();

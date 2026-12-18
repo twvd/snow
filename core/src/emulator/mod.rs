@@ -2043,8 +2043,7 @@ impl Tickable for Emulator {
                 self.poll_localtalk_bridge();
             }
 
-            // Save the disks whose drive stopped in this batch, and take the disks the guest
-            // ejected
+            // Save the disks whose writeback is due, and take the disks the guest ejected
             self.update_floppies(false)?;
 
             let iie_in_front = self.iie_card().is_some_and(|card| card.in_front());
@@ -2055,6 +2054,11 @@ impl Tickable for Emulator {
             }
         } else {
             thread::sleep(Duration::from_millis(100));
+
+            // The writes made just before the pause are due during it: save them, and tell the
+            // frontend
+            self.update_floppies(false)?;
+            self.devices_update()?;
         }
 
         Ok(ticks)

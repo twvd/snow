@@ -284,7 +284,8 @@ impl Emulator {
     }
 
     /// Sends the list of buses if it changed, then the status of each device whose status
-    /// isn't the one that was sent last. Called at each status update.
+    /// isn't the one that was sent last. Called at each status update, and while the machine is
+    /// paused.
     pub(super) fn devices_update(&mut self) -> Result<()> {
         let buses = self.buses();
         if *self.buses != buses {
@@ -434,7 +435,8 @@ impl Emulator {
     /// Writes back the disks of the floppy drives whose save is due; with `force`, every disk
     /// with unsaved writes and writeback on. Then takes each disk that was ejected since the
     /// last call, written back first if its writeback is on, and tells the frontend. Called
-    /// after each batch of instructions, at each status update and, with `force`, at quit.
+    /// after each batch of instructions, while the machine is paused, at each status update
+    /// and, with `force`, at quit.
     pub(super) fn update_floppies(&mut self, force: bool) -> Result<()> {
         let buses = self.buses.clone();
         for (bus, slot) in floppy_slots(&buses) {
@@ -1639,6 +1641,47 @@ mod tests {
             [("SWIM".to_string(), "1".to_string(), "disk".to_string())]
         );
         assert!(emu.floppy_in(bus_id::SWIM, "1").unwrap().status().ejected);
+    }
+
+    #[test]
+    fn a_paused_machine_writes_its_floppies_back() {
+        use std::time::Instant;
+
+        use crate::devices::floppy_manager::{FloppyDiskMut, WRITEBACK_DELAY};
+        use crate::tickable::Tickable;
+        use snow_floppy::loaders::{FloppyImageSaver, Moof};
+        use snow_floppy::{FloppyBitData, FloppyType};
+
+        let dir = TestDir::new("paused");
+        let path = dir.0.join("disk.moof");
+        let blank = FloppyBitData::new(FloppyType::Mac800K, "disk");
+        Moof::save_file(&blank, &path.to_string_lossy()).unwrap();
+        let mut emu = plus();
+        emu.load_floppy(bus_id::SWIM, "1", &path, FloppyAccessMode::Writeback)
+            .unwrap();
+        assert!(!emu.run);
+
+        // The last write was a second ago, and the drive didn't stop since
+        let floppy = emu.floppy_in(bus_id::SWIM, "1").unwrap();
+        let Some(FloppyDiskMut::Bits(disk)) = floppy.disk_mut() else {
+            panic!("no disk of bits in the drive");
+        };
+        disk.dirty = true;
+        disk.written = false;
+        disk.last_write = Instant::now().checked_sub(WRITEBACK_DELAY);
+
+        emu.devices_update().unwrap();
+        emu.event_recv.try_iter().count();
+
+        // The disk is saved, and the frontend is told
+        emu.tick(1, ()).unwrap();
+        let mut dirty = vec![];
+        for event in emu.event_recv.try_iter() {
+            if let EmulatorEvent::DeviceStatus(_, _, Some(FunctionStatus::Floppy(status))) = event {
+                dirty.push(status.dirty);
+            }
+        }
+        assert_eq!(dirty, [false]);
     }
 
     #[test]

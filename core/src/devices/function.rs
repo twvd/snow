@@ -31,8 +31,8 @@ pub trait FloppyFunction {
         Err((disk, anyhow!("This drive takes no disk from memory")))
     }
     /// Takes the disk that was ejected since the last call, by the guest or the user. Called
-    /// by the floppy manager after each batch of instructions and at each status update. None
-    /// by default.
+    /// by the floppy manager after each batch of instructions, while the machine is paused, and
+    /// at each status update. None by default.
     fn take_ejected(&mut self) -> Option<AnyFloppyDisk> {
         None
     }
@@ -42,7 +42,8 @@ pub trait FloppyFunction {
         None
     }
     /// Tells what the drive did since the last call, which decides when its disk is written
-    /// back. Called by the floppy manager after each batch of instructions. Nothing by default.
+    /// back. Called by the floppy manager after each batch of instructions, and while the
+    /// machine is paused. Nothing by default.
     fn take_activity(&mut self) -> FloppyActivity {
         FloppyActivity::default()
     }

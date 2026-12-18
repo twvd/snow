@@ -687,12 +687,12 @@ as which blank disks it takes and whether it ever writes to its image (`writable
 How a disk gets from an image file into a drive, and back, is in [floppies.md](floppies.md).
 
 **The floppy manager works on every floppy drive by itself**, and not for a command of the frontend.
-After each batch of instructions and at each status update, it writes back the disk of a drive whose
-motor stopped, if the user turned writeback on for that disk. It takes the disks ejected since the
-last time, by the guest or the user, and writes each one back at once if its writeback is on. It
-keeps the last one of each drive, and tells the frontend with the `FloppyEjected` event. When the
-emulator quits, it writes the disks back even while they turn. The emulator shows a failed save to
-the user.
+After each batch of instructions, while the machine is paused, and at each status update, it writes
+back the disk of a drive whose motor stopped, or that wasn't written for a second, if the user
+turned writeback on for that disk. It takes the disks ejected since the last time, by the guest or
+the user, and writes each one back at once if its writeback is on. It keeps the last one of each
+drive, and tells the frontend with the `FloppyEjected` event. When the emulator quits, it writes the
+disks back even while they turn. The emulator shows a failed save to the user.
 
 **Status isn't state.** A device owns its state, such as a floppy drive's head position, and
 `status()` only reads it. Save states store the state with serde, the serialization library.
@@ -1108,8 +1108,9 @@ a table of the last status it sent, one per slot of the bus list. Only the emula
 **The status pass** asks every device for its status, compares it with the table, and for each one
 that differs, updates the table and sends `EmulatorEvent::DeviceStatus(bus, slot, status)`. The
 comparison is done once, in one place: a device only returns its status. The pass runs every 500 ms
-while the machine runs, at the end of every emulator command that concerns a device, and when the
-bus list is built. A change the guest makes, such as ejecting a disk, shows within 500 ms.
+while the machine runs, every 100 ms while it is paused, at the end of every emulator command that
+concerns a device, and when the bus list is built. A change the guest makes, such as ejecting a disk,
+shows within 500 ms.
 
 **The two can't arrive out of order.** When the bus list is built, the emulator empties its table
 and sends the new list, then runs a pass, which sends every status again, since none is in the
