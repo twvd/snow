@@ -150,9 +150,12 @@ pub trait Floppy {
     fn get_write_protect(&self) -> bool;
 }
 
-/// An in-memory loaded floppy image
+/// The content of a floppy in memory, as the bits of its tracks
+///
+/// Each track holds the bit cells a drive reads and writes, or the flux transitions of a track
+/// read from a flux image. It is made from an image file, which is what "image" means.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct FloppyImage {
+pub struct FloppyBitData {
     floppy_type: FloppyType,
 
     /// Bitstream track data
@@ -190,7 +193,7 @@ pub struct FloppyImage {
     source_format: Option<ImageType>,
 }
 
-impl FloppyImage {
+impl FloppyBitData {
     /// Creates a new, empty image for the specified type
     /// Tracks are sized to their approximate size
     ///
@@ -336,7 +339,7 @@ impl FloppyImage {
     }
 }
 
-impl Floppy for FloppyImage {
+impl Floppy for FloppyBitData {
     fn get_type(&self) -> FloppyType {
         self.floppy_type
     }

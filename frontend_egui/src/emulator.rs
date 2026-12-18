@@ -41,7 +41,7 @@ use snow_core::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
 use snow_core::tickable::{Tickable, Ticks};
 use snow_core::types::LatchingEvent;
 use snow_floppy::loaders::FloppyImageLoader;
-use snow_floppy::{Floppy, FloppyImage, FloppyType};
+use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -201,7 +201,7 @@ pub struct EmulatorState {
     messages: VecDeque<(UserMessageType, String)>,
     /// The image of the last disk ejected from each floppy drive, by the ids of its bus and of
     /// its slot
-    pub last_images: RefCell<HashMap<(String, String), Box<FloppyImage>>>,
+    pub last_images: RefCell<HashMap<(String, String), Box<FloppyBitData>>>,
     /// Memory notifiers as the emulator has them, or will when there is one
     memory_notifiers: HashMap<u32, MemoryNotifierRange>,
     /// Received memory notifications: id, address, contents
@@ -953,7 +953,7 @@ impl EmulatorState {
     }
 
     /// The image of the last disk ejected from a floppy drive
-    pub fn last_image(&self, bus: &str, slot: &str) -> Option<Box<FloppyImage>> {
+    pub fn last_image(&self, bus: &str, slot: &str) -> Option<Box<FloppyBitData>> {
         let key = (bus.to_string(), slot.to_string());
         self.last_images.borrow().get(&key).cloned()
     }
@@ -968,7 +968,7 @@ impl EmulatorState {
             .send(EmulatorCommand::InsertFloppyImage(
                 bus.to_string(),
                 slot.to_string(),
-                Box::new(FloppyImage::new(t, "Blank")),
+                Box::new(FloppyBitData::new(t, "Blank")),
                 false,
             ))
             .unwrap();
