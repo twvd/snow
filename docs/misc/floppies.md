@@ -130,10 +130,12 @@ The `floppy` crate holds what isn't tied to a drive:
   flux transitions of a track read from a flux image. It also holds the disk's type
   (`FloppyType`: 400K, 800K, 720K, 1.44MB), its title, its metadata and a write-protect flag.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
-  (`formatted_type()`, from the format byte of track 0's sectors: an 800K disk formatted
-  one-sided is a 400K disk). It checks each sector as a drive does, and fails if one can't be
-  read, as on a track of copy protection. The decoders are in `macformat.rs` (GCR) and
-  `mfmformat.rs` (MFM).
+  (`formatted_type()`, from track 0). A double-density disk is formatted as GCR on one side
+  (400K) or both (800K), as the format byte of its sectors says, or as 720K MFM, whatever type
+  it came as: a SuperDrive formats it in either mode, and the guest can reformat a disk of one
+  type into another. It checks each sector as a drive does, and fails if one can't be read, as
+  on a track of copy protection. The decoders are in `macformat.rs` (GCR) and `mfmformat.rs`
+  (MFM).
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
   order, with the tags of a GCR disk, its type, its title, and whether its image says it is
   write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
@@ -193,6 +195,12 @@ A Mac drive knows nothing of files:
   and only when the user turns it on.
   The drive tells the manager when its motor stops.
 - **Eject**: the drive keeps the ejected disk until the manager takes it.
+- **Reformat**: each track of a disk has a fixed length, which fits one mode, GCR or MFM. The
+  SuperDrive formats a double-density disk in either mode: in MFM mode it spins such a disk at
+  600 rpm, twice as fast as a 1.44MB disk, so that a cell is 1 us in both. When it writes a
+  whole turn over a track of the other mode, the track takes the length of a turn in the new
+  mode. A track of 90,000 cells or more is MFM. Only the SuperDrive does this, and only on a
+  disk that isn't write-protected.
 
 ### The drives of the Apple IIe Card
 

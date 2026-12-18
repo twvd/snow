@@ -59,6 +59,11 @@ pub fn decode(image: &FloppyBitData, format: FloppyType) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Track 0 holds MFM sectors
+pub fn formatted(image: &FloppyBitData) -> bool {
+    !find_sectors(&image.read_track_cells(0, 0), 0, 0, 18).is_empty()
+}
+
 /// The data bits of the 16 cells at `at`, None past the end
 fn read_byte(cells: &[bool], at: usize) -> Option<u8> {
     let cells = cells.get(at..at + 16)?;
@@ -172,6 +177,32 @@ mod tests {
             );
             assert!(decode(&image, format).unwrap() == data);
         }
+    }
+
+    #[test]
+    fn a_double_density_disk_formatted_as_720k_reads_as_720k() {
+        let data: Vec<u8> = (0..FloppyType::Mfm720K.get_logical_size())
+            .map(|i| (i / 512) as u8)
+            .collect();
+        let mfm = FloppySectorData::new(&data, "").unwrap().encode().unwrap();
+        // An 800K disk the guest formats as 720K: its tracks take the length of the MFM ones
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
+        for side in 0..2 {
+            for track in 0..80 {
+                let crate::TrackLength::Bits(len) = mfm.get_track_length(side, track) else {
+                    unreachable!()
+                };
+                image.set_actual_track_length(side, track, len);
+                for i in 0..len {
+                    image.set_track_bit(side, track, i, mfm.get_track_bit(side, track, i));
+                }
+            }
+        }
+        assert_eq!(image.formatted_type(), FloppyType::Mfm720K);
+        assert!(image.decode().unwrap().data == data);
+        // Not formatted: it stays an 800K disk
+        let blank = FloppyBitData::new(FloppyType::Mac800K, "");
+        assert_eq!(blank.formatted_type(), FloppyType::Mac800K);
     }
 
     #[test]

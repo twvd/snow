@@ -12,8 +12,10 @@ The following drives are available, per model:
  * Macintosh II (non-FDHD): 2 800K drives
  * Macintosh II (FDHD): 2 1.44MB SuperDrives
 
-PC floppies can be used in the models with SuperDrives, provided you have the
-'PC Exchange' extension installed within the emulated system.
+PC floppies, 720K and 1.44MB, can be used in the models with SuperDrives,
+provided you have the 'PC Exchange' extension installed within the emulated
+system. A SuperDrive can also format a double-density (800K or 720K) floppy as
+720K; such a floppy can't be saved as MOOF, which has no 720K disk type.
 
 ## Supported image types
 
@@ -58,7 +60,7 @@ how and when changes are written to the disk image.
 You can also insert an empty floppy, which you can format and write to, with
 'Insert blank floppy'. Its submenu lists the sizes the drive takes: 400K for
 the 400K drive of the Macintosh 128K and 512K, 400K and 800K for the 800K
-drives, and 1.44MB as well for the SuperDrive. Each blank floppy has a number,
+drives, and 720K and 1.44MB as well for the SuperDrive. Each blank floppy has a number,
 'Blank disk 1', 'Blank disk 2' and so on, so that you can tell them apart.
 
 ## Ejecting floppies

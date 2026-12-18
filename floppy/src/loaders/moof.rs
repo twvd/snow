@@ -322,6 +322,14 @@ impl FloppyImageSaver for Moof {
         // Header
         MoofHeader { crc: 0xAAAA }.write(&mut cursor)?;
 
+        // A disk formatted as 720K has no MOOF disk type, whatever its type. A 720K disk
+        // formatted as GCR is a disk of that type.
+        let disktype = match (img.get_type(), img.formatted_type()) {
+            (_, FloppyType::Mfm720K) => FloppyType::Mfm720K,
+            (FloppyType::Mfm720K, formatted) => formatted,
+            (disktype, _) => disktype,
+        };
+
         // Info chunk
         MoofChunkHeader {
             id: *b"INFO",
@@ -330,10 +338,10 @@ impl FloppyImageSaver for Moof {
         .write(&mut cursor)?;
         MoofChunkInfo {
             version: 1,
-            disktype: img.get_type().try_into()?,
+            disktype: disktype.try_into()?,
             writeprotect: 0,
             synchronized: 0,
-            optimal_bit_timing: if img.get_type().is_mfm() { 8 } else { 16 },
+            optimal_bit_timing: if disktype.is_mfm() { 8 } else { 16 },
             creator: format!("Snow {}", built_info::PKG_VERSION),
             zero: 0,
             largest_track: img
@@ -454,5 +462,16 @@ mod tests {
         let checksum = Moof::CHECKSUM.checksum(&out[12..]);
         out[8..12].copy_from_slice(&checksum.to_le_bytes());
         assert!(Moof::load(&out, None).unwrap().get_write_protect());
+    }
+
+    #[test]
+    fn a_720k_disk_formatted_as_gcr_is_saved_as_a_disk_of_that_type() {
+        let sectors = FloppySectorData::new(&vec![0; 819200], "").unwrap();
+        let mut bits = sectors.encode().unwrap();
+        bits.floppy_type = FloppyType::Mfm720K;
+        let mut out = vec![];
+        Moof::write(&bits, &mut out).unwrap();
+        let saved = Moof::load(&out, None).unwrap();
+        assert_eq!(saved.get_type(), FloppyType::Mac800K);
     }
 }

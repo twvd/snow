@@ -25,6 +25,24 @@ enum Disk {
     },
 }
 
+/// The track at the cells 90,000 and longer is MFM, shorter GCR. A turn of a GCR track is 49,760
+/// to 74,640 cells, of a 720K MFM track 100,000.
+const MFM_TRACK_CELLS: usize = 90_000;
+
+/// A write that goes on cell after cell
+struct WriteRun {
+    head: usize,
+    track: usize,
+    /// The cells of a turn in the mode it writes in
+    turn_cells: usize,
+    /// The cell it started at
+    start: usize,
+    /// The cell it wrote last
+    last: usize,
+    /// The cells it wrote
+    cells: usize,
+}
+
 /// The disk under the heads of a floppy drive, which the controller reads and writes bit by bit.
 ///
 /// This is a struct with ordinary methods, and not a trait, on purpose. The controller reads
@@ -46,6 +64,15 @@ pub struct FloppyStream {
 
     /// Amount of ticks a physical bit is under the drive head
     pub(super) ticks_per_bit: Ticks,
+
+    /// On a drive that formats a double-density disk in either mode, GCR or MFM (the
+    /// SuperDrive), the cells of a turn of the track under the heads in its current mode. 0 on
+    /// another drive, or with another disk.
+    pub(super) turn_cells: usize,
+
+    /// The write going on: where it started and how many cells it wrote
+    #[serde(skip)]
+    write_run: Option<WriteRun>,
 
     /// The disk spins under the heads: the controller reads and writes it only then
     pub(super) spinning: bool,
@@ -90,6 +117,8 @@ impl FloppyStream {
             track,
             track_position: 0,
             ticks_per_bit: Ticks::MAX,
+            turn_cells: 0,
+            write_run: None,
             spinning: false,
             not_ready: false,
             double_sided,
@@ -270,6 +299,9 @@ impl FloppyStream {
     /// disk. A 5.25" drive doesn't write.
     #[inline]
     pub fn write_bit(&mut self, head: usize, bit: bool) {
+        if self.turn_cells != 0 {
+            self.reformat(head);
+        }
         if let Disk::Mac(Some(disk)) = &mut self.disk
             && !disk.write_protected
         {
@@ -278,6 +310,76 @@ impl FloppyStream {
             disk.dirty = true;
             disk.written = true;
         }
+    }
+
+    /// Follows a write on a drive that formats in either mode. A write of a whole turn over a
+    /// track of the other mode reformats it: the track takes the length of a turn in this mode.
+    /// A write of a whole GCR turn over an MFM track cuts the track to that turn. A write in
+    /// MFM mode that comes back round to its start over a GCR track gets the missing cells
+    /// there, to go on to a whole MFM turn. A write-protected disk isn't changed.
+    fn reformat(&mut self, head: usize) {
+        let Disk::Mac(Some(disk)) = &mut self.disk else {
+            return;
+        };
+        if disk.write_protected {
+            return;
+        }
+        let floppy = &mut disk.data;
+        let TrackLength::Bits(len @ 1..) = floppy.get_track_length(head, self.track) else {
+            return;
+        };
+        let position = self.track_position;
+        let run = match &mut self.write_run {
+            Some(run)
+                if run.head == head
+                    && run.track == self.track
+                    && run.turn_cells == self.turn_cells
+                    && position == (run.last + 1) % len =>
+            {
+                run
+            }
+            run => run.insert(WriteRun {
+                head,
+                track: self.track,
+                turn_cells: self.turn_cells,
+                start: position,
+                last: position,
+                cells: 0,
+            }),
+        };
+        run.last = position;
+        run.cells += 1;
+
+        let mfm_mode = self.turn_cells >= MFM_TRACK_CELLS;
+        let mfm_track = len >= MFM_TRACK_CELLS;
+        let whole_turn = if mfm_mode { len } else { self.turn_cells };
+        if mfm_mode == mfm_track || run.cells <= whole_turn {
+            return;
+        }
+        // The write comes back to its first cell: everything after it is the turn just written
+        let start = run.start;
+        let old: Vec<bool> = (0..len)
+            .map(|i| floppy.get_track_bit(head, self.track, i))
+            .collect();
+        let cells: Vec<bool> = if mfm_mode {
+            let mut cells = old[..start].to_vec();
+            cells.resize(start + self.turn_cells - len, false);
+            cells.extend_from_slice(&old[start..]);
+            cells
+        } else {
+            (0..self.turn_cells)
+                .map(|i| old[(start + i) % len])
+                .collect()
+        };
+        floppy.set_actual_track_length(head, self.track, cells.len());
+        for (i, &cell) in cells.iter().enumerate() {
+            floppy.set_track_bit(head, self.track, i, cell);
+        }
+        if !mfm_mode {
+            self.track_position = 0;
+            run.start = 0;
+        }
+        run.last = self.track_position;
     }
 
     /// Gets the amount of ticks to the next flux transition, which is at least one tick away

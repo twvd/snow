@@ -245,8 +245,9 @@ impl FloppyBitData {
         }
     }
 
-    /// Resizes the length of a track to the actual size used in the image
-    pub(crate) fn set_actual_track_length(&mut self, side: usize, track: usize, sz: usize) {
+    /// Resizes the length of a track to the actual size used in the image. Cells past the old
+    /// end are noise.
+    pub fn set_actual_track_length(&mut self, side: usize, track: usize, sz: usize) {
         let TrackLength::Bits(_old_sz) = self.get_track_length(side, track) else {
             panic!("Invalid operation on a flux track")
         };
@@ -338,16 +339,19 @@ impl FloppyBitData {
         bytes
     }
 
-    /// The type the disk is formatted as, from its track 0, which its sectors are decoded as.
-    /// An 800K disk formatted one-sided is a 400K disk. A disk that isn't formatted stays its
-    /// type.
+    /// The type the disk is formatted as, from its track 0, which its sectors are decoded as. A
+    /// double-density disk is formatted as GCR on one side (400K) or both (800K), or as MFM
+    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, and a disk that
+    /// isn't formatted stays its type.
     pub fn formatted_type(&self) -> FloppyType {
-        match self.floppy_type {
-            FloppyType::Mac400K | FloppyType::Mac800K => {
-                macformat::MacFormatDecoder::formatted_type(self)
-            }
-            FloppyType::Mfm144M | FloppyType::Mfm720K => self.floppy_type,
+        if self.floppy_type == FloppyType::Mfm144M
+            || self.get_track_type(0, 0) != TrackType::Bitstream
+        {
+            return self.floppy_type;
         }
+        macformat::MacFormatDecoder::formatted_type(self)
+            .or_else(|| mfmformat::formatted(self).then_some(FloppyType::Mfm720K))
+            .unwrap_or(self.floppy_type)
     }
 
     /// Decodes the bits of the tracks into the data of the sectors, as a drive reads them, for a

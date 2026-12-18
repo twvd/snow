@@ -122,6 +122,7 @@ impl DriveType {
             Self::SuperDrive => &[
                 FloppyType::Mac400K,
                 FloppyType::Mac800K,
+                FloppyType::Mfm720K,
                 FloppyType::Mfm144M,
             ],
         }
@@ -342,6 +343,7 @@ pub const INFO_SUPERDRIVE: ModelInfo = ModelInfo {
             blank_formats: &[
                 FloppyType::Mac400K,
                 FloppyType::Mac800K,
+                FloppyType::Mfm720K,
                 FloppyType::Mfm144M,
             ],
             ..MAC_FLOPPY
@@ -444,9 +446,7 @@ impl FloppyDrive {
     pub(super) fn at_index(&self) -> bool {
         debug_assert!(self.mfm);
 
-        // Disk spins at 300rpm, 200000 bits, index pulse ~2ms
-        // 300 / 60 = 5 revs/sec * 200000 bits = 1.000.000 bits/sec
-        // = ~2000 bits pulse length
+        // MFM cells are 1 us at either speed: an index pulse of ~2ms is ~2000 cells
         self.is_running() && (0..2000).contains(&self.stream.track_position)
     }
 
@@ -464,10 +464,7 @@ impl FloppyDrive {
             DriveReg::MOTORON => !(self.motor && self.has_disk()),
             DriveReg::PRESENTHD => {
                 if self.drive_type == DriveType::SuperDrive {
-                    !self
-                        .stream
-                        .floppy()
-                        .is_some_and(|floppy| floppy.get_type() == FloppyType::Mfm144M)
+                    !self.high_density()
                 } else {
                     self.drive_type.io_present()
                 }
@@ -641,6 +638,8 @@ impl FloppyDrive {
         self.stream.set_disk(Some(disk));
         self.switched = true;
         self.stream.track_position = 0;
+        // The turn of a track depends on the disk (see `turn_cells()`)
+        self.update_ticks_per_bit();
         if self.motor {
             // "the disk motor is turned on if a disk is in the drive" (400K
             // drive spec 699-0285-A, 3.2.7): the new disk spins up
@@ -648,12 +647,31 @@ impl FloppyDrive {
         }
     }
 
+    /// The disk in the drive is a high-density one: the SuperDrive senses its HD hole
+    fn high_density(&self) -> bool {
+        self.stream
+            .floppy()
+            .is_some_and(|floppy| floppy.get_type() == FloppyType::Mfm144M)
+    }
+
+    /// The cells of a turn of the current track in the current mode. In MFM mode, a cell is
+    /// 1 us (500 kbit/s): at 300 rpm on a high-density disk, at 600 rpm on a double-density
+    /// one (TIL04677).
+    fn turn_cells(&self) -> usize {
+        let format = match (self.mfm, self.high_density()) {
+            (_, true) => FloppyType::Mfm144M,
+            (true, false) => FloppyType::Mfm720K,
+            (false, false) => FloppyType::Mac800K,
+        };
+        format.get_approx_track_length(self.stream.track)
+    }
+
     /// Gets the spindle motor speed in rounds/minute for the currently selected track
     pub fn get_track_rpm(&self) -> Ticks {
         if self.mfm {
-            // SuperDrive in MFM mode, fixed speed (CAV)
-            // TODO DD spins at 600rpm!
-            300
+            // SuperDrive in MFM mode, fixed speed (CAV), by the density of the disk
+            // (TIL04677)
+            if self.high_density() { 300 } else { 600 }
         } else if self.drive_type.has_pwm_control() {
             // Macintosh CLV
             // PWM-driven spindle motor speed control
@@ -698,15 +716,19 @@ impl FloppyDrive {
     }
 
     pub(super) fn update_ticks_per_bit(&mut self) {
-        self.stream.ticks_per_bit = match self.stream.floppy() {
-            Some(floppy) if self.get_track_rpm() != 0 => {
-                ((self.base_frequency * 60)
-                    / self.get_track_rpm()
-                    / floppy.get_type().get_approx_track_length(self.stream.track) as u64)
-                    + 1
-            }
-            _ => Ticks::MAX,
-        }
+        let turn_cells = self.turn_cells();
+        // Only the SuperDrive formats a double-density disk in either mode, GCR or MFM
+        self.stream.turn_cells = if self.drive_type == DriveType::SuperDrive && !self.high_density()
+        {
+            turn_cells
+        } else {
+            0
+        };
+        self.stream.ticks_per_bit = if self.stream.floppy().is_none() || self.get_track_rpm() == 0 {
+            Ticks::MAX
+        } else {
+            ((self.base_frequency * 60) / self.get_track_rpm() / turn_cells as u64) + 1
+        };
     }
 
     /// Gets the current state of the TACH (spindle motor tachometer) signal
@@ -2092,6 +2114,111 @@ mod tests {
         assert!(drv.status().dirty);
         // It is tried again at the next stop of the motor, not before
         manager.write_back(&mut drv, false).unwrap();
+    }
+
+    const MFMMODE: u8 = 0b0011;
+    const GCRMODE: u8 = 0b1011;
+
+    /// Puts a blank disk of `floppy_type` in a drive, as the menu of its model does
+    fn blank_of(drv: &mut FloppyDrive, floppy_type: FloppyType) -> Result<()> {
+        let FunctionInfo::Floppy(info) = drv.info().function else {
+            unreachable!()
+        };
+        FloppyManager::default().insert_blank(&info, drv, floppy_type)
+    }
+
+    #[test]
+    fn a_superdrive_spins_a_double_density_disk_twice_as_fast_in_mfm_mode() {
+        let mut drv = drive(0, DriveType::SuperDrive);
+        blank_of(&mut drv, FloppyType::Mfm720K).unwrap();
+        drv.write_drive_reg(MFMMODE);
+        assert_eq!(drv.get_track_rpm(), 600);
+        let cell = drv.get_ticks_per_bit();
+
+        blank_of(&mut drv, FloppyType::Mfm144M).unwrap();
+        drv.write_drive_reg(MFMMODE);
+        assert_eq!(drv.get_track_rpm(), 300);
+        // A cell is 1 us at either speed
+        assert_eq!(drv.get_ticks_per_bit(), cell);
+
+        // Only the SuperDrive takes blank 720K disks
+        let mut other = drive(1, DriveType::GCR800K);
+        assert!(blank_of(&mut other, FloppyType::Mfm720K).is_err());
+    }
+
+    /// Writes `cells` cells one after the other, as the controller does
+    fn write_cells(drv: &mut FloppyDrive, cells: usize) {
+        for _ in 0..cells {
+            drv.stream.write_bit(0, true);
+            drv.stream.next_bit(0);
+        }
+    }
+
+    /// The length of the track under the head
+    fn track_length(drv: &FloppyDrive) -> usize {
+        let snow_floppy::TrackLength::Bits(len) = drv
+            .stream
+            .floppy()
+            .unwrap()
+            .get_track_length(0, drv.stream.track)
+        else {
+            unreachable!()
+        };
+        len
+    }
+
+    #[test]
+    fn a_whole_turn_written_in_the_other_mode_reformats_a_track() {
+        let mut drv = drive(0, DriveType::SuperDrive);
+        blank_of(&mut drv, FloppyType::Mac800K).unwrap();
+
+        // Formatted as 720K: the track grows once the write comes back to its start
+        drv.write_drive_reg(MFMMODE);
+        write_cells(&mut drv, 74640);
+        assert_eq!(track_length(&drv), 74640);
+        write_cells(&mut drv, 100000 - 74640);
+        assert_eq!(track_length(&drv), 100000);
+        // Formatted back as GCR: cut to the turn written
+        drv.write_drive_reg(GCRMODE);
+        write_cells(&mut drv, 74640);
+        assert_eq!(track_length(&drv), 100000);
+        write_cells(&mut drv, 1);
+        assert_eq!(track_length(&drv), 74640);
+
+        // A GCR track a bit longer than a turn keeps its length
+        let track = drv.stream.track;
+        drv.stream
+            .disk_mut()
+            .unwrap()
+            .data
+            .set_actual_track_length(0, track, 76000);
+        write_cells(&mut drv, 80000);
+        assert_eq!(track_length(&drv), 76000);
+    }
+
+    #[test]
+    fn a_track_is_reformatted_only_by_a_whole_turn_on_a_writable_disk() {
+        let mut drv = drive(0, DriveType::SuperDrive);
+        blank_of(&mut drv, FloppyType::Mac800K).unwrap();
+        drv.write_drive_reg(MFMMODE);
+
+        // Writes that stop before a whole turn, as sector writes do
+        for _ in 0..3 {
+            write_cells(&mut drv, 50000);
+            drv.stream.next_bit(0);
+        }
+        assert_eq!(track_length(&drv), 74640);
+
+        // A write-protected disk
+        drv.stream.disk_mut().unwrap().write_protected = true;
+        write_cells(&mut drv, 100000);
+        assert_eq!(track_length(&drv), 74640);
+
+        // A drive that formats only GCR
+        let mut other = drive(1, DriveType::GCR800K);
+        blank_of(&mut other, FloppyType::Mac800K).unwrap();
+        other.write_drive_reg(MOTOROFF);
+        assert_eq!(other.stream.turn_cells, 0);
     }
 
     #[test]
