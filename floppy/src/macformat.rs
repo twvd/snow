@@ -334,19 +334,20 @@ impl MacFormatDecoder {
         Self { dectable }
     }
 
-    /// The type a GCR disk is formatted as, from the format byte of the first sector on side 0
-    /// of track 0: an 800K disk formatted one-sided is a 400K disk. A one-sided format writes
-    /// side 0 only, so the sectors that an earlier two-sided format left on side 1 don't count.
-    /// A disk that isn't formatted stays its type.
-    pub fn formatted_type(image: &FloppyBitData) -> FloppyType {
-        let format = image.get_type();
-        if format != FloppyType::Mac800K || image.get_track_type(0, 0) != TrackType::Bitstream {
-            return format;
+    /// The GCR type a disk is formatted as, from the format byte of the first sector on side 0
+    /// of track 0: 800K for a two-sided format, 400K for a one-sided one. A one-sided format
+    /// writes side 0 only, so the sectors that an earlier two-sided format left on side 1 don't
+    /// count. A disk with one side is 400K whatever its format byte says. None: no GCR sectors.
+    pub fn formatted_type(image: &FloppyBitData) -> Option<FloppyType> {
+        if image.get_track_type(0, 0) != TrackType::Bitstream {
+            return None;
         }
         let sectors = Self::new().find_sectors(&image.read_track_bytes(0, 0), 0, 0);
-        match sectors.first() {
-            Some(sector) if sector.format & Self::FORMAT_TWO_SIDED == 0 => FloppyType::Mac400K,
-            _ => format,
+        let first = sectors.first()?;
+        if first.format & Self::FORMAT_TWO_SIDED != 0 && image.get_side_count() > 1 {
+            Some(FloppyType::Mac800K)
+        } else {
+            Some(FloppyType::Mac400K)
         }
     }
 
@@ -545,10 +546,7 @@ mod tests {
         let data = random(FloppyType::Mac400K.get_logical_size());
         let one_sided = MacFormatEncoder::encode(FloppyType::Mac400K, &data, None, "").unwrap();
         let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
-        assert_eq!(
-            MacFormatDecoder::formatted_type(&image),
-            FloppyType::Mac800K
-        );
+        assert_eq!(image.formatted_type(), FloppyType::Mac800K);
         for track in 0..one_sided.get_track_count() {
             let TrackLength::Bits(len) = one_sided.get_track_length(0, track) else {
                 unreachable!()
@@ -557,7 +555,7 @@ mod tests {
                 image.set_track_bit(0, track, i, one_sided.get_track_bit(0, track, i));
             }
         }
-        let format = MacFormatDecoder::formatted_type(&image);
+        let format = image.formatted_type();
         assert_eq!(format, FloppyType::Mac400K);
         let (read_data, _) = MacFormatDecoder::decode(&image, format).unwrap();
         assert!(read_data == data);

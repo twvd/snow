@@ -2547,7 +2547,10 @@ impl SnowGui {
                         // The sizes the drive takes
                         ui.menu_button("Insert blank floppy", |ui| {
                             for &format in drive.info.blank_formats {
-                                if ui.button(Self::format_blank_size(format)).clicked() {
+                                if ui
+                                    .button(Self::format_blank_size(&drive.info, format))
+                                    .clicked()
+                                {
                                     self.emu.insert_blank_floppy(bus, slot, format);
                                 }
                             }
@@ -2947,11 +2950,14 @@ impl SnowGui {
         }
     }
 
-    /// Formats the size of a blank disk for a menu. The guest formats a blank 800K disk on one side
-    /// or both.
-    fn format_blank_size(format: FloppyType) -> &'static str {
+    /// Formats the size of a blank disk for the menu of a drive. The guest formats a blank 800K
+    /// disk as 400K or 800K, or as 720K in a SuperDrive.
+    fn format_blank_size(info: &FloppyInfo, format: FloppyType) -> &'static str {
         match format {
             FloppyType::Mac400K => "400K",
+            FloppyType::Mac800K if info.blank_formats.contains(&FloppyType::Mfm144M) => {
+                "400K/720K/800K"
+            }
             FloppyType::Mac800K => "400K/800K",
             FloppyType::Mfm144M => "1.44MB",
             FloppyType::Mfm720K => "720K",
