@@ -704,11 +704,7 @@ impl Esp {
 
         self.dma_xfer = false;
         let data = std::mem::take(&mut self.dataout_buf);
-        // After its data, the target goes on to the status phase
-        let result = self.bus.cmd_run(Some(&data)).map(|outcome| match outcome {
-            CmdOutcome::Busy => CmdOutcome::Busy,
-            _ => CmdOutcome::Status,
-        });
+        let result = self.bus.cmd_run(Some(&data));
         self.target_answered(result);
     }
 
@@ -1202,6 +1198,29 @@ mod tests {
         }
         command(&mut esp, 0x10);
         check_failed_command(&mut esp, image);
+    }
+
+    /// A command whose target asks for data out again once it has the first lot (the Ethernet
+    /// adapter's multiple packet WRITE(6) takes a header, then a packet) gets a second data out phase
+    #[test]
+    fn a_target_can_ask_for_a_second_data_out_phase() {
+        let (mut esp, _) = esp_with_slow_target();
+        select(&mut esp, &[0x0D, 0, 0, 0, 12, 0]);
+        assert_eq!(phase(&mut esp), PHASE_DATA_OUT);
+        assert_eq!(esp.bus.dataout_len, 4);
+
+        for b in 1..=4 {
+            esp.write(REG_FIFO, b).unwrap();
+        }
+        command(&mut esp, 0x10);
+        assert_eq!(phase(&mut esp), PHASE_DATA_OUT);
+        assert_eq!(esp.bus.dataout_len, 8);
+
+        for b in 1..=8 {
+            esp.write(REG_FIFO, b).unwrap();
+        }
+        command(&mut esp, 0x10);
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
     }
 
     #[test]
