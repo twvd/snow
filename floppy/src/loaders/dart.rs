@@ -174,7 +174,7 @@ impl FloppyImageLoader for Dart {
             tags.extend_from_slice(&decompressed[(512 * 40)..((512 * 40) + (12 * 40))]);
         }
 
-        if floppytype == FloppyType::Mfm144M {
+        if floppytype.is_mfm() {
             #[cfg(feature = "fluxfox")]
             {
                 // Hand-off to Fluxfox
