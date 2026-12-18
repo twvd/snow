@@ -87,10 +87,35 @@ impl Dc42Raw {
     }
 }
 
+/// Where the header holds the size of the data, the size of the tags, and the magic word
+const DATA_SIZE_AT: usize = 0x40;
+const TAG_SIZE_AT: usize = 0x44;
+const MAGIC_AT: usize = 0x52;
+/// The size of the header, which the data follows
+const HEADER_SIZE: usize = 0x54;
+
 /// Apple DiskCopy 4.2 image loader
 pub struct Diskcopy42 {}
 
 impl Diskcopy42 {
+    /// Whether `data` is a DiskCopy 4.2 image: it has the magic word, and the sizes in its
+    /// header fit the size of the image, with padding after the tags or not. This is stricter
+    /// than `Autodetect`, for a drive that also takes raw images, whose first sector could
+    /// hold the magic word.
+    pub fn detect(data: &[u8]) -> bool {
+        let size = |at: usize| {
+            data.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        };
+        let (Some(data_size), Some(tag_size)) = (size(DATA_SIZE_AT), size(TAG_SIZE_AT)) else {
+            return false;
+        };
+        data.get(MAGIC_AT..MAGIC_AT + 2) == Some(&[0x01, 0x00])
+            && data_size > 0
+            && data_size % 512 == 0
+            && HEADER_SIZE + data_size + tag_size <= data.len()
+    }
+
     /// Parses a DiskCopy 4.2 image: the data and tags of its sectors. The disk takes the name
     /// the image gives it, or `filename` if it has none.
     pub fn parse(data: &[u8], filename: Option<&str>) -> Result<FloppySectorData> {
@@ -123,5 +148,28 @@ impl Diskcopy42 {
 impl FloppyImageLoader for Diskcopy42 {
     fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         Self::parse(data, filename)?.encode()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_wants_the_sizes_to_fit_the_image() {
+        let mut file = vec![0; HEADER_SIZE + 409600 + 9600];
+        file[DATA_SIZE_AT..DATA_SIZE_AT + 4].copy_from_slice(&409600u32.to_be_bytes());
+        file[TAG_SIZE_AT..TAG_SIZE_AT + 4].copy_from_slice(&9600u32.to_be_bytes());
+        file[MAGIC_AT] = 0x01;
+        assert!(Diskcopy42::detect(&file));
+        // Padding after the tags
+        file.push(0x1A);
+        assert!(Diskcopy42::detect(&file));
+        file.truncate(file.len() - 2);
+        assert!(!Diskcopy42::detect(&file));
+        // A raw image whose first sector has the magic word
+        let mut raw = vec![0; 409600];
+        raw[MAGIC_AT] = 0x01;
+        assert!(!Diskcopy42::detect(&raw));
     }
 }
