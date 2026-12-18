@@ -1,0 +1,279 @@
+//! Floppy disks, and how they go between image files and drives
+//!
+//! A [`FloppyDisk`] is a disk as the emulator holds it: its floppy data, in the form a drive
+//! works on, and what goes with it, such as the image file it came from. A disk has one owner
+//! at a time: the drive it is in, or the [`FloppyManager`] while it moves.
+//!
+//! The [`FloppyManager`] does the file work for the drives: it loads image files into disks,
+//! puts disks in drives, and saves their writes to their files.
+
+use std::path::Path;
+
+use anyhow::{Context, Error, Result, anyhow, bail};
+use log::*;
+use serde::{Deserialize, Serialize};
+use snow_floppy::files::{self, FloppyDataRef, ImageFile};
+use snow_floppy::loaders::{FloppyImageSaver, Moof};
+use snow_floppy::{Floppy, FloppyBitData};
+
+use super::{FloppyFunction, FloppyInfo};
+
+/// A floppy disk: its floppy data `D`, in the form a drive works on, and what goes with it
+#[derive(Serialize, Deserialize)]
+pub struct FloppyDisk<D> {
+    /// The content of the disk
+    pub data: D,
+    /// The image file the disk came from, which its writes go back to. None for a disk that has
+    /// no file, such as a blank disk.
+    #[serde(skip)]
+    pub image: Option<Box<dyn ImageFile>>,
+    /// The name of the disk, for the user
+    pub title: String,
+    /// The drive records nothing on the disk
+    pub write_protected: bool,
+    /// The disk has writes that aren't saved to a file
+    pub dirty: bool,
+    /// The writes of the disk go to its image file, as the drive stops
+    #[serde(skip)]
+    pub writeback: bool,
+}
+
+impl<D> FloppyDisk<D> {
+    /// A disk with no writes, and writeback off
+    pub fn new(
+        data: D,
+        image: Option<Box<dyn ImageFile>>,
+        title: String,
+        write_protected: bool,
+    ) -> Self {
+        Self {
+            data,
+            image,
+            title,
+            write_protected,
+            dirty: false,
+            writeback: false,
+        }
+    }
+
+    /// Writeback can be turned on: the disk has an image file that Snow can save to
+    pub fn can_write_back(&self) -> bool {
+        self.image.as_ref().is_some_and(|image| image.can_save())
+    }
+}
+
+impl FloppyDisk<FloppyBitData> {
+    /// A disk of the bits `data`. It is write-protected if `write_protected` asks for it, or if
+    /// the data says so.
+    pub fn bits(
+        data: FloppyBitData,
+        image: Option<Box<dyn ImageFile>>,
+        write_protected: bool,
+    ) -> Self {
+        let title = data.get_title().to_owned();
+        let write_protected = write_protected || data.get_write_protect();
+        Self::new(data, image, title, write_protected)
+    }
+}
+
+/// A floppy disk in any form, as it moves between the manager and a drive. A drive holds a
+/// disk of its own form.
+pub enum AnyFloppyDisk {
+    /// A disk of bits, for a Mac drive
+    Bits(Box<FloppyDisk<FloppyBitData>>),
+}
+
+impl AnyFloppyDisk {
+    /// The disk, to look at or change what goes with it
+    pub fn as_mut(&mut self) -> FloppyDiskMut<'_> {
+        match self {
+            Self::Bits(disk) => FloppyDiskMut::Bits(disk),
+        }
+    }
+}
+
+/// A floppy disk in any form, lent by the drive that holds it
+pub enum FloppyDiskMut<'a> {
+    /// A disk of bits, in a Mac drive
+    Bits(&'a mut FloppyDisk<FloppyBitData>),
+}
+
+impl FloppyDiskMut<'_> {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Bits(disk) => &disk.title,
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        match self {
+            Self::Bits(disk) => disk.dirty,
+        }
+    }
+
+    pub fn writeback(&self) -> bool {
+        match self {
+            Self::Bits(disk) => disk.writeback,
+        }
+    }
+
+    pub fn can_write_back(&self) -> bool {
+        match self {
+            Self::Bits(disk) => disk.can_write_back(),
+        }
+    }
+
+    /// Turns the writeback of the disk on or off. A disk whose image can't be written back is
+    /// left without writeback, and the result says why.
+    pub fn set_writeback(&mut self, enabled: bool) -> Result<()> {
+        let writeback = match self {
+            Self::Bits(disk) => &mut disk.writeback,
+        };
+        *writeback = false;
+        if !enabled {
+            return Ok(());
+        }
+        if !self.can_write_back() {
+            bail!("Writeback unavailable: image was not loaded from a writeback-capable file");
+        }
+        match self {
+            Self::Bits(disk) => disk.writeback = true,
+        }
+        Ok(())
+    }
+
+    /// The bits of the disk
+    pub fn bit_data(&self) -> &FloppyBitData {
+        match self {
+            Self::Bits(disk) => &disk.data,
+        }
+    }
+
+    /// The image file of the disk, if it has one
+    pub fn image(&self) -> Option<&dyn ImageFile> {
+        match self {
+            Self::Bits(disk) => disk.image.as_deref(),
+        }
+    }
+
+    /// Saves the disk to its image file. Its writes are then saved.
+    pub fn save_to_image(&mut self) -> Result<()> {
+        let (image, data, dirty) = match self {
+            Self::Bits(disk) => (
+                &mut disk.image,
+                FloppyDataRef::Bits(&disk.data),
+                &mut disk.dirty,
+            ),
+        };
+        image
+            .as_mut()
+            .context("The disk has no image file")?
+            .save(data)?;
+        *dirty = false;
+        Ok(())
+    }
+}
+
+/// The form of floppy data a drive works on
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloppyForm {
+    /// The bits of the tracks (`FloppyBitData`), for a drive that reads and writes them one by
+    /// one, such as a Mac drive
+    Bits,
+}
+
+/// What a drive did since it was last asked, which decides when its disk is written back
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FloppyActivity {
+    /// The motor of the drive stopped
+    pub stopped: bool,
+}
+
+/// Does the file work for the floppy drives: loads image files into disks, puts disks in
+/// drives, and writes their writes back to their files
+#[derive(Default)]
+pub struct FloppyManager {}
+
+impl FloppyManager {
+    /// Puts the disk of the image file `path` in a drive, write-protected if `write_protected`
+    /// asks for it
+    pub fn load(
+        &mut self,
+        info: &FloppyInfo,
+        drive: &mut dyn FloppyFunction,
+        path: &Path,
+        write_protected: bool,
+    ) -> Result<()> {
+        let Some(form) = info.form else {
+            // A drive that loads its own files
+            return drive.load(path, write_protected);
+        };
+        let cannot_load = |e: Error| anyhow!("Cannot load image '{}': {:?}", path.display(), e);
+        let (data, image) = files::load(path).map_err(cannot_load)?;
+        let disk = match form {
+            FloppyForm::Bits => {
+                let bits = data.into_bits().map_err(cannot_load)?;
+                AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(
+                    bits,
+                    Some(image),
+                    write_protected,
+                )))
+            }
+        };
+        self.insert(drive, disk)
+    }
+
+    /// Puts a disk in a drive. A disk already there is ejected first.
+    pub fn insert(&mut self, drive: &mut dyn FloppyFunction, disk: AnyFloppyDisk) -> Result<()> {
+        drive.insert(disk).map_err(|(_, e)| e)
+    }
+
+    /// Saves the disk in a drive to a new MOOF image file, `path`
+    pub fn save(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
+        let disk = drive.disk_mut().context("No disk in the drive")?;
+        Moof::save_file(disk.bit_data(), &path.to_string_lossy())
+    }
+
+    /// Writes the disk in a drive back to its image file, if its writeback is on, it has
+    /// writes, and its drive stopped; with `force`, even if the drive didn't stop. Called after
+    /// each batch of instructions, and with `force` at quit.
+    pub fn write_back(&mut self, drive: &mut dyn FloppyFunction, force: bool) -> Result<()> {
+        let stopped = drive.take_activity().stopped;
+        let Some(mut disk) = drive.disk_mut() else {
+            return Ok(());
+        };
+        if !disk.writeback() || !disk.dirty() || !(stopped || force) {
+            return Ok(());
+        }
+        Self::write_back_disk(&mut disk)
+    }
+
+    /// Takes the disk the guest or the user ejected from a drive since the last call. Its
+    /// writes go to its image file first, if its writeback is on. A failed save is in the
+    /// result: the disk is given all the same.
+    pub fn take_ejected(
+        &mut self,
+        drive: &mut dyn FloppyFunction,
+    ) -> Option<(AnyFloppyDisk, Result<()>)> {
+        let mut disk = drive.take_ejected()?;
+        let mut disk_mut = disk.as_mut();
+        let saved = if disk_mut.writeback() && disk_mut.dirty() {
+            Self::write_back_disk(&mut disk_mut)
+        } else {
+            Ok(())
+        };
+        Some((disk, saved))
+    }
+
+    fn write_back_disk(disk: &mut FloppyDiskMut) -> Result<()> {
+        let name = disk
+            .image()
+            .and_then(|image| image.path().file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        disk.save_to_image()
+            .with_context(|| format!("writeback to '{}' failed", name))?;
+        info!("Floppy: writeback saved '{}'", name);
+        Ok(())
+    }
+}

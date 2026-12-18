@@ -433,6 +433,7 @@ pub const INFO: ModelInfo = ModelInfo {
             rpm_control: false,
             // The drive never writes to its image
             writable: false,
+            form: None,
         }),
     )
 };
@@ -1550,9 +1551,8 @@ pub(super) mod tests {
         assert!(drive.status().ejected);
 
         // What only a Mac drive does
-        assert!(drive.save(&file.0).is_err());
-        assert!(drive.set_writeback(true).is_err());
+        assert!(drive.disk_mut().is_none());
         assert!(drive.set_rpm_adjustment(1).is_err());
-        assert!(drive.take_ejected_image().is_none());
+        assert!(drive.take_ejected().is_none());
     }
 }

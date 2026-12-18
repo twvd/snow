@@ -15,10 +15,11 @@ use super::comm::EmulatorEvent;
 use crate::debuggable::{DebuggableProperties, DebuggableProperty};
 #[cfg(feature = "printer")]
 use crate::devices::PrinterConfig;
+use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyManager};
 use crate::devices::{
     Bus, BusKind, BusOps, CdromConfig, Device, DeviceConfig, DeviceModel, DisplayHandle,
-    EthernetFunction, FloppyFunction, FunctionConfig, FunctionInfo, FunctionMut, FunctionStatus,
-    HardDiskConfig, Slot, bus_id, device_configs, models_for, new_ethernet_address,
+    EthernetFunction, FloppyFunction, FloppyInfo, FunctionConfig, FunctionInfo, FunctionMut,
+    FunctionStatus, HardDiskConfig, Slot, bus_id, device_configs, models_for, new_ethernet_address,
 };
 use crate::mac::scsi::disk_image::DiskImage;
 
@@ -326,8 +327,12 @@ impl Emulator {
         path: &Path,
         read_only: bool,
     ) -> Result<()> {
+        if let Ok(result) = self.with_floppy(bus, slot, |floppies, info, drive| {
+            floppies.load(info, drive, path, read_only)
+        }) {
+            return result;
+        }
         match self.device_function(bus, slot)? {
-            FunctionMut::Floppy(floppy) => floppy.load(path, read_only),
             FunctionMut::Cdrom(cdrom) => cdrom.load(path),
             FunctionMut::HardDisk(disk) => disk.load(path),
             _ => bail!("This device takes no media"),
@@ -356,40 +361,76 @@ impl Emulator {
         }
     }
 
+    /// Lends the floppy manager, the floppy drive in a slot and what its model can do, to `f`
+    pub(super) fn with_floppy<R>(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        f: impl FnOnce(&mut FloppyManager, &FloppyInfo, &mut dyn FloppyFunction) -> R,
+    ) -> Result<R> {
+        // The manager is taken out while the drive is borrowed from the machine, which holds it
+        let mut floppies = std::mem::take(&mut self.floppies);
+        let result = self
+            .get_floppy_with_info(bus, slot)
+            .map(|(info, drive)| f(&mut floppies, &info, drive));
+        self.floppies = floppies;
+        result
+    }
+
+    /// The floppy drive in a slot, and what its model can do
+    fn get_floppy_with_info(
+        &mut self,
+        bus: &str,
+        slot: &str,
+    ) -> Result<(FloppyInfo, &mut dyn FloppyFunction)> {
+        let device = self
+            .bus_ops(bus)
+            .context("This machine has no such bus")?
+            .device(slot)
+            .context("There is no device in this slot")?;
+        let FunctionInfo::Floppy(info) = device.info().function else {
+            bail!("This device isn't a floppy drive");
+        };
+        match device.function() {
+            FunctionMut::Floppy(floppy) => Ok((info, floppy)),
+            _ => bail!("This device isn't a floppy drive"),
+        }
+    }
+
     /// Writes the disk of a floppy drive back to the file it came from, if a save is due or
     /// `force` is set, and reports a failed save to the user
     pub(super) fn floppy_write_back(&mut self, bus: &str, slot: &str, force: bool) {
-        if let Ok(floppy) = self.floppy_in(bus, slot)
-            && let Err(e) = floppy.write_back(force)
-        {
+        if let Ok(Err(e)) = self.with_floppy(bus, slot, |floppies, _, drive| {
+            floppies.write_back(drive, force)
+        }) {
             self.user_error(&format!("{}: {:#}", self.slot_label(bus, slot), e));
         }
     }
 
-    /// Runs the writeback saves that are due on every floppy drive. With `force`, saves any
-    /// dirty disk that has writeback armed.
-    pub(super) fn flush_pending_writebacks(&mut self, force: bool) {
+    /// Writes back the disks of the floppy drives whose save is due; with `force`, every disk
+    /// with unsaved writes and writeback on. Then hands the frontend each disk that was ejected
+    /// since the last call, written back first if its writeback is on. Called after each batch
+    /// of instructions, at each status update and, with `force`, at quit.
+    pub(super) fn update_floppies(&mut self, force: bool) -> Result<()> {
         let buses = self.buses.clone();
         for (bus, slot) in floppy_slots(&buses) {
             self.floppy_write_back(&bus.id, &slot.id, force);
-        }
-    }
-
-    /// Sends the frontend the image of each disk that was ejected since the last call
-    pub(super) fn send_ejected_floppies(&mut self) -> Result<()> {
-        // An ejected disk is written back before its image is handed over
-        self.flush_pending_writebacks(false);
-        let buses = self.buses.clone();
-        for (bus, slot) in floppy_slots(&buses) {
-            if let Ok(floppy) = self.floppy_in(&bus.id, &slot.id)
-                && let Some(image) = floppy.take_ejected_image()
-            {
-                self.event_sender.send(EmulatorEvent::FloppyEjected(
-                    bus.id.clone(),
-                    slot.id.clone(),
-                    image,
-                ))?;
+            let Ok(Some((disk, saved))) =
+                self.with_floppy(&bus.id, &slot.id, |floppies, _, drive| {
+                    floppies.take_ejected(drive)
+                })
+            else {
+                continue;
+            };
+            if let Err(e) = saved {
+                self.user_error(&format!("{}: {:#}", self.slot_label(&bus.id, &slot.id), e));
             }
+            let AnyFloppyDisk::Bits(disk) = disk;
+            self.event_sender.send(EmulatorEvent::FloppyEjected(
+                bus.id.clone(),
+                slot.id.clone(),
+                Box::new(disk.data),
+            ))?;
         }
         Ok(())
     }
@@ -405,8 +446,6 @@ impl Emulator {
     }
 
     pub(super) fn eject_media(&mut self, bus: &str, slot: &str) -> Result<()> {
-        // The writes since the last save go with the disk
-        self.floppy_write_back(bus, slot, true);
         match self.device_function(bus, slot)? {
             FunctionMut::Floppy(floppy) => {
                 floppy.eject();

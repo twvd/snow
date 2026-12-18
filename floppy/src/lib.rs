@@ -185,9 +185,6 @@ pub struct FloppyBitData {
     /// Key/value store of metadata
     metadata: FloppyMetadata,
 
-    /// Floppy has been written to and not saved since
-    dirty: bool,
-
     /// Force floppy read-only
     force_wp: bool,
 }
@@ -228,7 +225,6 @@ impl FloppyBitData {
             title: title.to_owned(),
             metadata: FloppyMetadata::from([("title".to_string(), title.to_string())]),
             origtracktype: [Default::default(); FLOPPY_MAX_SIDES],
-            dirty: false,
             force_wp: false,
         }
     }
@@ -287,16 +283,6 @@ impl FloppyBitData {
         self.flux_trackdata[side][track][position]
     }
 
-    /// Check if image was written to
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
-    /// Marks the image as clean. Call after a successful save.
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
-    }
-
     /// Some track holds flux transitions, which Snow can't write or save
     pub fn has_flux_tracks(&self) -> bool {
         self.flux_trackdata
@@ -345,8 +331,6 @@ impl Floppy for FloppyBitData {
 
     fn set_track_bit(&mut self, side: usize, track: usize, position: usize, value: bool) {
         self.push_track_bit(side, track, position, value);
-
-        self.dirty = true;
     }
 
     fn get_track_length(&self, side: usize, track: usize) -> TrackLength {

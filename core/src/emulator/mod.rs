@@ -23,6 +23,7 @@ use crate::cpu_m68k::{
     CpuM68000, CpuM68020, CpuM68030, CpuM68040, FPU_M68040, FPU_M68881, FPU_M68882, FPU_NONE,
 };
 use crate::debuggable::{Debuggable, DebuggableProperties};
+use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDisk, FloppyManager};
 use crate::devices::{
     AppleIIeCardFunction, BusOps, DeviceConfig, DisplayHandle, FunctionConfig, FunctionMut,
     FunctionStatus, RefusedDevice, bus_id, complete_device_configs,
@@ -48,7 +49,7 @@ use crate::renderer::AudioProvider;
 use crate::tickable::{Tickable, Ticks};
 use crate::types::Byte;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use log::*;
 use std::fmt;
 
@@ -472,6 +473,8 @@ pub struct Emulator {
     last_update: Instant,
     /// The Apple IIe Card was in front at the last check
     iie_in_front: bool,
+    /// Does the file work for the floppy drives
+    floppies: FloppyManager,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -643,6 +646,7 @@ impl Emulator {
             run: false,
             last_update: Instant::now(),
             iie_in_front: false,
+            floppies: FloppyManager::default(),
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -770,6 +774,7 @@ impl Emulator {
             run: false,
             last_update: Instant::now(),
             iie_in_front: false,
+            floppies: FloppyManager::default(),
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -843,7 +848,7 @@ impl Emulator {
     /// every 500 ms while the machine runs and after each command. A frontend that calls the
     /// emulator's methods itself calls this after it changed a device.
     pub fn status_update(&mut self) -> Result<()> {
-        self.send_ejected_floppies()?;
+        self.update_floppies(false)?;
         for (id, target) in self
             .config
             .scsi_mut()
@@ -1453,7 +1458,7 @@ impl Tickable for Emulator {
                     }
                     EmulatorCommand::Quit => {
                         info!("Emulator terminating");
-                        self.flush_pending_writebacks(true);
+                        self.update_floppies(true)?;
                         self.video_blank()?;
                         return Ok(0);
                     }
@@ -1463,10 +1468,11 @@ impl Tickable for Emulator {
                         }
                     }
                     EmulatorCommand::InsertFloppyImage(bus, slot, img, wp) => {
-                        let result = self
-                            .floppy_in(&bus, &slot)
-                            .and_then(|floppy| floppy.insert_image(img, wp));
-                        if let Err(e) = result {
+                        let disk = AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(*img, None, wp)));
+                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
+                            floppies.insert(drive, disk)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
                         }
                         self.status_update()?;
@@ -1478,10 +1484,11 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::SetFloppyWriteback(bus, slot, enabled) => {
-                        let result = self
-                            .floppy_in(&bus, &slot)
-                            .and_then(|floppy| floppy.set_writeback(enabled));
-                        if let Err(e) = result {
+                        let result = self.with_floppy(&bus, &slot, |_, _, drive| {
+                            let mut disk = drive.disk_mut().context("No disk in the drive")?;
+                            disk.set_writeback(enabled)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{:#}", e));
                         }
                         self.status_update()?;
@@ -1548,9 +1555,9 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::SaveFloppy(bus, slot, filename) => {
-                        let result = self
-                            .floppy_in(&bus, &slot)
-                            .and_then(|floppy| floppy.save(&filename));
+                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
+                            floppies.save(drive, &filename)
+                        });
                         if let Err(e) = result {
                             self.user_error(&format!(
                                 "Cannot save file '{}': {}",
@@ -1999,9 +2006,9 @@ impl Tickable for Emulator {
                 self.poll_localtalk_bridge();
             }
 
-            // Honour any writeback requests raised during this tick batch
-            // (e.g. by the SWIM controller turning a drive motor off).
-            self.flush_pending_writebacks(false);
+            // Save the disks whose drive stopped in this batch, and take the disks the guest
+            // ejected
+            self.update_floppies(false)?;
 
             let iie_in_front = self.iie_card().is_some_and(|card| card.in_front());
             if iie_in_front != self.iie_in_front {

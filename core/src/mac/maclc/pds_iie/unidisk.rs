@@ -593,6 +593,7 @@ pub const INFO: ModelInfo = ModelInfo {
             guest_ejects: false,
             rpm_control: false,
             writable: true,
+            form: None,
         }),
     )
 };
