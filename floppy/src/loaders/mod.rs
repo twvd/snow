@@ -31,7 +31,7 @@ pub use raw::RawImage;
 pub use twoimg::{TwoImg, TwoImgData};
 pub use woz::{Woz, WozData, WozTrack};
 
-use crate::FloppyImage;
+use crate::FloppyBitData;
 
 use anyhow::Result;
 use strum::IntoEnumIterator;
@@ -50,11 +50,11 @@ pub fn extension_has_saver(ext: &std::ffi::OsStr) -> bool {
         .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
-/// A loader to read a specific format and transform it into a usable FloppyImage
+/// A loader to read a specific format and transform it into a usable FloppyBitData
 pub trait FloppyImageLoader {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage>;
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData>;
 
-    fn load_file(filename: &str) -> Result<FloppyImage> {
+    fn load_file(filename: &str) -> Result<FloppyBitData> {
         Self::load(
             &std::fs::read(filename)?,
             Path::new(filename).file_name().and_then(|s| s.to_str()),
@@ -62,18 +62,18 @@ pub trait FloppyImageLoader {
     }
 }
 
-/// A saver to write a specific format from a FloppyImage
+/// A saver to write a specific format from a FloppyBitData
 /// Not every loader needs to implement a saver
 pub trait FloppyImageSaver {
-    fn write(img: &FloppyImage, w: &mut impl std::io::Write) -> Result<()>;
+    fn write(img: &FloppyBitData, w: &mut impl std::io::Write) -> Result<()>;
 
-    fn save_vec(img: &FloppyImage) -> Result<Vec<u8>> {
+    fn save_vec(img: &FloppyBitData) -> Result<Vec<u8>> {
         let mut v = vec![];
         Self::write(img, &mut v)?;
         Ok(v)
     }
 
-    fn save_file(img: &FloppyImage, filename: &str) -> Result<()> {
+    fn save_file(img: &FloppyBitData, filename: &str) -> Result<()> {
         let mut f = std::fs::File::create(filename)?;
         Self::write(img, &mut f)?;
         Ok(())
@@ -83,7 +83,7 @@ pub trait FloppyImageSaver {
 /// Writes `img` to `w` in its original format. Returns an error if the
 /// image has no recorded source format, or if no FloppyImageSaver is
 /// implemented for that format (see format_has_saver).
-pub fn save_image(img: &FloppyImage, w: &mut impl std::io::Write) -> Result<()> {
+pub fn save_image(img: &FloppyBitData, w: &mut impl std::io::Write) -> Result<()> {
     let fmt = img
         .source_format()
         .ok_or_else(|| anyhow::anyhow!("Image has no recorded source format"))?;

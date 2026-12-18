@@ -684,7 +684,7 @@ impl SwimChip {
 
 #[cfg(test)]
 mod tests {
-    use snow_floppy::{FloppyImage, FloppyType};
+    use snow_floppy::{FloppyBitData, FloppyType};
 
     use super::*;
     use crate::bus::BusMember;
@@ -723,7 +723,7 @@ mod tests {
     fn swim(setup: u8) -> Swim {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[DriveType::SuperDrive]);
         swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
@@ -959,7 +959,7 @@ mod tests {
     fn swim2_enable_without_motoron() {
         let mut swim = Swim::new_swim2(16_000_000).with_drives(&[DriveType::SuperDrive]);
         swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.write(reg(REG_MODE_ONE), MODE_DRIVE1);
@@ -1007,7 +1007,7 @@ mod tests {
         let mut swim2 = Swim::new_swim2(16_000_000).with_drives(&[DriveType::SuperDrive]);
         swim2
             .drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         swim2.reset();
         assert_eq!(swim2.mode, SwimMode::Ism);

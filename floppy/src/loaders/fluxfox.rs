@@ -2,7 +2,7 @@
 //! https://github.com/dbalsom/fluxfox
 
 use super::FloppyImageLoader;
-use crate::{FloppyImage, FloppyType, OriginalTrackType};
+use crate::{FloppyBitData, FloppyType, OriginalTrackType};
 
 use crate::flux::{FluxTicks, NS_PER_TICK};
 use anyhow::{Context, Result, bail};
@@ -22,7 +22,7 @@ impl Fluxfox {
 }
 
 impl FloppyImageLoader for Fluxfox {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
         let image = DiskImage::load(&mut cursor, None, None, None)?;
 
@@ -45,7 +45,7 @@ impl FloppyImageLoader for Fluxfox {
             ),
         };
 
-        let mut img = FloppyImage::new_empty(floppytype, filename.unwrap_or_default());
+        let mut img = FloppyBitData::new_empty(floppytype, filename.unwrap_or_default());
 
         // Fill tracks
         for tch in image.track_ch_iter() {

@@ -591,7 +591,7 @@ pub trait FloppyFunction {
 
     // What only some drives can do, which the FloppyInfo of their ModelInfo says.
     // Refused by default.
-    fn insert_image(&mut self, image: Box<FloppyImage>, read_only: bool) -> Result<()>;
+    fn insert_image(&mut self, image: Box<FloppyBitData>, read_only: bool) -> Result<()>;
     fn save(&mut self, path: &Path) -> Result<()>;
     fn set_writeback(&mut self, enabled: bool) -> Result<()>;
     fn set_rpm_adjustment(&mut self, rpm: i32) -> Result<()>;
@@ -600,7 +600,7 @@ pub trait FloppyFunction {
     // Writes the disk back to the file it came from, if write-back is on and a save is due
     fn write_back(&mut self, force: bool) -> Result<()>;
     // Takes the image of the last disk ejected, which the frontend can put back or save
-    fn take_ejected_image(&mut self) -> Option<Box<FloppyImage>>;
+    fn take_ejected_image(&mut self) -> Option<Box<FloppyBitData>>;
     // Seeds the random bits of the drive, for runs that must repeat. None: random again.
     fn seed_weak_bits(&mut self, seed: Option<u64>);
 }

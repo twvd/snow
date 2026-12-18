@@ -6,7 +6,7 @@ use super::FloppyImageLoader;
 #[cfg(feature = "fluxfox")]
 use super::fluxfox::Fluxfox;
 use crate::macformat::MacFormatEncoder;
-use crate::{FloppyImage, FloppyType};
+use crate::{FloppyBitData, FloppyType};
 
 use anyhow::{Result, bail};
 use binrw::io::Cursor;
@@ -94,7 +94,7 @@ impl Dc42Raw {
 pub struct Diskcopy42 {}
 
 impl FloppyImageLoader for Diskcopy42 {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
         let raw = Dc42Raw::read(&mut cursor)?;
         let title = if raw.name.is_empty() {

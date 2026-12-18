@@ -1543,11 +1543,11 @@ mod tests {
     #[test]
     fn a_floppy_is_loaded_and_ejected_by_slot() {
         use snow_floppy::loaders::{FloppyImageSaver, Moof};
-        use snow_floppy::{Floppy, FloppyImage, FloppyType};
+        use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 
         let dir = TestDir::new("floppy");
         let path = dir.0.join("disk.moof");
-        let blank = FloppyImage::new(FloppyType::Mac800K, "disk");
+        let blank = FloppyBitData::new(FloppyType::Mac800K, "disk");
         Moof::save_file(&blank, &path.to_string_lossy()).unwrap();
         let mut emu = plus();
         assert_eq!(emu.slot_label(bus_id::SWIM, "1"), "Floppy #1");

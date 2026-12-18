@@ -34,7 +34,7 @@ use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::SerialBridgeConfig;
 use snow_core::tickable::Ticks;
 use snow_floppy::loaders::{FloppyImageLoader, FloppyImageSaver, ImageType};
-use snow_floppy::{Floppy, FloppyImage, FloppyType, OriginalTrackType};
+use snow_floppy::{Floppy, FloppyBitData, FloppyType, OriginalTrackType};
 
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::egui;
@@ -88,7 +88,7 @@ enum FloppyDialogTarget {
     /// by the ids of its bus and of its slot.
     Drive(String, String),
     /// Save this image to a file (invalid on load)
-    Image(Box<FloppyImage>),
+    Image(Box<FloppyBitData>),
 }
 
 /// In-flight question awaiting an answer from [`ConfirmDialog`]. Each
@@ -244,7 +244,7 @@ pub struct SnowGui {
     /// controller button pressed goes there
     joy_capture: Option<(JoyInput, usize)>,
     floppy_dialog_last: Option<DirectoryEntry>,
-    floppy_dialog_last_image: Option<FloppyImage>,
+    floppy_dialog_last_image: Option<FloppyBitData>,
     floppy_dialog_last_type: Option<ImageType>,
     floppy_dialog_target: FloppyDialogTarget,
     /// The "Mount write-protected" menu option: floppy images are mounted

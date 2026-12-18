@@ -7,7 +7,7 @@ use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 use serde::{Deserialize, Serialize};
 use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
-use snow_floppy::{Floppy, FloppyImage, FloppyType};
+use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 use strum::Display;
 
 use super::device::SwimBusDevice;
@@ -359,7 +359,7 @@ pub(crate) struct FloppyDrive {
     pub(super) stream: FloppyStream,
 
     /// Copy of last ejected floppy image
-    floppy_ejected: Option<Box<FloppyImage>>,
+    floppy_ejected: Option<Box<FloppyBitData>>,
 
     /// True if disk was switched without eject
     switched: bool,
@@ -639,7 +639,7 @@ impl FloppyDrive {
 
     /// Inserts a disk into the disk drive. A disk already there is ejected first, so that its
     /// writes reach its file as at any eject.
-    pub(super) fn disk_insert(&mut self, image: FloppyImage) -> Result<()> {
+    pub(super) fn disk_insert(&mut self, image: FloppyBitData) -> Result<()> {
         if self.has_disk() {
             self.eject();
         }
@@ -798,7 +798,7 @@ impl FloppyDrive {
 }
 
 /// Writes a disk image to a file, in the format it was loaded from
-fn write_image(path: &Path, image: &FloppyImage) -> Result<()> {
+fn write_image(path: &Path, image: &FloppyBitData) -> Result<()> {
     crate::util::atomic_write(path, |f| snow_floppy::loaders::save_image(image, f))
 }
 
@@ -864,7 +864,7 @@ impl FloppyFunction for FloppyDrive {
         self.pending_writeback = false;
     }
 
-    fn insert_image(&mut self, mut image: Box<FloppyImage>, read_only: bool) -> Result<()> {
+    fn insert_image(&mut self, mut image: Box<FloppyBitData>, read_only: bool) -> Result<()> {
         if read_only {
             image.set_force_wp();
         }
@@ -897,7 +897,7 @@ impl FloppyFunction for FloppyDrive {
         ejected.and(inserted)
     }
 
-    fn take_ejected_image(&mut self) -> Option<Box<FloppyImage>> {
+    fn take_ejected_image(&mut self) -> Option<Box<FloppyBitData>> {
         self.floppy_ejected.take()
     }
 
@@ -1042,7 +1042,7 @@ mod tests {
     fn disk_double_tacho_outer() {
         let mut drv = drive(0, DriveType::GCR800K);
         drv.stream
-            .set_floppy(Some(FloppyImage::new(FloppyType::Mac800K, "")));
+            .set_floppy(Some(FloppyBitData::new(FloppyType::Mac800K, "")));
         drv.motor = true;
         drv.stream.track = 0;
 
@@ -1064,7 +1064,7 @@ mod tests {
     fn disk_double_tacho_inner() {
         let mut drv = drive(0, DriveType::GCR800K);
         drv.stream
-            .set_floppy(Some(FloppyImage::new(FloppyType::Mac800K, "")));
+            .set_floppy(Some(FloppyBitData::new(FloppyType::Mac800K, "")));
         drv.motor = true;
         drv.stream.track = 79;
 
@@ -1086,7 +1086,7 @@ mod tests {
     #[test]
     fn insert_spins_up() {
         let mut drv = drive(0, DriveType::GCR800K);
-        drv.disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+        drv.disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         // MOTORON, then let it spin up
         drv.write_drive_reg(0b0100);
@@ -1095,7 +1095,7 @@ mod tests {
 
         // The motor stays on across an eject: the next disk spins up
         drv.eject();
-        drv.disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+        drv.disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         assert!(drv.not_ready > drv.cycles);
     }
@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn eject_arms_writeback_of_unsaved_writes() {
         let mut drv = drive(0, DriveType::GCR800K);
-        drv.disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+        drv.disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         drv.image_path = Some(PathBuf::from("disk.img"));
         drv.writeback_enabled = true;
@@ -1112,7 +1112,7 @@ mod tests {
         drv.eject();
         assert!(drv.eject_writeback.is_none());
 
-        drv.disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+        drv.disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         drv.image_path = Some(PathBuf::from("disk.img"));
         drv.writeback_enabled = true;
@@ -1137,7 +1137,7 @@ mod tests {
         fn moof(&self) -> PathBuf {
             let path = self.0.join("disk.moof");
             Moof::save_file(
-                &FloppyImage::new(FloppyType::Mac800K, "disk"),
+                &FloppyBitData::new(FloppyType::Mac800K, "disk"),
                 &path.to_string_lossy(),
             )
             .unwrap();
@@ -1197,7 +1197,7 @@ mod tests {
     #[test]
     fn eject_hands_over_the_image_once() {
         let mut drv = drive(0, DriveType::GCR800K);
-        let image = Box::new(FloppyImage::new(FloppyType::Mac800K, "blank"));
+        let image = Box::new(FloppyBitData::new(FloppyType::Mac800K, "blank"));
         drv.insert_image(image, false).unwrap();
         assert_eq!(drv.status().title, "blank");
         assert!(drv.take_ejected_image().is_none());
@@ -1213,7 +1213,7 @@ mod tests {
     #[test]
     fn insert_image_has_no_file_to_write_back_to() {
         let mut drv = drive(0, DriveType::GCR800K);
-        let image = Box::new(FloppyImage::new(FloppyType::Mac800K, ""));
+        let image = Box::new(FloppyBitData::new(FloppyType::Mac800K, ""));
         drv.insert_image(image, true).unwrap();
         assert!(drv.stream.floppy().unwrap().get_write_protect());
         assert!(!drv.status().writeback_supported);
@@ -1259,7 +1259,7 @@ mod tests {
         ] {
             for protected in [false, true] {
                 let mut drv = drive(0, drive_type);
-                let image = Box::new(FloppyImage::new(FloppyType::Mac400K, ""));
+                let image = Box::new(FloppyBitData::new(FloppyType::Mac400K, ""));
                 drv.insert_image(image, protected).unwrap();
                 assert_eq!(drv.read_sense(DriveReg::WRTPRT as u8), !protected);
                 let bit = flip_bit(&mut drv);
@@ -1274,7 +1274,7 @@ mod tests {
     fn save_writes_an_image_file() {
         let dir = TestDir::new("save");
         let mut drv = drive(0, DriveType::GCR800K);
-        let image = Box::new(FloppyImage::new(FloppyType::Mac800K, ""));
+        let image = Box::new(FloppyBitData::new(FloppyType::Mac800K, ""));
         drv.insert_image(image, false).unwrap();
         let bit = flip_bit(&mut drv);
 
@@ -1350,7 +1350,7 @@ mod tests {
         drv.set_writeback(true).unwrap();
         let bit = flip_bit(&mut drv);
 
-        let image = Box::new(FloppyImage::new(FloppyType::Mac800K, "other"));
+        let image = Box::new(FloppyBitData::new(FloppyType::Mac800K, "other"));
         drv.insert_image(image, false).unwrap();
         drv.write_back(false).unwrap();
         assert_eq!(file_bit(&path), bit);

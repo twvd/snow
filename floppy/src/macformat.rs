@@ -1,11 +1,11 @@
 use anyhow::{Result, bail};
 
-use crate::{Floppy, FloppyImage, FloppyType, OriginalTrackType};
+use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType};
 
 pub struct MacFormatEncoder<'a> {
     data: &'a [u8],
     tags: Option<&'a [u8]>,
-    image: FloppyImage,
+    image: FloppyBitData,
 
     enc_track: usize,
     enc_side: usize,
@@ -221,7 +221,7 @@ impl<'a> MacFormatEncoder<'a> {
         data: &'a [u8],
         tags: Option<&'a [u8]>,
         name: &str,
-    ) -> Result<FloppyImage> {
+    ) -> Result<FloppyBitData> {
         let mut encoder = Self::new(format, data, tags, name)?;
         encoder.run()?;
         Ok(encoder.image)
@@ -289,7 +289,7 @@ impl<'a> MacFormatEncoder<'a> {
         Ok(Self {
             data,
             tags,
-            image: FloppyImage::new_empty(format, title),
+            image: FloppyBitData::new_empty(format, title),
             enc_track: 0,
             enc_side: 0,
         })

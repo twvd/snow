@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use snow_floppy::flux::FluxTicks;
-use snow_floppy::{Floppy, FloppyImage, TrackLength, TrackType};
+use snow_floppy::{Floppy, FloppyBitData, TrackLength, TrackType};
 
 use super::WeakBitRng;
 use crate::mac::maclc::pds_iie::disk::{CELLS, DskImage};
@@ -15,7 +15,7 @@ use crate::tickable::Ticks;
 #[derive(Serialize, Deserialize)]
 enum Disk {
     /// The disk in a Mac drive, if it has one
-    Mac(Option<FloppyImage>),
+    Mac(Option<FloppyBitData>),
     /// The disk in a 5.25" drive of an Apple IIe Card, if it has one. It isn't in save
     /// states: the frontend inserts it again.
     Apple525 {
@@ -105,7 +105,7 @@ impl FloppyStream {
     }
 
     /// Gets the disk of a Mac drive, if it has one
-    pub(super) fn floppy(&self) -> Option<&FloppyImage> {
+    pub(super) fn floppy(&self) -> Option<&FloppyBitData> {
         match &self.disk {
             Disk::Mac(floppy) => floppy.as_ref(),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
@@ -113,7 +113,7 @@ impl FloppyStream {
     }
 
     /// Gets the disk of a Mac drive, if it has one, to change it
-    pub(super) fn floppy_mut(&mut self) -> Option<&mut FloppyImage> {
+    pub(super) fn floppy_mut(&mut self) -> Option<&mut FloppyBitData> {
         match &mut self.disk {
             Disk::Mac(floppy) => floppy.as_mut(),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
@@ -121,7 +121,7 @@ impl FloppyStream {
     }
 
     /// Puts a disk in a Mac drive, or takes it out with `None`. Returns the disk it held.
-    pub(super) fn set_floppy(&mut self, floppy: Option<FloppyImage>) -> Option<FloppyImage> {
+    pub(super) fn set_floppy(&mut self, floppy: Option<FloppyBitData>) -> Option<FloppyBitData> {
         match &mut self.disk {
             Disk::Mac(held) => std::mem::replace(held, floppy),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),

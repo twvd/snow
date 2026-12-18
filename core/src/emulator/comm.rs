@@ -1,7 +1,7 @@
 //! Communication between emulator and frontend
 
 use serde::{Deserialize, Serialize};
-use snow_floppy::FloppyImage;
+use snow_floppy::FloppyBitData;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +48,7 @@ pub enum EmulatorCommand {
     /// Inserts a floppy image, passing the image as boxed object.
     /// Parameters: bus id, slot id, image, write-protect
     #[serde(skip)]
-    InsertFloppyImage(String, String, Box<FloppyImage>, bool),
+    InsertFloppyImage(String, String, Box<FloppyBitData>, bool),
     /// Saves the disk of the floppy drive in a slot to this file
     SaveFloppy(String, String, PathBuf),
     /// Toggle automatic writeback for a floppy drive.
@@ -214,7 +214,7 @@ pub enum EmulatorEvent {
     Status(Box<EmulatorStatus>),
     UserMessage(UserMessageType, String),
     /// The guest or the user ejected the disk of the floppy drive in a slot: its image
-    FloppyEjected(String, String, Box<FloppyImage>),
+    FloppyEjected(String, String, Box<FloppyBitData>),
     /// The buses of the machine, their slots and the devices in them. Sent when the machine is
     /// made, and again when a device is added, removed or gets another Config. The statuses
     /// received before it are those of the list before it.
