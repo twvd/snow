@@ -352,7 +352,6 @@ pub(crate) struct FloppyDrive {
     drive_type: DriveType,
     cycles: Ticks,
 
-    pub(super) floppy_inserted: bool,
     stepdir: HeadStepDirection,
     motor: bool,
 
@@ -417,7 +416,6 @@ impl FloppyDrive {
             base_frequency: 0,
             drive_type,
             cycles: 0,
-            floppy_inserted: false,
             floppy_ejected: None,
             stepdir: HeadStepDirection::Up,
             stream: FloppyStream::new(drive_type.is_doublesided()),
@@ -444,7 +442,12 @@ impl FloppyDrive {
     /// motor is turned on if a disk is in the drive" (400K drive spec 699-0285-A, 3.2.7). The
     /// specs of the 800K drive and of the SuperDrive don't say: every drive follows the 400K.
     pub(super) fn is_running(&self) -> bool {
-        self.floppy_inserted && self.motor
+        self.has_disk() && self.motor
+    }
+
+    /// A disk is in the drive
+    pub(super) fn has_disk(&self) -> bool {
+        self.stream.floppy().is_some()
     }
 
     /// Returns true if disk is at index (MFM only)
@@ -466,14 +469,16 @@ impl FloppyDrive {
         let reg = DriveReg::from_u8(regraw).unwrap_or(DriveReg::UNKNOWN);
 
         let result = match reg {
-            DriveReg::CISTN => !self.floppy_inserted,
+            DriveReg::CISTN => !self.has_disk(),
             DriveReg::DIRTN => self.stepdir == HeadStepDirection::Down,
             DriveReg::SIDES => self.drive_type.is_doublesided(),
-            DriveReg::MOTORON => !(self.motor && self.floppy_inserted),
+            DriveReg::MOTORON => !(self.motor && self.has_disk()),
             DriveReg::PRESENTHD => {
                 if self.drive_type == DriveType::SuperDrive {
-                    !(self.stream.floppy().get_type() == FloppyType::Mfm144M
-                        && self.floppy_inserted)
+                    !self
+                        .stream
+                        .floppy()
+                        .is_some_and(|floppy| floppy.get_type() == FloppyType::Mfm144M)
                 } else {
                     self.drive_type.io_present()
                 }
@@ -481,7 +486,7 @@ impl FloppyDrive {
             DriveReg::INSTALLED => false,
             DriveReg::READY if !self.motor => self.drive_type.io_ready(),
             // Ready needs "a diskette is in the drive" (800K drive ERS 669-0452-A, 3.2.4.12)
-            DriveReg::READY if !self.floppy_inserted => true,
+            DriveReg::READY if !self.has_disk() => true,
             DriveReg::READY => !(self.not_ready < self.cycles),
             DriveReg::TKO => self.stream.track != 0,
             DriveReg::STEP => !self.motor || self.stepping < self.cycles,
@@ -494,7 +499,7 @@ impl FloppyDrive {
             DriveReg::SUPERDRIVE => self.drive_type.io_superdrive(),
             // Low "when a write-protected disk is in the drive, or when no disk is in the
             // drive" (400K drive spec 699-0285-A, 3.2.2; 800K drive ERS 669-0452-A, 3.2.4.9)
-            DriveReg::WRTPRT => self.floppy_inserted && !self.stream.write_protected,
+            DriveReg::WRTPRT => self.has_disk() && !self.stream.write_protected,
             DriveReg::SWITCHED => self.switched,
             _ => {
                 warn!(
@@ -591,7 +596,7 @@ impl FloppyDrive {
                 self.motor = false;
                 if self.writeback_enabled
                     && self.image_path.is_some()
-                    && self.stream.floppy().is_dirty()
+                    && self.stream.floppy().is_some_and(|floppy| floppy.is_dirty())
                 {
                     self.pending_writeback = true;
                 }
@@ -604,7 +609,7 @@ impl FloppyDrive {
                 // instead needs LSTRB held for 750 ms and drops the eject
                 // when disabled (400K drive spec 699-0285-A, 3.2.8): not
                 // modelled, the Mac 128K and 512K hold it for 0.75 s anyway.
-                if self.floppy_inserted {
+                if self.has_disk() {
                     self.eject();
                 }
             }
@@ -645,8 +650,7 @@ impl FloppyDrive {
         // 3.2.5). The specs of the 400K drive and of the SuperDrive don't say so. Every drive
         // gets the rule all the same: a write to a write-protected disk would reach its file.
         self.stream.write_protected = image.get_write_protect();
-        *self.stream.floppy_mut() = image;
-        self.floppy_inserted = true;
+        self.stream.set_floppy(Some(image));
         self.switched = true;
         self.stream.track_position = 0;
         if self.motor {
@@ -707,17 +711,14 @@ impl FloppyDrive {
     }
 
     pub(super) fn update_ticks_per_bit(&mut self) {
-        self.stream.ticks_per_bit = if self.get_track_rpm() == 0 || !self.floppy_inserted {
-            Ticks::MAX
-        } else {
-            ((self.base_frequency * 60)
-                / self.get_track_rpm()
-                / self
-                    .stream
-                    .floppy()
-                    .get_type()
-                    .get_approx_track_length(self.stream.track) as u64)
-                + 1
+        self.stream.ticks_per_bit = match self.stream.floppy() {
+            Some(floppy) if self.get_track_rpm() != 0 => {
+                ((self.base_frequency * 60)
+                    / self.get_track_rpm()
+                    / floppy.get_type().get_approx_track_length(self.stream.track) as u64)
+                    + 1
+            }
+            _ => Ticks::MAX,
         }
     }
 
@@ -739,7 +740,7 @@ impl FloppyDrive {
     /// Gets the physical disk bit currently under a head
     fn get_head_bit(&self, head: usize) -> bool {
         // No disk, no flux transitions: the line stays at one level
-        if !self.floppy_inserted {
+        if !self.has_disk() {
             return true;
         }
         // Garbage if drive is not yet ready
@@ -773,10 +774,10 @@ impl FloppyDrive {
     /// Saves the disk in the drive to the file it came from, if writeback is
     /// armed and a save is due. Clears the dirty flag on success.
     fn write_back_inserted(&mut self, force: bool) -> Result<()> {
-        if !self.writeback_enabled
-            || !(force || self.pending_writeback)
-            || !self.stream.floppy().is_dirty()
-        {
+        let Some(floppy) = self.stream.floppy_mut() else {
+            return Ok(());
+        };
+        if !self.writeback_enabled || !(force || self.pending_writeback) || !floppy.is_dirty() {
             return Ok(());
         }
         let Some(path) = self.image_path.clone() else {
@@ -785,9 +786,8 @@ impl FloppyDrive {
         self.pending_writeback = false;
 
         let name = file_name(&path);
-        write_image(&path, self.stream.floppy())
-            .with_context(|| format!("writeback to '{}' failed", name))?;
-        self.stream.floppy_mut().clear_dirty();
+        write_image(&path, floppy).with_context(|| format!("writeback to '{}' failed", name))?;
+        floppy.clear_dirty();
         info!("Floppy #{}: writeback auto-saved '{}'", self.idx + 1, name);
         Ok(())
     }
@@ -809,11 +809,17 @@ fn file_name(path: &Path) -> String {
 impl FloppyFunction for FloppyDrive {
     fn status(&self) -> FloppyStatus {
         FloppyStatus {
-            title: self.stream.floppy().get_title().to_owned(),
-            ejected: !self.floppy_inserted,
-            dirty: self.stream.floppy().is_dirty(),
+            title: self
+                .stream
+                .floppy()
+                .map_or_else(String::new, |floppy| floppy.get_title().to_owned()),
+            ejected: !self.has_disk(),
+            dirty: self.stream.floppy().is_some_and(|floppy| floppy.is_dirty()),
             writeback_supported: self.image_path.is_some()
-                && self.stream.floppy().supports_writeback(),
+                && self
+                    .stream
+                    .floppy()
+                    .is_some_and(|floppy| floppy.supports_writeback()),
             writeback_enabled: self.writeback_enabled,
         }
     }
@@ -833,20 +839,22 @@ impl FloppyFunction for FloppyDrive {
     }
 
     fn eject(&mut self) {
+        let Some(floppy) = self.stream.set_floppy(None) else {
+            return;
+        };
         info!("Drive {}: disk ejected", self.idx);
         self.switched = true;
-        self.floppy_inserted = false;
         self.mfm = self.drive_type.io_mfm();
-
-        self.floppy_ejected = Some(Box::new(self.stream.floppy().clone()));
 
         // The writes since the last save must not be lost with the disk,
         // whoever ejects it
-        self.eject_writeback = if self.writeback_enabled && self.stream.floppy().is_dirty() {
+        self.eject_writeback = if self.writeback_enabled && floppy.is_dirty() {
             self.image_path.clone()
         } else {
             None
         };
+        // The disk itself, not a copy: the drive holds nothing now
+        self.floppy_ejected = Some(Box::new(floppy));
         self.image_path = None;
         self.writeback_enabled = false;
         self.pending_writeback = false;
@@ -860,11 +868,18 @@ impl FloppyFunction for FloppyDrive {
     }
 
     fn save(&mut self, path: &Path) -> Result<()> {
-        Moof::save_file(self.stream.floppy(), &path.to_string_lossy())
+        let floppy = self.stream.floppy().context("No disk in the drive")?;
+        Moof::save_file(floppy, &path.to_string_lossy())
     }
 
     fn set_writeback(&mut self, enabled: bool) -> Result<()> {
-        if enabled && (self.image_path.is_none() || !self.stream.floppy().supports_writeback()) {
+        if enabled
+            && (self.image_path.is_none()
+                || !self
+                    .stream
+                    .floppy()
+                    .is_some_and(|floppy| floppy.supports_writeback()))
+        {
             bail!("Writeback unavailable: image was not loaded from a writeback-capable file");
         }
         self.writeback_enabled = enabled;
@@ -920,7 +935,7 @@ impl DeviceOps for FloppyDrive {
 
         vec![
             dbgprop_enum!("Type", self.drive_type),
-            dbgprop_bool!("Disk inserted", self.floppy_inserted),
+            dbgprop_bool!("Disk inserted", self.has_disk()),
             dbgprop_bool!("Disk switched", self.switched),
             dbgprop_bool!("MFM mode", self.mfm),
             dbgprop_bool!("Motor on", self.motor),
@@ -1022,7 +1037,8 @@ mod tests {
     #[test]
     fn disk_double_tacho_outer() {
         let mut drv = drive(0, DriveType::GCR800K);
-        drv.floppy_inserted = true;
+        drv.stream
+            .set_floppy(Some(FloppyImage::new(FloppyType::Mac800K, "")));
         drv.motor = true;
         drv.stream.track = 0;
 
@@ -1043,7 +1059,8 @@ mod tests {
     #[test]
     fn disk_double_tacho_inner() {
         let mut drv = drive(0, DriveType::GCR800K);
-        drv.floppy_inserted = true;
+        drv.stream
+            .set_floppy(Some(FloppyImage::new(FloppyType::Mac800K, "")));
         drv.motor = true;
         drv.stream.track = 79;
 
@@ -1139,7 +1156,7 @@ mod tests {
     /// Writes the bit under the head of a drive that was just made, changing its value, and
     /// returns the new value. A blank disk is filled with noise.
     fn flip_bit(drv: &mut FloppyDrive) -> bool {
-        let bit = !drv.stream.floppy().get_track_bit(0, 4, 0);
+        let bit = !drv.stream.floppy().unwrap().get_track_bit(0, 4, 0);
         drv.stream.write_bit(0, bit);
         bit
     }
@@ -1158,10 +1175,10 @@ mod tests {
         assert!(!status.dirty);
         assert!(status.writeback_supported);
         assert!(!status.writeback_enabled);
-        assert!(!drv.stream.floppy().get_write_protect());
+        assert!(!drv.stream.floppy().unwrap().get_write_protect());
 
         drv.load(&dir.moof(), true).unwrap();
-        assert!(drv.stream.floppy().get_write_protect());
+        assert!(drv.stream.floppy().unwrap().get_write_protect());
     }
 
     #[test]
@@ -1183,6 +1200,8 @@ mod tests {
 
         drv.eject();
         assert!(drv.status().ejected);
+        // The drive keeps nothing of the disk it handed over
+        assert!(drv.stream.floppy().is_none());
         assert_eq!(drv.take_ejected_image().unwrap().get_title(), "blank");
         assert!(drv.take_ejected_image().is_none());
     }
@@ -1192,7 +1211,7 @@ mod tests {
         let mut drv = drive(0, DriveType::GCR800K);
         let image = Box::new(FloppyImage::new(FloppyType::Mac800K, ""));
         drv.insert_image(image, true).unwrap();
-        assert!(drv.stream.floppy().get_write_protect());
+        assert!(drv.stream.floppy().unwrap().get_write_protect());
         assert!(!drv.status().writeback_supported);
         assert!(drv.set_writeback(true).is_err());
         assert!(!drv.status().writeback_enabled);
@@ -1240,7 +1259,7 @@ mod tests {
                 drv.insert_image(image, protected).unwrap();
                 assert_eq!(drv.read_sense(DriveReg::WRTPRT as u8), !protected);
                 let bit = flip_bit(&mut drv);
-                let recorded = drv.stream.floppy().get_track_bit(0, 4, 0) == bit;
+                let recorded = drv.stream.floppy().unwrap().get_track_bit(0, 4, 0) == bit;
                 assert_eq!(recorded, !protected, "{:?}", drive_type);
                 assert_eq!(drv.status().dirty, !protected, "{:?}", drive_type);
             }
