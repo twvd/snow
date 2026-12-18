@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::*;
@@ -6,7 +6,8 @@ use num::clamp;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 use serde::{Deserialize, Serialize};
-use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
+use snow_floppy::files::{FloppyDataRef, ImageFile};
+use snow_floppy::loaders::{FloppyImageSaver, Moof};
 use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 use strum::Display;
 
@@ -380,13 +381,12 @@ pub(crate) struct FloppyDrive {
     /// RPM adjustment for PWM-controlled drives
     rpm_adjustment: i32,
 
-    /// Source file path of the currently inserted image, if it was loaded
-    /// from a writeback-capable file. Cleared on eject.
+    /// The image file the disk in the drive came from, if it was loaded from one. Cleared on
+    /// eject.
     #[serde(skip)]
-    image_path: Option<PathBuf>,
+    image_file: Option<Box<dyn ImageFile>>,
 
-    /// Per-drive writeback opt-in. Only meaningful when [`Self::image_path`]
-    /// is set and `floppy.supports_writeback()`.
+    /// Per-drive writeback opt-in. Only meaningful when the image file can be saved.
     #[serde(skip)]
     writeback_enabled: bool,
 
@@ -395,10 +395,10 @@ pub(crate) struct FloppyDrive {
     #[serde(skip)]
     pending_writeback: bool,
 
-    /// Path to save [`Self::floppy_ejected`] to: set when a disk with unsaved
+    /// The image file to save [`Self::floppy_ejected`] to: set when a disk with unsaved
     /// writes and writeback armed is ejected
     #[serde(skip)]
-    eject_writeback: Option<PathBuf>,
+    eject_writeback: Option<Box<dyn ImageFile>>,
 }
 
 impl FloppyDrive {
@@ -431,7 +431,7 @@ impl FloppyDrive {
             pwm_dutycycle: 0,
             rpm_adjustment: 0,
 
-            image_path: None,
+            image_file: None,
             writeback_enabled: false,
             pending_writeback: false,
             eject_writeback: None,
@@ -595,7 +595,7 @@ impl FloppyDrive {
             DriveWriteReg::MOTOROFF => {
                 self.motor = false;
                 if self.writeback_enabled
-                    && self.image_path.is_some()
+                    && self.image_file.is_some()
                     && self.stream.floppy().is_some_and(|floppy| floppy.is_dirty())
                 {
                     self.pending_writeback = true;
@@ -757,15 +757,15 @@ impl FloppyDrive {
     /// Saves the disk that was ejected with unsaved writes to the file it
     /// came from, if the eject armed it
     fn write_back_ejected(&mut self) -> Result<()> {
-        let Some(path) = self.eject_writeback.take() else {
+        let Some(mut file) = self.eject_writeback.take() else {
             return Ok(());
         };
         let Some(image) = self.floppy_ejected.as_deref() else {
             return Ok(());
         };
 
-        let name = file_name(&path);
-        write_image(&path, image)
+        let name = file_name(file.path());
+        file.save(FloppyDataRef::Bits(image))
             .with_context(|| format!("writeback of ejected disk to '{}' failed", name))?;
         info!(
             "Floppy #{}: writeback saved ejected disk '{}'",
@@ -784,22 +784,18 @@ impl FloppyDrive {
         if !self.writeback_enabled || !(force || self.pending_writeback) || !floppy.is_dirty() {
             return Ok(());
         }
-        let Some(path) = self.image_path.clone() else {
+        let Some(file) = self.image_file.as_mut() else {
             return Ok(());
         };
         self.pending_writeback = false;
 
-        let name = file_name(&path);
-        write_image(&path, floppy).with_context(|| format!("writeback to '{}' failed", name))?;
+        let name = file_name(file.path());
+        file.save(FloppyDataRef::Bits(floppy))
+            .with_context(|| format!("writeback to '{}' failed", name))?;
         floppy.clear_dirty();
         info!("Floppy #{}: writeback auto-saved '{}'", self.idx + 1, name);
         Ok(())
     }
-}
-
-/// Writes a disk image to a file, in the format it was loaded from
-fn write_image(path: &Path, image: &FloppyBitData) -> Result<()> {
-    crate::util::atomic_write(path, |f| snow_floppy::loaders::save_image(image, f))
 }
 
 /// The name of an image file, for messages
@@ -819,24 +815,20 @@ impl FloppyFunction for FloppyDrive {
                 .map_or_else(String::new, |floppy| floppy.get_title().to_owned()),
             ejected: !self.has_disk(),
             dirty: self.stream.floppy().is_some_and(|floppy| floppy.is_dirty()),
-            writeback_supported: self.image_path.is_some()
-                && self
-                    .stream
-                    .floppy()
-                    .is_some_and(|floppy| floppy.supports_writeback()),
+            writeback_supported: self.image_file.as_ref().is_some_and(|file| file.can_save()),
             writeback_enabled: self.writeback_enabled,
         }
     }
 
     fn load(&mut self, path: &Path, read_only: bool) -> Result<()> {
-        let mut image = Autodetect::load_file(&path.to_string_lossy())
-            .map_err(|e| anyhow!("Cannot load image '{}': {:?}", path.display(), e))?;
+        let cannot_load = |e| anyhow!("Cannot load image '{}': {:?}", path.display(), e);
+        let (data, file) = snow_floppy::files::load(path).map_err(cannot_load)?;
+        let mut image = data.into_bits().map_err(cannot_load)?;
         if read_only {
             image.set_force_wp();
         }
-        let writeback_path = image.supports_writeback().then(|| path.to_path_buf());
         self.disk_insert(image)?;
-        self.image_path = writeback_path;
+        self.image_file = Some(file);
         self.writeback_enabled = false;
         self.pending_writeback = false;
         Ok(())
@@ -852,14 +844,10 @@ impl FloppyFunction for FloppyDrive {
 
         // The writes since the last save must not be lost with the disk,
         // whoever ejects it
-        self.eject_writeback = if self.writeback_enabled && floppy.is_dirty() {
-            self.image_path.clone()
-        } else {
-            None
-        };
+        let file = self.image_file.take();
+        self.eject_writeback = file.filter(|_| self.writeback_enabled && floppy.is_dirty());
         // The disk itself, not a copy: the drive holds nothing now
         self.floppy_ejected = Some(Box::new(floppy));
-        self.image_path = None;
         self.writeback_enabled = false;
         self.pending_writeback = false;
     }
@@ -877,13 +865,7 @@ impl FloppyFunction for FloppyDrive {
     }
 
     fn set_writeback(&mut self, enabled: bool) -> Result<()> {
-        if enabled
-            && (self.image_path.is_none()
-                || !self
-                    .stream
-                    .floppy()
-                    .is_some_and(|floppy| floppy.supports_writeback()))
-        {
+        if enabled && !self.image_file.as_ref().is_some_and(|file| file.can_save()) {
             bail!("Writeback unavailable: image was not loaded from a writeback-capable file");
         }
         self.writeback_enabled = enabled;
@@ -1022,6 +1004,8 @@ impl SwimBusDevice for FloppyDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snow_floppy::loaders::{Autodetect, FloppyImageLoader};
+    use std::path::PathBuf;
 
     /// Disk revolutions/minute at outer track (0)
     const DISK_RPM_OUTER: Ticks = 394;
@@ -1103,22 +1087,20 @@ mod tests {
     #[test]
     fn eject_arms_writeback_of_unsaved_writes() {
         let mut drv = drive(0, DriveType::GCR800K);
-        drv.disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
-            .unwrap();
-        drv.image_path = Some(PathBuf::from("disk.img"));
-        drv.writeback_enabled = true;
+        let dir = TestDir::new("arms");
+        let path = dir.moof();
+        drv.load(&path, false).unwrap();
+        drv.set_writeback(true).unwrap();
 
         // Nothing written: nothing to save
         drv.eject();
         assert!(drv.eject_writeback.is_none());
 
-        drv.disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
-            .unwrap();
-        drv.image_path = Some(PathBuf::from("disk.img"));
-        drv.writeback_enabled = true;
+        drv.load(&path, false).unwrap();
+        drv.set_writeback(true).unwrap();
         drv.stream.write_bit(0, true);
         drv.eject();
-        assert_eq!(drv.eject_writeback, Some(PathBuf::from("disk.img")));
+        assert_eq!(drv.eject_writeback.as_ref().unwrap().path(), path);
         assert!(drv.floppy_ejected.is_some());
     }
 

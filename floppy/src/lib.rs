@@ -1,3 +1,4 @@
+pub mod files;
 pub mod flux;
 pub mod loaders;
 mod macformat;
@@ -12,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_big_array::{Array, BigArray};
 use strum::EnumIter;
 
-use crate::loaders::ImageType;
 use flux::FluxTicks;
 
 pub mod built_info {
@@ -190,10 +190,6 @@ pub struct FloppyBitData {
 
     /// Force floppy read-only
     force_wp: bool,
-
-    /// Format the image was loaded from. `None` for freshly-created images.
-    /// Used by [`loaders::save_image`] to dispatch to the matching writer.
-    source_format: Option<ImageType>,
 }
 
 impl FloppyBitData {
@@ -234,7 +230,6 @@ impl FloppyBitData {
             origtracktype: [Default::default(); FLOPPY_MAX_SIDES],
             dirty: false,
             force_wp: false,
-            source_format: None,
         }
     }
 
@@ -302,22 +297,11 @@ impl FloppyBitData {
         self.dirty = false;
     }
 
-    /// Format this image was loaded from, if any.
-    pub fn source_format(&self) -> Option<ImageType> {
-        self.source_format
-    }
-
-    /// Records the source format. Loaders should call this so writeback can
-    /// dispatch to the matching [`FloppyImageSaver`] via [`loaders::save_image`].
-    pub fn set_source_format(&mut self, fmt: ImageType) {
-        self.source_format = Some(fmt);
-    }
-
-    /// True iff the source format has a corresponding writer registered with
-    /// [`loaders::save_image`], so the image can be written back in its
-    /// original format.
-    pub fn supports_writeback(&self) -> bool {
-        self.source_format.is_some_and(loaders::format_has_saver)
+    /// Some track holds flux transitions, which Snow can't write or save
+    pub fn has_flux_tracks(&self) -> bool {
+        self.flux_trackdata
+            .iter()
+            .any(|s| s.iter().any(|t| !t.is_empty()))
     }
 
     /// Forces floppy to be write-protected
@@ -390,10 +374,6 @@ impl Floppy for FloppyBitData {
 
     fn get_write_protect(&self) -> bool {
         // TODO write-protected until write is implemented for flux
-        self.force_wp
-            || self
-                .flux_trackdata
-                .iter()
-                .any(|s| s.iter().any(|t| !t.is_empty()))
+        self.force_wp || self.has_flux_tracks()
     }
 }

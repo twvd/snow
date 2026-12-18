@@ -79,16 +79,3 @@ pub trait FloppyImageSaver {
         Ok(())
     }
 }
-
-/// Writes `img` to `w` in its original format. Returns an error if the
-/// image has no recorded source format, or if no FloppyImageSaver is
-/// implemented for that format (see format_has_saver).
-pub fn save_image(img: &FloppyBitData, w: &mut impl std::io::Write) -> Result<()> {
-    let fmt = img
-        .source_format()
-        .ok_or_else(|| anyhow::anyhow!("Image has no recorded source format"))?;
-    match fmt {
-        ImageType::MOOF => Moof::write(img, w),
-        other => anyhow::bail!("No saver available for format {}", other),
-    }
-}
