@@ -5,7 +5,7 @@
 //! https://gswv.apple2.org.za/a2zine/Docs/DiskImage_2MG_Info.txt
 
 use super::{FloppyImageLoader, RawImage};
-use crate::FloppyImage;
+use crate::FloppyBitData;
 
 use anyhow::{Result, bail};
 
@@ -56,7 +56,7 @@ fn le32(data: &[u8], offset: usize) -> u32 {
 }
 
 impl FloppyImageLoader for TwoImg {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let img = Self::parse(data)?;
         if img.format != Self::FORMAT_PRODOS {
             bail!("Unsupported 2IMG image format {}", img.format);

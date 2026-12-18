@@ -4,7 +4,7 @@ use super::FloppyImageLoader;
 use crate::FloppyType;
 #[cfg(feature = "fluxfox")]
 use crate::loaders::fluxfox::Fluxfox;
-use crate::{FloppyImage, macformat::MacFormatEncoder};
+use crate::{FloppyBitData, macformat::MacFormatEncoder};
 
 use anyhow::{Result, bail};
 use strum::IntoEnumIterator;
@@ -13,7 +13,7 @@ use strum::IntoEnumIterator;
 pub struct RawImage {}
 
 impl FloppyImageLoader for RawImage {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let Some(floppytype) = FloppyType::iter().find(|t| t.get_logical_size() == data.len())
         else {
             bail!("Invalid raw image length: {}", data.len())

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use crate::{FloppyImage, FloppyType, OriginalTrackType};
+use crate::{FloppyBitData, FloppyType, OriginalTrackType};
 
 use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
@@ -147,7 +147,7 @@ impl A2Rv3 {
 }
 
 impl FloppyImageLoader for A2Rv3 {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
         let _header = A2RHeader::read(&mut cursor)?;
 
@@ -205,7 +205,7 @@ impl FloppyImageLoader for A2Rv3 {
             .copied()
             .unwrap_or_else(|| filename.unwrap_or_default());
 
-        let mut img = FloppyImage::new_empty(
+        let mut img = FloppyBitData::new_empty(
             if captures.iter().any(|c| c.get_side() > 0) {
                 FloppyType::Mac800K
             } else {

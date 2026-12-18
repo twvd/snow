@@ -8,7 +8,7 @@
 //! Supports Mac400K, Mac800k. Mostly for development and testing.
 
 use super::{FloppyImageLoader, FloppyImageSaver};
-use crate::{Floppy, FloppyImage, FloppyType, TrackLength};
+use crate::{Floppy, FloppyBitData, FloppyType, TrackLength};
 
 use anyhow::{Result, bail};
 
@@ -39,9 +39,9 @@ impl Bitfile {
 }
 
 impl FloppyImageLoader for Bitfile {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let tracks = Self::count_tracks(data)?;
-        let mut image = FloppyImage::new_empty(
+        let mut image = FloppyBitData::new_empty(
             match tracks {
                 80 => FloppyType::Mac400K,
                 160 => FloppyType::Mac800K,
@@ -79,7 +79,7 @@ impl FloppyImageLoader for Bitfile {
 }
 
 impl FloppyImageSaver for Bitfile {
-    fn write(img: &FloppyImage, w: &mut impl std::io::Write) -> Result<()> {
+    fn write(img: &FloppyBitData, w: &mut impl std::io::Write) -> Result<()> {
         for side in 0..img.get_side_count() {
             for track in 0..img.get_track_count() {
                 let TrackLength::Bits(tracklen) = img.get_track_length(side, track) else {

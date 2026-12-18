@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::FloppyImageLoader;
 use crate::flux::FluxTicks;
-use crate::{FLOPPY_MAX_TRACKS, FloppyImage, FloppyType, OriginalTrackType};
+use crate::{FLOPPY_MAX_TRACKS, FloppyBitData, FloppyType, OriginalTrackType};
 
 use anyhow::{Context, Result, bail};
 
@@ -232,7 +232,7 @@ fn le32(data: &[u8], offset: usize) -> u32 {
 }
 
 impl FloppyImageLoader for Woz {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let woz = Self::parse(data)?;
         if woz.disk_type != Self::DISK_35 {
             bail!("A 5.25\" WOZ image only goes in the Apple IIe Card's drives");
@@ -249,7 +249,7 @@ impl FloppyImageLoader for Woz {
             .unwrap_or_else(|| filename.unwrap_or_default());
 
         // The tracks not in the image keep the random bits of a new image
-        let mut img = FloppyImage::new_empty(floppy_type, title);
+        let mut img = FloppyBitData::new_empty(floppy_type, title);
         for (k, v) in &woz.metadata {
             img.set_metadata(k, v);
         }

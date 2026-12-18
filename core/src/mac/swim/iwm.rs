@@ -406,7 +406,7 @@ mod tests {
     use crate::bus::BusMember;
     use crate::mac::swim::drive::DriveType;
     use crate::tickable::Tickable;
-    use snow_floppy::{FloppyImage, FloppyType};
+    use snow_floppy::{FloppyBitData, FloppyType};
 
     const CA0L: Address = 0 << 9;
     const CA0H: Address = 1 << 9;
@@ -421,7 +421,7 @@ mod tests {
     fn bit_rate_follows_the_pwm_speed() {
         let mut swim = Swim::new(false, 8_000_000).with_drives(&[DriveType::GCR400K]);
         swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac400K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac400K, ""))
             .unwrap();
 
         // No drive command in between: these only change the PWM duty cycle
@@ -474,7 +474,7 @@ mod tests {
 
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
         swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         // Mode $17, as Mac OS sets it: one-second timer disabled
         swim.read(Q6H);
@@ -506,7 +506,7 @@ mod tests {
     fn enable_held_by_timer() {
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
         swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
 
         // Mode 0, as after a reset: the drive stays enabled for 2^23 FCLK
@@ -564,7 +564,7 @@ mod tests {
         // raised and lowered again
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
         swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
+            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
             .unwrap();
         swim.read(ENABLE);
         swim.read(CA0H);

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use snow_floppy::{FloppyImage, FloppyType};
+use snow_floppy::{FloppyBitData, FloppyType};
 
 use crate::emulator::comm::EthernetCaptureStatus;
 use crate::mac::MacMonitor;
@@ -27,7 +27,7 @@ pub trait FloppyFunction {
     fn eject(&mut self);
     /// Puts the disk of an image already in memory in the drive, such as a blank disk. Called
     /// when the user picks one. Refused by default.
-    fn insert_image(&mut self, _image: Box<FloppyImage>, _read_only: bool) -> Result<()> {
+    fn insert_image(&mut self, _image: Box<FloppyBitData>, _read_only: bool) -> Result<()> {
         bail!("This drive takes no image from memory")
     }
     /// Saves the disk to the image file `path`. Called when the user saves the disk. Refused
@@ -50,7 +50,7 @@ pub trait FloppyFunction {
     }
     /// Takes the image of the last disk ejected, which the frontend can put back or save.
     /// Called at each status update. None by default.
-    fn take_ejected_image(&mut self) -> Option<Box<FloppyImage>> {
+    fn take_ejected_image(&mut self) -> Option<Box<FloppyBitData>> {
         None
     }
     /// Makes the disk turn faster or slower, by `rpm` turns per minute. Called when the user
