@@ -902,14 +902,14 @@ mod tests {
             swim.write(reg(REG_PHASES), phases);
         }
         swim.tick(1, ()).unwrap();
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         swim.write(reg(REG_MODE_ONE), MODE_MOTOR | MODE_DRIVE1);
         for phases in PHASES_EJECT {
             swim.write(reg(REG_PHASES), phases);
         }
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -977,7 +977,7 @@ mod tests {
         swim.write(reg(REG_PHASES), PHASES_EJECT[0]);
         swim.write(reg(REG_PHASES), PHASES_EJECT[1]);
         swim.write(reg(REG_PHASES), PHASES_EJECT[0]);
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -990,7 +990,7 @@ mod tests {
         swim.write(reg(REG_MODE_ZERO), MODE_MOTOR | MODE_DRIVE1);
         swim.write(reg(REG_PHASES), PHASES_EJECT[0]);
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -1002,7 +1002,7 @@ mod tests {
         swim.reset();
         assert_eq!(swim.mode, SwimMode::Iwm);
         assert!(!swim.lstrb && !swim.ca0 && !swim.ca1 && !swim.ca2);
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         let mut swim2 = Swim::new_swim2(16_000_000).with_drives(&[DriveType::SuperDrive]);
         swim2
@@ -1011,6 +1011,6 @@ mod tests {
             .unwrap();
         swim2.reset();
         assert_eq!(swim2.mode, SwimMode::Ism);
-        assert!(swim2.drive(0).floppy_inserted);
+        assert!(swim2.drive(0).has_disk());
     }
 }
