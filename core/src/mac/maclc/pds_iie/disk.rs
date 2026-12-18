@@ -12,13 +12,13 @@
 //! The disk's floppy data, its quarter-track map and its bit rate are
 //! `snow_floppy::Floppy525BitData`: the cell clock follows the bit rate.
 
-use std::path::Path;
-
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use snow_floppy::Floppy525BitData;
 use snow_floppy::bits525::{QUARTERS, STANDARD_BIT_TIMING};
 
 use super::unidisk::bus_enabled;
+use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDisk, FloppyDiskMut, FloppyForm};
 use crate::devices::{
     BusKind, BusOps, DeviceConfig, DeviceModel, DeviceOps, FloppyFunction, FloppyImages,
     FloppyInfo, FloppyStatus, FunctionConfig, FunctionInfo, FunctionMut, MadeDevice, ModelInfo,
@@ -36,9 +36,9 @@ pub struct Drive5 {
     /// it from the menu), the head position in quarter-tracks
     /// (0..QUARTERS) and the bit-cell index into the current track.
     pub(super) stream: FloppyStream,
-    /// The name of the image's file, which titles the disk.
+    /// The disk last ejected, until the floppy manager takes it
     #[serde(skip, default)]
-    title: String,
+    ejected: Option<Box<FloppyDisk<Floppy525BitData>>>,
     /// The place of the drive on the chain of the disk port, from 0
     connector: usize,
 }
@@ -66,7 +66,7 @@ impl Drive5 {
     pub fn new() -> Self {
         Self {
             stream: FloppyStream::new_525(),
-            title: String::new(),
+            ejected: None,
             connector: 0,
         }
     }
@@ -130,7 +130,7 @@ pub const INFO: ModelInfo = ModelInfo {
             rpm_control: false,
             // The drive never writes to its image
             writable: false,
-            form: None,
+            form: FloppyForm::Bits525,
         }),
     )
 };
@@ -187,18 +187,12 @@ impl SwimBusDevice for Drive5 {
     }
 }
 
-/// The name of an image's file, which titles the disk in the menus.
-pub(super) fn file_title(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 impl FloppyFunction for Drive5 {
     fn status(&self) -> FloppyStatus {
+        let disk = self.stream.disk_525();
         FloppyStatus {
-            title: self.title.clone(),
-            ejected: self.stream.disk_525().is_none(),
+            title: disk.map_or_else(String::new, |disk| disk.title.clone()),
+            ejected: disk.is_none(),
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
@@ -206,22 +200,32 @@ impl FloppyFunction for Drive5 {
         }
     }
 
-    /// Inserts a 16-sector `.dsk` image, in a 2IMG file or not, or a
-    /// 5.25" WOZ image. The drive never writes: `read_only` changes
-    /// nothing.
-    fn load(&mut self, path: &Path, _read_only: bool) -> Result<()> {
-        let (image, _) = snow_floppy::files::load_525(path)
-            .map_err(|e| anyhow!("Cannot insert IIe disk '{}': {:#}", path.display(), e))?;
-        self.stream.set_disk_525(Some(image));
-        self.title = file_title(path);
-        log::debug!("IIe Card 5.25\" disk inserted");
-        Ok(())
+    fn eject(&mut self) {
+        if let Some(disk) = self.stream.set_disk_525(None) {
+            self.ejected = Some(Box::new(disk));
+            log::debug!("IIe Card 5.25\" disk ejected");
+        }
     }
 
-    fn eject(&mut self) {
-        self.stream.set_disk_525(None);
-        self.title.clear();
-        log::debug!("IIe Card 5.25\" disk ejected");
+    /// Takes a 5.25" disk. A disk already in is ejected first.
+    fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)> {
+        match disk {
+            AnyFloppyDisk::Bits525(disk) => {
+                self.eject();
+                self.stream.set_disk_525(Some(*disk));
+                log::debug!("IIe Card 5.25\" disk inserted");
+                Ok(())
+            }
+            other => Err((other, anyhow!("A 5.25\" drive takes 5.25\" disks"))),
+        }
+    }
+
+    fn take_ejected(&mut self) -> Option<AnyFloppyDisk> {
+        self.ejected.take().map(AnyFloppyDisk::Bits525)
+    }
+
+    fn disk_mut(&mut self) -> Option<FloppyDiskMut<'_>> {
+        self.stream.disk_525_mut().map(FloppyDiskMut::Bits525)
     }
 }
 
@@ -777,9 +781,13 @@ impl DiskII {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use snow_floppy::Floppy525BitData;
     use snow_floppy::bits525::{CELLS, DskOrder, TRACKS};
     use snow_floppy::loaders::{Woz, WozData, WozTrack};
+
+    /// A disk of the data `data`, with no file
+    fn no_file(data: Floppy525BitData) -> FloppyDisk<Floppy525BitData> {
+        FloppyDisk::new(data, None, String::new(), true)
+    }
 
     /// The drive keeps spinning for about a second after the motor is
     /// switched off (mode bit 2 clear), then stops.
@@ -789,7 +797,7 @@ pub(super) mod tests {
         let mut disk = DiskII::new(1, false);
         disk.drive(0)
             .stream
-            .set_disk_525(Floppy525BitData::from_dsk(&img, DskOrder::Dos));
+            .set_disk_525(Floppy525BitData::from_dsk(&img, DskOrder::Dos).map(no_file));
         disk.tick(700, true);
         disk.tick(3_500_000, false);
         assert!(disk.active(false));
@@ -817,7 +825,7 @@ pub(super) mod tests {
         woz.tracks[1].count = CELLS / 2;
         let img = Floppy525BitData::from_woz(&woz).unwrap();
         let mut drive = Drive5::new();
-        drive.stream.set_disk_525(Some(img));
+        drive.stream.set_disk_525(Some(no_file(img)));
         drive.stream.track_position = CELLS / 2;
         // Coil 1, then coil 2: the head moves to quarter-track 2 (no
         // track there), then 4 (track 1)
@@ -861,7 +869,7 @@ pub(super) mod tests {
 
         // The turn is the track's length
         let mut drive = Drive5::new();
-        drive.stream.set_disk_525(Some(img));
+        drive.stream.set_disk_525(Some(no_file(img)));
         let turn: Vec<bool> = (0..20).map(|_| drive.stream.next_bit(0)).collect();
         assert_eq!(
             &turn[..8],
@@ -875,9 +883,9 @@ pub(super) mod tests {
         let bits = [0xFF; 3];
         let mut disk = DiskII::new(1, false);
         assert_eq!(disk.cell_length(), 28 * 32);
-        disk.drive(0)
-            .stream
-            .set_disk_525(Some(Floppy525BitData::from_woz(&woz(&bits, 31)).unwrap()));
+        disk.drive(0).stream.set_disk_525(Some(no_file(
+            Floppy525BitData::from_woz(&woz(&bits, 31)).unwrap(),
+        )));
         assert_eq!(disk.cell_length(), 28 * 31);
     }
 
@@ -952,7 +960,7 @@ pub(super) mod tests {
         let mut disk = DiskII::new(1, false);
         disk.drive(0)
             .stream
-            .set_disk_525(Floppy525BitData::from_dsk(&img, DskOrder::Dos));
+            .set_disk_525(Floppy525BitData::from_dsk(&img, DskOrder::Dos).map(no_file));
         let mut runs: Vec<(u8, usize)> = Vec::new();
         for _ in 0..(CELLS * 9) / 8 + 16 {
             disk.tick(7, true);
@@ -1106,37 +1114,58 @@ pub(super) mod tests {
 
     #[test]
     fn a_drive_loads_and_ejects_a_dsk_file() {
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let mut manager = FloppyManager::default();
         let mut drive = Drive5::new();
         assert!(drive.status().ejected);
 
         let file = TestFile::new("disk.dsk", &vec![0; TRACKS * 16 * 256]);
-        drive.load(&file.0, false).unwrap();
+        manager
+            .load(&info, &mut drive, &file.0, FloppyAccessMode::NoWriteback)
+            .unwrap();
         let status = drive.status();
         assert!(!status.ejected);
         assert!(status.title.ends_with("disk.dsk"));
         assert!(!status.writeback_supported);
+        // The drive never writes: its disks are write-protected
+        assert!(drive.stream.disk_525().unwrap().write_protected);
 
         drive.eject();
         assert!(drive.status().ejected);
         assert_eq!(drive.status().title, "");
+        assert!(drive.take_ejected().is_some());
+
+        // What only a Mac drive does
+        assert!(drive.set_rpm_adjustment(1).is_err());
+        let blank = manager.insert_blank(&info, &mut drive, snow_floppy::FloppyType::Mac800K);
+        assert!(blank.is_err());
     }
 
     #[test]
     fn a_drive_refuses_what_is_not_a_disk() {
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let mut manager = FloppyManager::default();
         let mut drive = Drive5::new();
         let file = TestFile::new("short.dsk", &[0; 1000]);
-        let e = drive.load(&file.0, false).unwrap_err().to_string();
-        assert!(e.starts_with("Cannot insert IIe disk"), "{e}");
+        let e = manager.load(&info, &mut drive, &file.0, FloppyAccessMode::NoWriteback);
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.starts_with("Cannot load image"), "{e}");
         assert!(e.ends_with("not a 143 360-byte 16-sector DSK image"), "{e}");
 
-        let e = drive.load(Path::new("/nowhere/none.dsk"), false);
-        let e = e.unwrap_err().to_string();
-        assert!(e.starts_with("Cannot insert IIe disk"), "{e}");
+        let none = std::path::Path::new("/nowhere/none.dsk");
+        assert!(
+            manager
+                .load(&info, &mut drive, none, FloppyAccessMode::NoWriteback)
+                .is_err()
+        );
         assert!(drive.status().ejected);
-
-        // What only a Mac drive does
-        assert!(drive.disk_mut().is_none());
-        assert!(drive.set_rpm_adjustment(1).is_err());
-        assert!(drive.take_ejected().is_none());
     }
 }
