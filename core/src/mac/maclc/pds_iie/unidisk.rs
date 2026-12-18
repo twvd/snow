@@ -23,13 +23,11 @@
 //!   command with one packet: the error code in STAT, and the data
 //!   (status list or block) as its contents.
 
-use std::path::Path;
-
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Error, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use snow_floppy::loaders::TwoImg;
+use snow_floppy::FloppySectorData;
 
-use super::disk::file_title;
+use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDisk, FloppyDiskMut, FloppyForm};
 use crate::devices::{
     BusKind, DeviceConfig, DeviceModel, DeviceOps, FloppyFunction, FloppyImages, FloppyInfo,
     FloppyStatus, FunctionConfig, FunctionInfo, FunctionMut, MadeDevice, ModelInfo,
@@ -119,15 +117,13 @@ enum Bus {
 /// The UniDisk 3.5 and its disk.
 #[derive(Default, Serialize, Deserialize)]
 pub struct UniDisk {
-    /// The inserted disk image (skipped in save states: the host
+    /// The inserted disk (skipped in save states: the host
     /// re-inserts it from the menu).
     #[serde(skip, default)]
-    image: Option<Vec<u8>>,
-    /// The name of the image's file, which titles the disk.
+    disk: Option<Box<FloppyDisk<FloppySectorData>>>,
+    /// The disk last ejected, until the floppy manager takes it.
     #[serde(skip, default)]
-    title: String,
-    /// The inserted disk is write-protected.
-    locked: bool,
+    ejected: Option<Box<FloppyDisk<FloppySectorData>>>,
     /// The bus ID given by INIT ($81 = the first device), 0 before.
     id: u8,
     /// Where the drive is in the current bus transaction.
@@ -159,20 +155,37 @@ impl UniDisk {
         Self::default()
     }
 
-    /// Inserts a 400K or 800K block image.  Returns false (and leaves
-    /// the drive empty) for any other size.
-    pub fn insert(&mut self, data: Vec<u8>, locked: bool) -> bool {
-        if !IMAGE_SIZES.contains(&data.len()) {
-            return false;
+    /// Inserts a 400K or 800K disk.  Gives the disk back for any other
+    /// size.  A disk already in is ejected first.
+    pub fn insert_disk(
+        &mut self,
+        disk: Box<FloppyDisk<FloppySectorData>>,
+    ) -> Result<(), (Box<FloppyDisk<FloppySectorData>>, Error)> {
+        let len = disk.data.data.len();
+        if !IMAGE_SIZES.contains(&len) {
+            let e = anyhow!(
+                "Cannot insert UniDisk 3.5 image '{}': not a 400K or 800K block image ({} bytes)",
+                disk.title,
+                len
+            );
+            return Err((disk, e));
         }
-        self.image = Some(data);
-        self.locked = locked;
-        true
+        self.eject_disk();
+        log::debug!("IIe Card UniDisk 3.5 disk inserted ({} bytes)", len);
+        self.disk = Some(disk);
+        Ok(())
     }
 
-    /// The inserted image, as written by the IIe.
+    /// The blocks of the inserted disk, as written by the IIe.
     pub fn image(&self) -> Option<&[u8]> {
-        self.image.as_deref()
+        self.disk.as_ref().map(|disk| &disk.data.data[..])
+    }
+
+    /// Takes the disk out, for the floppy manager to take.
+    fn eject_disk(&mut self) {
+        if let Some(disk) = self.disk.take() {
+            self.ejected = Some(disk);
+        }
     }
 
     /// The phase lines changed: the bus reset, and REQ.
@@ -197,9 +210,8 @@ impl UniDisk {
     /// transaction.  The disk stays in.
     fn bus_reset(&mut self) {
         *self = Self {
-            image: self.image.take(),
-            title: std::mem::take(&mut self.title),
-            locked: self.locked,
+            disk: self.disk.take(),
+            ejected: self.ejected.take(),
             ..Self::default()
         };
     }
@@ -326,12 +338,17 @@ impl UniDisk {
         }
     }
 
+    /// The inserted disk is write-protected.
+    fn write_protected(&self) -> bool {
+        self.disk.as_ref().is_some_and(|disk| disk.write_protected)
+    }
+
     /// The general status: the status byte and the block count.
     fn general_status(&self) -> [u8; 4] {
         // A block device, read, write and format allowed; online with
         // a disk in.  The drive reports an 800K size with no disk in.
-        let (status, blocks) = match &self.image {
-            Some(image) if self.locked => (0xFC, image.len() / BLOCK_SIZE),
+        let (status, blocks) = match self.image() {
+            Some(image) if self.write_protected() => (0xFC, image.len() / BLOCK_SIZE),
             Some(image) => (0xF8, image.len() / BLOCK_SIZE),
             None => (0xE8, 1600),
         };
@@ -359,10 +376,10 @@ impl UniDisk {
     /// The error for an access to `block`, if any: no disk, a
     /// write-protected disk for a write, or a block past the end.
     fn block_error(&self, block: usize, write: bool) -> Option<u8> {
-        let Some(image) = &self.image else {
+        let Some(image) = self.image() else {
             return Some(ERR_OFFLINE);
         };
-        if write && self.locked {
+        if write && self.write_protected() {
             return Some(ERR_NOWRITE);
         }
         if block >= image.len() / BLOCK_SIZE {
@@ -375,7 +392,7 @@ impl UniDisk {
         if let Some(err) = self.block_error(block, false) {
             return (err, Vec::new());
         }
-        let Some(image) = &self.image else {
+        let Some(image) = self.image() else {
             return (ERR_OFFLINE, Vec::new());
         };
         let start = block * BLOCK_SIZE;
@@ -387,9 +404,10 @@ impl UniDisk {
         if let Some(err) = self.block_error(block, true) {
             return err;
         }
-        let Some(image) = &mut self.image else {
+        let Some(disk) = &mut self.disk else {
             return ERR_OFFLINE;
         };
+        let image = &mut disk.data.data;
         let start = block * BLOCK_SIZE;
         let n = data.len().min(BLOCK_SIZE);
         image[start..start + n].copy_from_slice(&data[..n]);
@@ -407,8 +425,8 @@ impl UniDisk {
         if let Some(err) = self.block_error(0, true) {
             return (err, Vec::new());
         }
-        if let Some(image) = &mut self.image {
-            image.fill(0);
+        if let Some(disk) = &mut self.disk {
+            disk.data.data.fill(0);
         }
         (0, Vec::new())
     }
@@ -447,7 +465,7 @@ impl UniDisk {
             0 => (0, Vec::new()),
             // EJECT
             4 => {
-                self.image = None;
+                self.eject_disk();
                 (0, Vec::new())
             }
             // The device control block, newline and interrupt codes
@@ -593,7 +611,7 @@ pub const INFO: ModelInfo = ModelInfo {
             guest_ejects: false,
             rpm_control: false,
             writable: true,
-            form: None,
+            form: Some(FloppyForm::Sectors),
         }),
     )
 };
@@ -664,8 +682,11 @@ impl SwimBusDevice for UniDisk {
 impl FloppyFunction for UniDisk {
     fn status(&self) -> FloppyStatus {
         FloppyStatus {
-            title: self.title.clone(),
-            ejected: self.image.is_none(),
+            title: self
+                .disk
+                .as_ref()
+                .map_or_else(String::new, |disk| disk.title.clone()),
+            ejected: self.disk.is_none(),
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
@@ -673,35 +694,25 @@ impl FloppyFunction for UniDisk {
         }
     }
 
-    /// Inserts a 400K or 800K block image (ProDOS order), in a 2IMG
-    /// file or not. Writes from the IIe stay in memory.
-    fn load(&mut self, path: &Path, read_only: bool) -> Result<()> {
-        let cannot_read = |e| anyhow!("Cannot read '{}': {}", path.display(), e);
-        let file = std::fs::read(path).map_err(|e| cannot_read(e.into()))?;
-        // A 2IMG header carries the lock flag; a raw image is the
-        // blocks alone
-        let (data, locked) = if TwoImg::detect(&file) {
-            let img = TwoImg::parse(&file).map_err(cannot_read)?;
-            (img.data.to_vec(), img.locked)
-        } else {
-            (file, false)
-        };
-        let len = data.len();
-        if !self.insert(data, locked || read_only) {
-            bail!(
-                "Cannot insert UniDisk 3.5 image '{}': not a 400K or 800K block image ({} bytes)",
-                path.display(),
-                len
-            );
-        }
-        self.title = file_title(path);
-        log::debug!("IIe Card UniDisk 3.5 disk inserted ({} bytes)", len);
-        Ok(())
+    fn eject(&mut self) {
+        self.eject_disk();
     }
 
-    fn eject(&mut self) {
-        self.image = None;
-        self.title.clear();
+    fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)> {
+        match disk {
+            AnyFloppyDisk::Sectors(disk) => self
+                .insert_disk(disk)
+                .map_err(|(disk, e)| (AnyFloppyDisk::Sectors(disk), e)),
+            other => Err((other, anyhow!("The UniDisk 3.5 takes disks of blocks"))),
+        }
+    }
+
+    fn take_ejected(&mut self) -> Option<AnyFloppyDisk> {
+        self.ejected.take().map(AnyFloppyDisk::Sectors)
+    }
+
+    fn disk_mut(&mut self) -> Option<FloppyDiskMut<'_>> {
+        self.disk.as_deref_mut().map(FloppyDiskMut::Sectors)
     }
 }
 
@@ -1005,6 +1016,13 @@ mod tests {
         assert!(contents.is_empty());
     }
 
+    /// Puts a disk of the blocks `data` in the UniDisk, with no file
+    fn insert(unidisk: &mut UniDisk, data: &[u8], locked: bool) {
+        let sectors = FloppySectorData::new(data, "disk").unwrap();
+        let disk = Box::new(FloppyDisk::sectors(sectors, None, locked));
+        unidisk.insert_disk(disk).ok().unwrap();
+    }
+
     fn image() -> Vec<u8> {
         let mut img = vec![0u8; 1600 * BLOCK_SIZE];
         for (i, b) in img.iter_mut().enumerate() {
@@ -1050,7 +1068,7 @@ mod tests {
         let (stat, st) = iie.call(0x81, &[0, 3, 0, 0, 0, 0, 0, 0, 0], None).unwrap();
         assert_eq!(stat, 0);
         assert_eq!(st, [0xE8, 0x40, 0x06, 0x00]);
-        iie.disk.smart_unidisk().insert(image(), true);
+        insert(iie.disk.smart_unidisk(), &image(), true);
         let (stat, dib) = iie.call(0x81, &[0, 3, 0, 0, 3, 0, 0, 0, 0], None).unwrap();
         assert_eq!(stat, 0);
         assert_eq!(dib.len(), 25);
@@ -1070,7 +1088,7 @@ mod tests {
         assert_eq!(stat, ERR_OFFLINE);
 
         let img = image();
-        iie.disk.smart_unidisk().insert(img.clone(), false);
+        insert(iie.disk.smart_unidisk(), &img, false);
         // READBLOCK 1599 (the last).
         let (stat, block) = iie
             .call(0x81, &[1, 3, 0, 0x08, 0x3F, 0x06, 0, 0, 0], None)
@@ -1111,7 +1129,7 @@ mod tests {
         assert_eq!(&block[TAG_SIZE..], &data);
 
         // A write-protected disk.
-        iie.disk.smart_unidisk().insert(img, true);
+        insert(iie.disk.smart_unidisk(), &img, true);
         let (stat, _) = iie
             .call(0x81, &[2, 3, 0, 0x08, 2, 0, 0, 0, 0], Some(&data))
             .unwrap();
@@ -1122,12 +1140,14 @@ mod tests {
     fn control_eject() {
         let mut iie = Iie::new(0, true);
         init(&mut iie);
-        iie.disk.smart_unidisk().insert(image(), false);
+        insert(iie.disk.smart_unidisk(), &image(), false);
         let (stat, _) = iie
             .call(0x81, &[4, 3, 0, 0, 4, 0, 0, 0, 0], Some(&[]))
             .unwrap();
         assert_eq!(stat, 0);
         assert!(iie.disk.smart_unidisk().image().is_none());
+        // The floppy manager takes the ejected disk
+        assert!(iie.disk.smart_unidisk().take_ejected().is_some());
         // DOWNLOAD is not supported.
         let (stat, _) = iie
             .call(0x81, &[4, 3, 0, 0, 7, 0, 0, 0, 0], Some(&[0xEA]))
@@ -1179,7 +1199,7 @@ mod tests {
         // STATUS with no disk, then with one: the device information block
         iie.call(0x81, &[0, 3, 0, 0, 0, 0, 0, 0, 0], None).unwrap();
         let img = image();
-        iie.disk.smart_unidisk().insert(img.clone(), false);
+        insert(iie.disk.smart_unidisk(), &img, false);
         iie.call(0x81, &[0, 3, 0, 0, 3, 0, 0, 0, 0], None).unwrap();
         // READBLOCK 1599, WRITEBLOCK 2, READBLOCK 2
         let (_, block) = iie
@@ -1199,26 +1219,45 @@ mod tests {
     #[test]
     fn a_unidisk_loads_and_ejects_a_block_image() {
         use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
 
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
         // The Floppy status, not the SmartPort STATUS command
         let status = |unidisk: &UniDisk| FloppyFunction::status(unidisk);
+        let mut manager = FloppyManager::default();
         let mut unidisk = UniDisk::new();
         assert!(status(&unidisk).ejected);
 
         let file = TestFile::new("disk.po", &vec![0; 1600 * 512]);
-        unidisk.load(&file.0, false).unwrap();
+        manager
+            .load(&info, &mut unidisk, &file.0, FloppyAccessMode::NoWriteback)
+            .unwrap();
         assert!(!status(&unidisk).ejected);
         assert!(status(&unidisk).title.ends_with("disk.po"));
-        assert!(!unidisk.locked);
+        assert!(!unidisk.write_protected());
         // Write-protected when asked
-        unidisk.load(&file.0, true).unwrap();
-        assert!(unidisk.locked);
+        manager
+            .load(
+                &info,
+                &mut unidisk,
+                &file.0,
+                FloppyAccessMode::WriteProtected,
+            )
+            .unwrap();
+        assert!(unidisk.write_protected());
 
         unidisk.eject();
         assert!(status(&unidisk).ejected);
 
         let short = TestFile::new("short.po", &[0; 1000]);
-        let e = unidisk.load(&short.0, false).unwrap_err().to_string();
+        let e = manager.load(&info, &mut unidisk, &short.0, FloppyAccessMode::NoWriteback);
+        assert!(e.unwrap_err().to_string().starts_with("Cannot load image"));
+        // A 1.44MB disk has sectors, but not the UniDisk's
+        let big = TestFile::new("big.po", &vec![0; 2880 * 512]);
+        let e = manager.load(&info, &mut unidisk, &big.0, FloppyAccessMode::NoWriteback);
+        let e = e.unwrap_err().to_string();
         assert!(e.starts_with("Cannot insert UniDisk 3.5 image"), "{e}");
         assert!(status(&unidisk).ejected);
     }
