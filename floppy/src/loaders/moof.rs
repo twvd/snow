@@ -68,12 +68,16 @@ impl TryFrom<MoofDiskType> for FloppyType {
     }
 }
 
-impl std::convert::From<FloppyType> for MoofDiskType {
-    fn from(value: FloppyType) -> Self {
+impl TryFrom<FloppyType> for MoofDiskType {
+    type Error = anyhow::Error;
+
+    fn try_from(value: FloppyType) -> std::result::Result<Self, Self::Error> {
         match value {
-            FloppyType::Mac400K => Self::SSDDGCR400k,
-            FloppyType::Mac800K => Self::DSDDGCR800k,
-            FloppyType::Mfm144M => Self::DSHDMFM144Mb,
+            FloppyType::Mac400K => Ok(Self::SSDDGCR400k),
+            FloppyType::Mac800K => Ok(Self::DSDDGCR800k),
+            FloppyType::Mfm144M => Ok(Self::DSHDMFM144Mb),
+            // The MOOF reference has no disk type for it
+            FloppyType::Mfm720K => bail!("MOOF has no {} disk type", value),
         }
     }
 }
@@ -326,14 +330,10 @@ impl FloppyImageSaver for Moof {
         .write(&mut cursor)?;
         MoofChunkInfo {
             version: 1,
-            disktype: img.get_type().into(),
+            disktype: img.get_type().try_into()?,
             writeprotect: 0,
             synchronized: 0,
-            optimal_bit_timing: if img.get_type() == FloppyType::Mfm144M {
-                8
-            } else {
-                16
-            },
+            optimal_bit_timing: if img.get_type().is_mfm() { 8 } else { 16 },
             creator: format!("Snow {}", built_info::PKG_VERSION),
             zero: 0,
             largest_track: img

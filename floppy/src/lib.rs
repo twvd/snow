@@ -36,6 +36,8 @@ pub enum FloppyType {
     Mac800K,
     /// MFM CAV 3.5", double sided, high density
     Mfm144M,
+    /// MFM CAV 3.5", double sided, double density: a PC disk, on the medium of an 800K disk
+    Mfm720K,
 }
 
 /// Type of the original track when loaded from the image
@@ -72,6 +74,11 @@ pub enum TrackLength {
 }
 
 impl FloppyType {
+    /// The disk is in the IBM MFM format
+    pub fn is_mfm(self) -> bool {
+        matches!(self, Self::Mfm144M | Self::Mfm720K)
+    }
+
     /// Gets the (approximate) track length in bits
     pub fn get_approx_track_length(self, track: usize) -> usize {
         match self {
@@ -84,6 +91,9 @@ impl FloppyType {
                 _ => unreachable!(),
             },
             Self::Mfm144M => 200000,
+            // As many cells as 1.44MB at half the turn: the SuperDrive spins a 720K disk at
+            // 600 rpm, twice as fast (TIL04677)
+            Self::Mfm720K => 100000,
         }
     }
 
@@ -103,6 +113,7 @@ impl FloppyType {
             Self::Mac400K => 400 * 1024,
             Self::Mac800K => 800 * 1024,
             Self::Mfm144M => 1440 * 1024,
+            Self::Mfm720K => 720 * 1024,
         }
     }
 }
@@ -116,6 +127,7 @@ impl std::fmt::Display for FloppyType {
                 Self::Mac400K => "Macintosh GCR 400KB",
                 Self::Mac800K => "Macintosh GCR 800KB",
                 Self::Mfm144M => "MFM 1.44MB",
+                Self::Mfm720K => "MFM 720KB",
             }
         )
     }
@@ -334,7 +346,7 @@ impl FloppyBitData {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 macformat::MacFormatDecoder::formatted_type(self)
             }
-            FloppyType::Mfm144M => FloppyType::Mfm144M,
+            FloppyType::Mfm144M | FloppyType::Mfm720K => self.floppy_type,
         }
     }
 
@@ -348,7 +360,9 @@ impl FloppyBitData {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 macformat::MacFormatDecoder::decode(self, floppy_type)?
             }
-            FloppyType::Mfm144M => (mfmformat::decode(self, floppy_type)?, vec![]),
+            FloppyType::Mfm144M | FloppyType::Mfm720K => {
+                (mfmformat::decode(self, floppy_type)?, vec![])
+            }
         };
         Ok(FloppySectorData {
             floppy_type,
@@ -413,7 +427,7 @@ impl Floppy for FloppyBitData {
         match self.floppy_type {
             FloppyType::Mac400K => 1,
             FloppyType::Mac800K => 2,
-            FloppyType::Mfm144M => 2,
+            FloppyType::Mfm144M | FloppyType::Mfm720K => 2,
         }
     }
 

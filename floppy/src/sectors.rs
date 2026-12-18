@@ -49,9 +49,10 @@ impl FloppySectorData {
     }
 
     /// Encodes the sectors into the bit cells of tracks, as a drive formats and writes them:
-    /// GCR for a 400K or 800K disk, MFM for a 1.44MB disk (which needs the fluxfox feature)
+    /// GCR for a 400K or 800K disk, MFM for a 1.44MB or 720K disk (which needs the fluxfox
+    /// feature)
     pub fn encode(&self) -> Result<FloppyBitData> {
-        let mut bits = if self.floppy_type == FloppyType::Mfm144M {
+        let mut bits = if self.floppy_type.is_mfm() {
             #[cfg(feature = "fluxfox")]
             {
                 Fluxfox::load(&self.data, Some(&self.title))?
@@ -78,7 +79,7 @@ mod tests {
 
     #[test]
     fn a_disk_takes_the_type_of_its_size() {
-        for floppy_type in [FloppyType::Mac400K, FloppyType::Mac800K] {
+        for floppy_type in FloppyType::iter() {
             let data = vec![0x5A; floppy_type.get_logical_size()];
             let sectors = FloppySectorData::new(&data, "Disk").unwrap();
             assert_eq!(sectors.floppy_type, floppy_type);

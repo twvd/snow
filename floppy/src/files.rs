@@ -806,6 +806,31 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "fluxfox")]
+    #[test]
+    fn a_720k_disk_is_saved_but_not_as_moof() {
+        let dir = TestDir::new("720k");
+        let (sectors, bits) = numbered(FloppyType::Mfm720K);
+        assert_eq!(bits.get_type(), FloppyType::Mfm720K);
+        for name in ["disk.dc42", "disk.img"] {
+            let path = dir.0.join(name);
+            create(&path)
+                .unwrap()
+                .save(FloppyDataRef::Bits(&bits))
+                .unwrap();
+            let (FloppyData::Sectors(saved), _) = load(&path).unwrap() else {
+                panic!("Not sectors");
+            };
+            assert_eq!(saved.floppy_type, FloppyType::Mfm720K);
+            assert_eq!(saved.data, sectors.data, "{name}");
+        }
+        // The MOOF reference has no 720K disk type
+        let path = dir.0.join("disk.moof");
+        let e = create(&path).unwrap().save(FloppyDataRef::Bits(&bits));
+        assert!(format!("{:#}", e.unwrap_err()).contains("MOOF has no"));
+        assert!(!path.exists());
+    }
+
     #[test]
     fn writeback_needs_a_writable_file_that_doesnt_write_protect_its_disk() {
         let dir = TestDir::new("canwrite");

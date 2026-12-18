@@ -1,6 +1,6 @@
-//! Reads the sectors back from an MFM bitstream of a 1.44MB disk, in the IBM format: on each
-//! track, 18 sectors of 512 bytes, each an ID field (C, H, R, N) and a data field, both behind
-//! three A1 sync marks with a missing clock bit and checked by a CRC.
+//! Reads the sectors back from an MFM bitstream of a 720K or 1.44MB disk, in the IBM format: on
+//! each track, 9 (720K) or 18 (1.44MB) sectors of 512 bytes, each an ID field (C, H, R, N) and a
+//! data field, both behind three A1 sync marks with a missing clock bit and checked by a CRC.
 
 use anyhow::{Result, bail};
 
@@ -25,7 +25,7 @@ const CRC: crc::Crc<u16> = crc::Crc::<u16>::new(&crc::CRC_16_IBM_3740);
 /// The data of every sector of a disk of the type `format`, in logical order: track, then
 /// side, then sector. Fails if a sector can't be read: the image would lose it.
 pub fn decode(image: &FloppyBitData, format: FloppyType) -> Result<Vec<u8>> {
-    if format != FloppyType::Mfm144M {
+    if !format.is_mfm() {
         bail!("Not an MFM disk: {}", format);
     }
     let tracks = image.get_track_count();
@@ -160,12 +160,18 @@ mod tests {
     #[test]
     fn sectors_read_back_as_written() {
         let mut rng = rand::rng();
-        let format = FloppyType::Mfm144M;
-        let data: Vec<u8> = (0..format.get_logical_size())
-            .map(|_| rand::Rng::random(&mut rng))
-            .collect();
-        let image = FloppySectorData::new(&data, "").unwrap().encode().unwrap();
-        assert!(decode(&image, format).unwrap() == data);
+        for format in [FloppyType::Mfm144M, FloppyType::Mfm720K] {
+            let data: Vec<u8> = (0..format.get_logical_size())
+                .map(|_| rand::Rng::random(&mut rng))
+                .collect();
+            let image = FloppySectorData::new(&data, "").unwrap().encode().unwrap();
+            assert_eq!(image.get_type(), format);
+            assert_eq!(
+                image.get_track_length(0, 0),
+                crate::TrackLength::Bits(format.get_approx_track_length(0))
+            );
+            assert!(decode(&image, format).unwrap() == data);
+        }
     }
 
     #[test]

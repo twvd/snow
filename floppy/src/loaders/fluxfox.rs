@@ -8,7 +8,7 @@ use crate::flux::{FluxTicks, NS_PER_TICK};
 use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
 use fluxfox::DiskImage;
-use fluxfox::prelude::{TrackDataEncoding, TrackDataResolution};
+use fluxfox::prelude::{TrackDataEncoding, TrackDataResolution, TrackDensity};
 use fluxfox::types::DiskCh;
 
 /// Fluxfox loader
@@ -35,7 +35,10 @@ impl FloppyImageLoader for Fluxfox {
             .context("Image has no track 0?")?
             .info();
         let floppytype = match (t0info.encoding, image.heads()) {
-            (TrackDataEncoding::Mfm, _) => FloppyType::Mfm144M,
+            (TrackDataEncoding::Mfm, _) => match TrackDensity::from(t0info.data_rate) {
+                TrackDensity::Double => FloppyType::Mfm720K,
+                _ => FloppyType::Mfm144M,
+            },
             (TrackDataEncoding::Gcr, 1) => FloppyType::Mac400K,
             (TrackDataEncoding::Gcr, 2) => FloppyType::Mac800K,
             _ => bail!(

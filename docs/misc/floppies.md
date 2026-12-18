@@ -21,7 +21,7 @@ menu does with them is in [frontend.md](frontend.md).
   a stream of bit cells, as the controller reads them. On a formatted track, the cells encode
   sectors: the blocks of data the guest's operating system reads and writes, 512 bytes on a Mac
   disk. GCR and MFM are the two ways the cells encode the sectors: GCR on 400K and 800K Mac
-  disks, MFM on 1.44MB disks.
+  disks, MFM on 720K and 1.44MB PC disks, which a SuperDrive also reads.
 - **Encode**: turn sectors into the bit cells of tracks, as a drive would format and write them.
 - **Decode**: read the sectors back from the bit cells of tracks, as a drive reads them.
 - **Writeback**: the guest's writes go back to the image the disk came from, while the guest uses
@@ -128,7 +128,7 @@ The `floppy` crate holds what isn't tied to a drive:
 
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
-  (`FloppyType`: 400K, 800K, 1.44MB), its title, its metadata and a write-protect flag.
+  (`FloppyType`: 400K, 800K, 720K, 1.44MB), its title, its metadata and a write-protect flag.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
   (`formatted_type()`, from the format byte of track 0's sectors: an 800K disk formatted
   one-sided is a 400K disk). It checks each sector as a drive does, and fails if one can't be
@@ -138,7 +138,8 @@ The `floppy` crate holds what isn't tied to a drive:
   order, with the tags of a GCR disk, its type, its title, and whether its image says it is
   write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
   isn't there. `encode()` turns it into a `FloppyBitData`: GCR for 400K and 800K disks, MFM
-  (through the optional fluxfox library) for 1.44MB disks.
+  (through the optional fluxfox library) for 720K and 1.44MB disks. A 720K disk can't be saved
+  as MOOF, whose reference has no 720K disk type.
 - **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
   the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
   parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,
