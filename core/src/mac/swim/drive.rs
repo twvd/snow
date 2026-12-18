@@ -1166,7 +1166,7 @@ mod tests {
         manager
             .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
             .unwrap();
-        assert_eq!(drv.status().title, "Blank");
+        assert_eq!(drv.status().title, "Blank disk 1");
         assert!(!drv.status().writeback_supported);
         // Only the types the drive's model takes
         let e = manager.insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mfm144M);

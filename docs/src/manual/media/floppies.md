@@ -52,6 +52,8 @@ You can also insert an empty floppy, which you can format and write to, with
 'Insert blank floppy'. Its submenu lists the sizes the drive takes: 400K/800K,
 and 1.44MB as well for the SuperDrive. A 400K/800K floppy is one or the
 other once you format it, on one side or both.
+Each blank floppy has a number, 'Blank disk 1', 'Blank disk 2' and so on, so that
+you can tell them apart.
 
 ## Ejecting floppies
 

@@ -365,6 +365,8 @@ impl FloppyAccessMode {
 pub struct FloppyManager {
     /// The disk last ejected from each drive, by the ids of its bus and of its slot
     last_ejected: HashMap<(String, String), AnyFloppyDisk>,
+    /// The blank disks made so far, which number the next
+    blanks: u32,
 }
 
 impl FloppyManager {
@@ -421,7 +423,8 @@ impl FloppyManager {
         drive.insert(disk).map_err(|(_, e)| e)
     }
 
-    /// Puts a blank disk of the type `floppy_type` in a drive. The disk has no file.
+    /// Puts a blank disk of the type `floppy_type` in a drive, titled "Blank disk" and its
+    /// number, from 1, so that two blank disks are told apart. The disk has no file.
     pub fn insert_blank(
         &mut self,
         info: &FloppyInfo,
@@ -431,7 +434,9 @@ impl FloppyManager {
         if !info.blank_formats.contains(&floppy_type) {
             bail!("This drive takes no blank {} disk", floppy_type);
         }
-        let bits = FloppyBitData::new(floppy_type, "Blank");
+        self.blanks += 1;
+        let title = format!("Blank disk {}", self.blanks);
+        let bits = FloppyBitData::new(floppy_type, &title);
         self.insert(drive, Self::make_bits_disk(info, bits, None, false)?)
     }
 
