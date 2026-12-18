@@ -41,6 +41,7 @@ const MTRON: usize = 0x21;
 const CURTRACK: usize = 0x22;
 const DRVCONN: usize = 0x24;
 const FMTTYPE: usize = 0x25;
+const FMTTYPE_SIDE_BIT: u8 = 0x20;
 const IMALIVE: usize = 0x28;
 const IMSK: usize = 0x2C;
 const OKTOGO: usize = 0x2E;
@@ -134,6 +135,8 @@ struct Operation {
 /// notices.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Drive {
+    /// An 800K drive instead of a 400K one
+    double_sided: bool,
     disk: Option<Box<Disk>>,
     /// A disk went in, and the controller hasn't seen it yet
     inserted: bool,
@@ -183,15 +186,25 @@ impl FdcSim {
         self.ram[PARAMETER_MEMORY..=0xFF].copy_from_slice(&parameter_memory);
         self.ram[CONSTANTS..CONSTANTS + CONSTANTS_2_5.len()].copy_from_slice(&CONSTANTS_2_5);
         self.ram[CONSTANTS + CONSTANT_ROM_ID] = self.rom_id;
-        self.ram[NOSIDES] = 1;
+        self.set_drive_type();
         self.ram[DRVCONN] = 0xFF;
-        self.ram[FMTTYPE] = 0x02;
         self.ram[DISKID] = 0x02;
         self.ram[CLAMPED] = if self.disk(0).is_some() { 0xFF } else { 0 };
         self.ready_at = self.now + START_TICKS;
         self.command_at = None;
         self.operation = None;
         self.parked = false;
+    }
+
+    /// What the controller says of its drive: one side or two
+    fn set_drive_type(&mut self) {
+        let double_sided = self.double_sided();
+        self.ram[NOSIDES] = if double_sided { 2 } else { 1 };
+        self.ram[FMTTYPE] = if double_sided {
+            FMTTYPE_SIDE_BIT | 0x02
+        } else {
+            0x02
+        };
     }
 
     fn drive(&self, index: usize) -> Option<&Drive> {
@@ -237,6 +250,11 @@ impl FdcSim {
     /// DSKDIAG: listening
     pub fn diag(&self) -> bool {
         self.now >= self.ready_at
+    }
+
+    /// An 800K drive instead of a 400K one
+    fn double_sided(&self) -> bool {
+        self.drive(0).is_some_and(|drive| drive.double_sided)
     }
 
     /// The controller clamps a disk put in its drive at once, and lets go of one taken out
@@ -377,7 +395,8 @@ impl FdcSim {
             RWTS_READ | RWTS_WRITE | RWTS_READ_BRUTE | RWTS_WRITE_BRUTE
         );
         if with_sector || matches!(op, RWTS_FORMAT_TRACK | RWTS_VERIFY_TRACK) {
-            if self.ram[SIDE] != 0 {
+            let sides = if self.double_sided() { 2 } else { 1 };
+            if self.ram[SIDE] >= sides {
                 return ERR_BAD_SIDE;
             }
             if self.ram[TRACK] >= TRACKS {
@@ -434,6 +453,8 @@ impl FdcSim {
         }
         let side = usize::from(self.ram[SIDE]);
         let track = usize::from(self.ram[TRACK]);
+        // The software can set one side for a drive of two
+        let two_sided_format = self.double_sided() && self.ram[NOSIDES] == 2;
         let Some(state) = self.drives[0].as_deref_mut() else {
             return ERR_OK;
         };
@@ -445,6 +466,16 @@ impl FdcSim {
             RWTS_READ | RWTS_READ_BRUTE | RWTS_WRITE | RWTS_WRITE_BRUTE
         ) {
             self.ram[CURTRACK] = self.ram[TRACK];
+            if disk.data.is_track_formatted(side, track) {
+                // The controller copies the format byte of every sector header it reads to
+                // DISKID, for writes too. An image doesn't hold it: this is the one the
+                // controller writes when formatting, with the sides of the disk.
+                self.ram[DISKID] = if disk.data.floppy_type == FloppyType::Mac800K {
+                    FMTTYPE_SIDE_BIT | 0x02
+                } else {
+                    0x02
+                };
+            }
         }
         let sectors = &mut disk.data;
         let first = sectors.track_sectors(side, track).map_or(0, |s| s.start);
@@ -470,7 +501,11 @@ impl FdcSim {
                 disk.written = true;
             }
             RWTS_FORMAT => {
-                sectors.format(sectors.floppy_type);
+                sectors.format(if two_sided_format {
+                    FloppyType::Mac800K
+                } else {
+                    FloppyType::Mac400K
+                });
                 disk.dirty = true;
                 disk.written = true;
             }
@@ -487,14 +522,18 @@ impl FdcSim {
 }
 
 impl Drive {
-    /// The drive takes a 400K disk, and gives back any other. A disk without tags, from a raw
-    /// image, gets tags of zeroes, which the Lisa reads and writes.
+    /// The drive takes a 400K disk, and an 800K one if it is an 800K drive, and gives back
+    /// any other. A disk without tags, from a raw image, gets tags of zeroes, which the Lisa
+    /// reads and writes.
     fn check(&self, disk: &mut Disk) -> Result<()> {
-        if disk.data.floppy_type != FloppyType::Mac400K {
-            bail!(
-                "'{}' is not a disk for this drive: a Lisa disk has 800 sectors",
+        match disk.data.floppy_type {
+            FloppyType::Mac400K => (),
+            FloppyType::Mac800K if self.double_sided => (),
+            FloppyType::Mac800K => bail!("'{}' is an 800K disk and this drive is 400K", disk.title),
+            _ => bail!(
+                "'{}' is not a disk for this drive: a Lisa disk has 800 or 1600 sectors",
                 disk.title
-            );
+            ),
         }
         let tags = disk.data.floppy_type.get_sector_count() * TAG_SIZE;
         disk.data.tags.resize(tags, 0);
@@ -559,7 +598,11 @@ impl FloppyFunction for Drive {
 
 impl DeviceOps for Drive {
     fn info(&self) -> &'static ModelInfo {
-        &INFO_400K
+        if self.double_sided {
+            &INFO_800K
+        } else {
+            &INFO_400K
+        }
     }
 
     fn config(&self) -> FunctionConfig {
@@ -598,32 +641,69 @@ impl BusOps for FdcSim {
             bail!("The floppy controller has a drive there already");
         }
         *place = Some(drive);
+        self.set_drive_type();
         Ok(())
     }
 }
 
-fn create(config: &DeviceConfig) -> Result<MadeDevice> {
+fn create_400k(config: &DeviceConfig) -> Result<MadeDevice> {
+    create(config, Drive::default())
+}
+
+fn create_800k(config: &DeviceConfig) -> Result<MadeDevice> {
+    create(
+        config,
+        Drive {
+            double_sided: true,
+            ..Drive::default()
+        },
+    )
+}
+
+fn create(config: &DeviceConfig, drive: Drive) -> Result<MadeDevice> {
     let FunctionConfig::Floppy = &config.function else {
         bail!("A floppy drive needs a floppy drive's config");
     };
-    Ok(MadeDevice::LisaFloppy(Box::default()))
+    Ok(MadeDevice::LisaFloppy(Box::new(drive)))
 }
+
+const LISA_FLOPPY: FloppyInfo = FloppyInfo {
+    images: FloppyImages::Mac,
+    blank_formats: &[FloppyType::Mac400K],
+    guest_ejects: true,
+    rpm_control: false,
+    writable: true,
+    form: FloppyForm::Sectors,
+};
 
 pub const INFO_400K: ModelInfo = ModelInfo {
     fits: MacModel::is_lisa,
     fixed: true,
-    create: Some(create),
+    create: Some(create_400k),
     ..ModelInfo::base(
         DeviceModel::Lisa400KDrive,
         "400K drive",
         BusKind::LisaFdc,
+        FunctionInfo::Floppy(LISA_FLOPPY),
+    )
+};
+
+/// The Lisa 2/10 can have one, for MacWorks Plus
+fn fits_800k(mac: MacModel) -> bool {
+    mac == MacModel::Lisa210
+}
+
+pub const INFO_800K: ModelInfo = ModelInfo {
+    fits: fits_800k,
+    fixed: true,
+    create: Some(create_800k),
+    ..ModelInfo::base(
+        DeviceModel::Lisa800KDrive,
+        "800K drive",
+        BusKind::LisaFdc,
         FunctionInfo::Floppy(FloppyInfo {
-            images: FloppyImages::Mac,
-            blank_formats: &[FloppyType::Mac400K],
-            guest_ejects: true,
-            rpm_control: false,
-            writable: true,
-            form: FloppyForm::Sectors,
+            blank_formats: &[FloppyType::Mac800K],
+            ..LISA_FLOPPY
         }),
     )
 };
@@ -633,10 +713,14 @@ mod tests {
     use super::*;
 
     /// A controller with the drive of its machine
-    fn controller(rom_id: u8) -> FdcSim {
+    fn controller(rom_id: u8, double_sided: bool) -> FdcSim {
         let mut fdc = FdcSim::new(rom_id);
         for slot in SLOT_IDS {
-            fdc.attach(slot, MadeDevice::LisaFloppy(Box::default()))
+            let drive = Drive {
+                double_sided,
+                ..Drive::default()
+            };
+            fdc.attach(slot, MadeDevice::LisaFloppy(Box::new(drive)))
                 .unwrap();
         }
         fdc
@@ -667,7 +751,7 @@ mod tests {
     }
 
     fn ready() -> FdcSim {
-        let mut fdc = controller(ROM_ID_2_5);
+        let mut fdc = controller(ROM_ID_2_5, false);
         fdc.tick(START_TICKS);
         fdc
     }
@@ -681,10 +765,10 @@ mod tests {
 
     #[test]
     fn not_listening_at_first() {
-        let mut fdc = controller(ROM_ID_2_5);
+        let mut fdc = controller(ROM_ID_2_5, false);
         assert!(!fdc.diag());
         assert_eq!(fdc.ram_read(0x18), 0xA8);
-        assert_eq!(controller(ROM_ID_2_10).ram_read(0x18), 0x88);
+        assert_eq!(controller(ROM_ID_2_10, false).ram_read(0x18), 0x88);
         fdc.tick(START_TICKS);
         assert!(fdc.diag());
     }
@@ -752,7 +836,7 @@ mod tests {
 
     #[test]
     fn parameter_memory_survives() {
-        let mut fdc = controller(ROM_ID_2_5);
+        let mut fdc = controller(ROM_ID_2_5, false);
         fdc.ram_write(0xC5, 0x12);
         fdc.ram_write(0x30, 0x34);
         fdc.reset();
@@ -761,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn takes_400k_disks_only() {
+    fn a_400k_drive_takes_400k_disks_only() {
         let mut drive = Drive::default();
         let disk = AnyFloppyDisk::Sectors(disk_of(FloppyType::Mac800K, false));
         assert!(FloppyFunction::insert(&mut drive, disk).is_err());
@@ -864,6 +948,33 @@ mod tests {
     }
 
     #[test]
+    fn a_format_sets_the_size_of_a_disk() {
+        let mut fdc = controller(ROM_ID_2_10, true);
+        fdc.tick(START_TICKS);
+        let floppy_type = |fdc: &FdcSim| fdc.disk(0).unwrap().data.floppy_type;
+
+        // The whole disk, on the sides NOSIDES says
+        fdc.insert(0, disk());
+        assert_eq!(rwts(&mut fdc, RWTS_FORMAT, 0, 0), ERR_OK);
+        assert_eq!(floppy_type(&fdc), FloppyType::Mac800K);
+        assert_eq!(rwts(&mut fdc, RWTS_READ, 1, 79), ERR_OK);
+        fdc.ram_write(NOSIDES, 1);
+        assert_eq!(rwts(&mut fdc, RWTS_FORMAT, 0, 0), ERR_OK);
+        assert_eq!(floppy_type(&fdc), FloppyType::Mac400K);
+
+        // Side 1 of a track of a 400K disk
+        fdc.ram_write(NOSIDES, 2);
+        fdc.insert(0, disk());
+        assert_eq!(rwts(&mut fdc, RWTS_FORMAT_TRACK, 1, 0), ERR_OK);
+        assert_eq!(floppy_type(&fdc), FloppyType::Mac800K);
+        assert_eq!(rwts(&mut fdc, RWTS_READ, 1, 0), ERR_OK);
+        assert_eq!(rwts(&mut fdc, RWTS_READ, 1, 1), ERR_READ);
+        assert_eq!(rwts(&mut fdc, RWTS_READ, 0, 1), ERR_OK);
+        assert_eq!(fdc.ram_read(DATA), 0x5A);
+        assert_eq!(fdc.ram_read(TAG), 0xAA);
+    }
+
+    #[test]
     fn write_protected_disk_refuses_writes() {
         let mut fdc = ready();
         fdc.insert(0, disk_of(FloppyType::Mac400K, true));
@@ -871,5 +982,67 @@ mod tests {
         fdc.ram[IMSK] |= MASK_LOWER;
         assert_eq!(fdc.validate(RWTS_READ), ERR_OK);
         assert_eq!(fdc.validate(RWTS_WRITE), 20);
+    }
+
+    fn double_sided_disk() -> Box<Disk> {
+        let mut disk = disk_of(FloppyType::Mac800K, false);
+        // Track 1 side 0, after the 24 of track 0, then its side 1
+        disk.data.data[24 * SECTOR_SIZE] = 0x10;
+        disk.data.data[36 * SECTOR_SIZE] = 0x11;
+        disk
+    }
+
+    #[test]
+    fn side_1_of_an_800k_disk() {
+        let mut fdc = controller(ROM_ID_2_10, true);
+        assert_eq!(fdc.ram_read(NOSIDES), 2);
+        assert_eq!(fdc.ram_read(FMTTYPE), 0x22);
+        fdc.insert(0, double_sided_disk());
+        fdc.ram[IMSK] |= MASK_LOWER;
+        fdc.ram_write(DRIVE, DRIVE_LOWER);
+        fdc.ram_write(TRACK, 1);
+        fdc.ram_write(SECTOR, 0);
+        fdc.ram_write(SIDE, 0);
+        fdc.perform(RWTS_READ);
+        assert_eq!(fdc.ram_read(DATA), 0x10);
+        assert_eq!(fdc.ram_read(DISKID), 0x22);
+        fdc.ram_write(SIDE, 1);
+        assert_eq!(fdc.validate(RWTS_READ), ERR_OK);
+        fdc.perform(RWTS_READ);
+        assert_eq!(fdc.ram_read(DATA), 0x11);
+    }
+
+    #[test]
+    fn drive_and_disk_sides() {
+        let mut fdc = controller(ROM_ID_2_10, false);
+        assert!(
+            fdc.drive_mut(0)
+                .unwrap()
+                .check(&mut double_sided_disk())
+                .is_err()
+        );
+        fdc.insert(0, disk());
+        fdc.ram[IMSK] |= MASK_LOWER;
+        fdc.ram_write(DRIVE, DRIVE_LOWER);
+        fdc.ram_write(SIDE, 1);
+        assert_eq!(fdc.validate(RWTS_READ), ERR_BAD_SIDE);
+
+        let mut fdc = controller(ROM_ID_2_10, true);
+        assert!(
+            fdc.drive_mut(0)
+                .unwrap()
+                .check(&mut double_sided_disk())
+                .is_ok()
+        );
+        fdc.insert(0, disk());
+        fdc.ram[IMSK] |= MASK_LOWER;
+        fdc.ram_write(DRIVE, DRIVE_LOWER);
+        fdc.ram_write(SIDE, 1);
+        assert_eq!(fdc.validate(RWTS_READ), ERR_OK);
+        assert_eq!(fdc.perform(RWTS_READ), ERR_READ);
+        fdc.ram_write(SIDE, 0);
+        fdc.ram[DISKID] = 0;
+        fdc.perform(RWTS_WRITE);
+        assert_eq!(fdc.ram_read(DISKID), 0x02);
     }
 }

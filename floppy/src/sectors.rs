@@ -104,8 +104,38 @@ impl FloppySectorData {
             .is_some_and(|i| self.formatted[i])
     }
 
-    /// Formats a side of a track: its sectors, and their tags if the disk has tags, are zeros
+    /// Makes a 400K disk an 800K one, whose side 1 isn't formatted
+    fn add_side_1(&mut self) {
+        let mut disk = Self::new_blank(FloppyType::Mac800K, &self.title);
+        if !self.tags.is_empty() {
+            disk.tags = vec![0; disk.floppy_type.get_sector_count() * TAG_SIZE];
+        }
+        let size = self.floppy_type.get_sector_size();
+        for track in 0..FLOPPY_MAX_TRACKS {
+            let (Some(from), Some(to), Some(i)) = (
+                self.track_sectors(0, track),
+                disk.track_sectors(0, track),
+                disk.track_index(0, track),
+            ) else {
+                continue;
+            };
+            disk.formatted[i] = self.is_track_formatted(0, track);
+            disk.data[to.start * size..to.end * size]
+                .copy_from_slice(&self.data[from.start * size..from.end * size]);
+            if !self.tags.is_empty() {
+                disk.tags[to.start * TAG_SIZE..to.end * TAG_SIZE]
+                    .copy_from_slice(&self.tags[from.start * TAG_SIZE..from.end * TAG_SIZE]);
+            }
+        }
+        *self = disk;
+    }
+
+    /// Formats a side of a track: its sectors, and their tags if the disk has tags, are zeros. A
+    /// 400K disk becomes an 800K one when its side 1 is formatted.
     pub fn format_track(&mut self, side: usize, track: usize) {
+        if side == 1 && self.floppy_type == FloppyType::Mac400K {
+            self.add_side_1();
+        }
         let (Some(i), Some(sectors)) = (
             self.track_index(side, track),
             self.track_sectors(side, track),
@@ -258,6 +288,23 @@ mod tests {
         assert!(!sectors.is_track_formatted(0, 80));
         sectors.format(FloppyType::Mac400K);
         assert!(sectors.is_track_formatted(0, 79));
+    }
+
+    #[test]
+    fn a_400k_disk_formatted_on_side_1_is_an_800k_disk() {
+        let data: Vec<u8> = (0..409600).map(|i| (i / 512) as u8).collect();
+        let mut sectors = FloppySectorData::new(&data, "Disk").unwrap();
+        sectors.tags = (0..800 * TAG_SIZE).map(|i| (i / TAG_SIZE) as u8).collect();
+        sectors.format_track(1, 79);
+        assert_eq!(sectors.floppy_type, FloppyType::Mac800K);
+        assert!(sectors.is_track_formatted(1, 79));
+        assert!(!sectors.is_track_formatted(1, 78));
+        // Side 0 keeps its sectors: track 36 starts at sector 408 of a side
+        let at = sectors.track_sectors(0, 36).unwrap().start;
+        assert_eq!(at, 2 * 408);
+        assert!(sectors.is_track_formatted(0, 36));
+        assert_eq!(sectors.data[at * 512], (408 % 256) as u8);
+        assert_eq!(sectors.tags[at * TAG_SIZE], (408 % 256) as u8);
     }
 
     #[test]
