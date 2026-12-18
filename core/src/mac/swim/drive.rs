@@ -440,7 +440,9 @@ impl FloppyDrive {
         }
     }
 
-    /// Returns true if drive's spindle motor is running
+    /// Returns true if drive's spindle motor is running. It runs only with a disk in: "the disk
+    /// motor is turned on if a disk is in the drive" (400K drive spec 699-0285-A, 3.2.7). The
+    /// specs of the 800K drive and of the SuperDrive don't say: every drive follows the 400K.
     pub(super) fn is_running(&self) -> bool {
         self.floppy_inserted && self.motor
     }
@@ -478,6 +480,8 @@ impl FloppyDrive {
             }
             DriveReg::INSTALLED => false,
             DriveReg::READY if !self.motor => self.drive_type.io_ready(),
+            // Ready needs "a diskette is in the drive" (800K drive ERS 669-0452-A, 3.2.4.12)
+            DriveReg::READY if !self.floppy_inserted => true,
             DriveReg::READY => !(self.not_ready < self.cycles),
             DriveReg::TKO => self.stream.track != 0,
             DriveReg::STEP => !self.motor || self.stepping < self.cycles,
@@ -488,7 +492,9 @@ impl FloppyDrive {
             DriveReg::RDDATA1 => self.drive_type.io_rddata1(),
             DriveReg::MFM => self.mfm,
             DriveReg::SUPERDRIVE => self.drive_type.io_superdrive(),
-            DriveReg::WRTPRT => !self.stream.write_protected,
+            // Low "when a write-protected disk is in the drive, or when no disk is in the
+            // drive" (400K drive spec 699-0285-A, 3.2.2; 800K drive ERS 669-0452-A, 3.2.4.9)
+            DriveReg::WRTPRT => self.floppy_inserted && !self.stream.write_protected,
             DriveReg::SWITCHED => self.switched,
             _ => {
                 warn!(
@@ -717,7 +723,7 @@ impl FloppyDrive {
 
     /// Gets the current state of the TACH (spindle motor tachometer) signal
     pub fn get_tacho(&self) -> bool {
-        if !self.motor || self.get_track_rpm() == 0 {
+        if !self.is_running() || self.get_track_rpm() == 0 {
             return false;
         }
 
@@ -732,6 +738,10 @@ impl FloppyDrive {
 
     /// Gets the physical disk bit currently under a head
     fn get_head_bit(&self, head: usize) -> bool {
+        // No disk, no flux transitions: the line stays at one level
+        if !self.floppy_inserted {
+            return true;
+        }
         // Garbage if drive is not yet ready
         if self.not_ready > self.cycles {
             return self.stream.weak_bit();
@@ -1188,6 +1198,32 @@ mod tests {
         assert!(!drv.status().writeback_enabled);
         // Turning it off is never refused
         drv.set_writeback(false).unwrap();
+    }
+
+    #[test]
+    fn an_empty_drive_reads_as_the_real_drives_do() {
+        for drive_type in [
+            DriveType::GCR400K,
+            DriveType::GCR800K,
+            DriveType::GCR800KPWM,
+            DriveType::SuperDrive,
+        ] {
+            let mut drv = drive(0, drive_type);
+            drv.write_drive_reg(DriveWriteReg::MOTORON as u8);
+            assert!(!drv.is_running());
+            assert!(drv.read_sense(DriveReg::CISTN as u8));
+            // Write-protected
+            assert!(!drv.read_sense(DriveReg::WRTPRT as u8));
+            let tacho = drv.get_tacho();
+            let rddata = drv.read_sense(DriveReg::RDDATA0 as u8);
+            for _ in 0..1000 {
+                drv.cycles += BASE_FREQUENCY / 1000;
+                // Not ready, no tachometer pulses, no data
+                assert!(drv.read_sense(DriveReg::READY as u8), "{:?}", drive_type);
+                assert_eq!(drv.get_tacho(), tacho, "{:?}", drive_type);
+                assert_eq!(drv.read_sense(DriveReg::RDDATA0 as u8), rddata);
+            }
+        }
     }
 
     #[test]
