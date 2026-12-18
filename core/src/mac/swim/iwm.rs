@@ -491,7 +491,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         // The same strobe with the drive enabled ejects
         swim.read(ENABLE);
@@ -499,7 +499,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -521,7 +521,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         swim.read(ENABLE);
         swim.read(DISABLE);
@@ -529,7 +529,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -572,6 +572,6 @@ mod tests {
         swim.read(CA2H);
         swim.read(LSTRBH);
         swim.read(LSTRBL);
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 }

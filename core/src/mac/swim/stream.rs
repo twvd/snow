@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use snow_floppy::flux::FluxTicks;
-use snow_floppy::{Floppy, FloppyImage, FloppyType, TrackLength, TrackType};
+use snow_floppy::{Floppy, FloppyImage, TrackLength, TrackType};
 
 use super::WeakBitRng;
 use crate::mac::maclc::pds_iie::disk::{CELLS, DskImage};
@@ -14,8 +14,8 @@ use crate::tickable::Ticks;
 #[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 enum Disk {
-    /// The disk in a Mac drive. A drive with none has a blank disk here.
-    Mac(FloppyImage),
+    /// The disk in a Mac drive, if it has one
+    Mac(Option<FloppyImage>),
     /// The disk in a 5.25" drive of an Apple IIe Card, if it has one. It isn't in save
     /// states: the frontend inserts it again.
     Apple525 {
@@ -74,13 +74,9 @@ pub struct FloppyStream {
 }
 
 impl FloppyStream {
-    /// The stream of a Mac drive, with a blank disk
+    /// The stream of a Mac drive, with no disk
     pub(super) fn new(double_sided: bool) -> Self {
-        Self::with_disk(
-            Disk::Mac(FloppyImage::new(FloppyType::Mac400K, "")),
-            4,
-            double_sided,
-        )
+        Self::with_disk(Disk::Mac(None), 4, double_sided)
     }
 
     /// The stream of a 5.25" drive, with no disk. It always says it spins: the Disk II
@@ -108,18 +104,26 @@ impl FloppyStream {
         }
     }
 
-    /// Gets the disk of a Mac drive
-    pub(super) fn floppy(&self) -> &FloppyImage {
+    /// Gets the disk of a Mac drive, if it has one
+    pub(super) fn floppy(&self) -> Option<&FloppyImage> {
         match &self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(floppy) => floppy.as_ref(),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
         }
     }
 
-    /// Gets the disk of a Mac drive, to change it
-    pub(super) fn floppy_mut(&mut self) -> &mut FloppyImage {
+    /// Gets the disk of a Mac drive, if it has one, to change it
+    pub(super) fn floppy_mut(&mut self) -> Option<&mut FloppyImage> {
         match &mut self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(floppy) => floppy.as_mut(),
+            Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
+        }
+    }
+
+    /// Puts a disk in a Mac drive, or takes it out with `None`. Returns the disk it held.
+    pub(super) fn set_floppy(&mut self, floppy: Option<FloppyImage>) -> Option<FloppyImage> {
+        match &mut self.disk {
+            Disk::Mac(held) => std::mem::replace(held, floppy),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
         }
     }
@@ -163,7 +167,7 @@ impl FloppyStream {
     /// Gets the head that reads and writes, from the level of the SEL line
     #[inline]
     pub fn head(&self, sel: bool) -> usize {
-        if !self.double_sided || self.floppy().get_side_count() == 1 || !sel {
+        if !self.double_sided || !sel || self.floppy().is_none_or(|f| f.get_side_count() == 1) {
             0
         } else {
             1
@@ -179,8 +183,8 @@ impl FloppyStream {
     #[inline]
     pub fn track_type(&self, head: usize) -> TrackType {
         match &self.disk {
-            Disk::Mac(floppy) => floppy.get_track_type(head, self.track),
-            Disk::Apple525 { .. } => TrackType::Bitstream,
+            Disk::Mac(Some(floppy)) => floppy.get_track_type(head, self.track),
+            Disk::Mac(None) | Disk::Apple525 { .. } => TrackType::Bitstream,
         }
     }
 
@@ -193,7 +197,8 @@ impl FloppyStream {
     /// Gets the physical disk bit currently under a head
     pub(crate) fn head_bit(&self, head: usize) -> bool {
         let floppy = match &self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(Some(floppy)) => floppy,
+            Disk::Mac(None) => return false,
             // No bit with no disk, or no track there
             Disk::Apple525 { image } => {
                 return image
@@ -218,7 +223,9 @@ impl FloppyStream {
     #[inline]
     pub fn next_bit(&mut self, head: usize) -> bool {
         let floppy = match &self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(Some(floppy)) => floppy,
+            // Nothing turns under the heads
+            Disk::Mac(None) => return false,
             // A 5.25" drive gives the bit the head leaves
             Disk::Apple525 { .. } => {
                 let bit = self.head_bit(head);
@@ -244,7 +251,7 @@ impl FloppyStream {
     /// Writes a bit to the current track position. A 5.25" drive doesn't write.
     #[inline]
     pub fn write_bit(&mut self, head: usize, bit: bool) {
-        if let Disk::Mac(floppy) = &mut self.disk
+        if let Disk::Mac(Some(floppy)) = &mut self.disk
             && !self.write_protected
         {
             floppy.set_track_bit(head, self.track, self.track_position, bit);
@@ -285,7 +292,9 @@ impl FloppyStream {
 
     /// Advances to the next flux transition on the track (flux tracks)
     pub fn next_transition(&mut self, head: usize) {
-        let floppy = self.floppy();
+        let Some(floppy) = self.floppy() else {
+            return;
+        };
         let TrackLength::Transitions(tlen) = floppy.get_track_length(head, self.track) else {
             unreachable!()
         };
