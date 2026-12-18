@@ -98,4 +98,18 @@ mod tests {
         sectors.write_protected = true;
         assert!(sectors.encode().unwrap().get_write_protect());
     }
+
+    #[test]
+    fn encoded_sectors_decode_back() {
+        for floppy_type in [FloppyType::Mac400K, FloppyType::Mac800K] {
+            let data: Vec<u8> = (0..floppy_type.get_logical_size())
+                .map(|i| (i / 512) as u8)
+                .collect();
+            let mut sectors = FloppySectorData::new(&data, "Disk").unwrap();
+            sectors.tags = vec![0x33; floppy_type.get_sector_count() * 12];
+            let bits = sectors.encode().unwrap();
+            assert_eq!(bits.formatted_type(), floppy_type);
+            assert_eq!(bits.decode().unwrap(), sectors);
+        }
+    }
 }
