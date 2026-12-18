@@ -35,7 +35,8 @@ data `D`, in the form the drive works on, and what goes with it:
 - `title`: the name of the disk, for the user;
 - `write_protected`: the drive records nothing on the disk;
 - `dirty`: the disk has writes that aren't saved to a file;
-- `writeback`: the writes go to the image file, as the drive stops.
+- `writeback`: the writes go to the image file;
+- `written` and `last_write`: when the drive last wrote, for the rule below.
 
 A disk has one owner at a time. While it is in a drive, the drive owns it, in the form it works
 on, which its `FloppyInfo` names (`form`): a Mac drive holds a `FloppyDisk<FloppyBitData>`, the
@@ -56,9 +57,13 @@ for the requests of the frontend that concern a floppy drive. It:
   one only if the sizes in its header fit the image. For a 5.25" drive, it loads a 5.25" image
   with `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
   without writeback, or with writeback. A refused load leaves the drive as it was;
-- **writes back** a disk, after each batch of instructions: when its writeback is on, it has
-  writes, and its drive's motor stopped (`FloppyFunction::take_activity()`); at once at
-  quit;
+- **writes back** a disk, after each batch of instructions, and while the machine is paused, when
+  its writeback is on, it has writes, and one of these comes first: its drive's motor stops
+  (`FloppyFunction::take_activity()`), or a second passes after its last write, or after its
+  writeback is turned on (`FloppyDisk::writeback_due()`). A drive notes each write in the disk's
+  `written` flag, and reads no clock; the manager notes the time. A disk is written back at once
+  when it leaves its drive, by a menu eject or another, and at quit. After a failed save, the next
+  try is at the next write or stop;
 - **takes the ejected disks** of the drives (`FloppyFunction::take_ejected()`), and writes them
   back if their writeback is on. It keeps the last disk ejected from each drive, moved and not
   copied, with its image file and its writeback setting, and tells the frontend with the

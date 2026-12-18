@@ -276,6 +276,7 @@ impl FloppyStream {
             disk.data
                 .set_track_bit(head, self.track, self.track_position, bit);
             disk.dirty = true;
+            disk.written = true;
         }
     }
 
