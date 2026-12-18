@@ -109,6 +109,21 @@ impl<D> FloppyDisk<D> {
     pub fn can_write_back(&self) -> bool {
         self.image.as_ref().is_some_and(|image| image.can_save())
     }
+
+    /// The disk with the data `data` in place of its own, and all that goes with it: its image
+    /// file, title, write-protect, writes and writeback setting
+    fn with_data<E>(self, data: E) -> FloppyDisk<E> {
+        FloppyDisk {
+            data,
+            image: self.image,
+            title: self.title,
+            write_protected: self.write_protected,
+            dirty: self.dirty,
+            writeback: self.writeback,
+            written: self.written,
+            last_write: self.last_write,
+        }
+    }
 }
 
 impl FloppyDisk<FloppyBitData> {
@@ -167,9 +182,53 @@ impl AnyFloppyDisk {
         with_disk!(self, disk => &disk.title)
     }
 
+    pub fn dirty(&self) -> bool {
+        with_disk!(self, disk => disk.dirty)
+    }
+
     /// The image file of the disk, if it has one
     pub fn image(&self) -> Option<&dyn ImageFile> {
         with_disk!(self, disk => disk.image.as_deref())
+    }
+
+    /// The image file of the disk is the file `path`, links followed
+    pub fn uses_image(&self, path: &Path) -> bool {
+        with_disk!(self, disk => disk.uses_image(path))
+    }
+
+    /// The form of the data of the disk
+    pub fn form(&self) -> FloppyForm {
+        match self {
+            Self::Bits(_) => FloppyForm::Bits,
+            Self::Sectors(_) => FloppyForm::Sectors,
+            Self::Bits525(_) => FloppyForm::Bits525,
+        }
+    }
+
+    /// Converts the disk to the form `form` of the drive it goes in: bits are decoded into
+    /// sectors, sectors are encoded into bits. All that goes with the data goes with it. A disk
+    /// that can't be converted comes back with the error: a disk of bits on which a sector
+    /// can't be read, such as a copy-protected disk, or a disk of a size the drive doesn't take.
+    pub fn convert_for_drive(self, form: FloppyForm) -> Result<Self, (Self, Error)> {
+        match (self, form) {
+            (Self::Bits(disk), FloppyForm::Sectors) => match disk.data.decode() {
+                Ok(sectors) => Ok(Self::Sectors(Box::new(disk.with_data(sectors)))),
+                Err(e) => Err((Self::Bits(disk), e)),
+            },
+            (Self::Sectors(disk), FloppyForm::Bits) => match disk.data.encode() {
+                Ok(bits) => Ok(Self::Bits(Box::new(disk.with_data(bits)))),
+                Err(e) => Err((Self::Sectors(disk), e)),
+            },
+            (disk, form) if disk.form() == form => Ok(disk),
+            (disk, form) => {
+                let e = anyhow!(
+                    "Incompatible disk for the drive: got a {} disk, want a {} disk",
+                    disk.form().disk_size(),
+                    form.disk_size()
+                );
+                Err((disk, e))
+            }
+        }
     }
 
     /// The disk, to look at or change what goes with it
@@ -347,6 +406,16 @@ pub enum FloppyForm {
     Bits525,
 }
 
+impl FloppyForm {
+    /// The size of the disks of this form, for messages
+    pub const fn disk_size(self) -> &'static str {
+        match self {
+            Self::Bits | Self::Sectors => "3.5\"",
+            Self::Bits525 => "5.25\"",
+        }
+    }
+}
+
 /// What a drive did since it was last asked, which decides when its disk is written back
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FloppyActivity {
@@ -376,12 +445,23 @@ impl FloppyAccessMode {
     }
 }
 
+/// Where the floppy manager holds a disk with writes that aren't saved, out of its drive
+enum KeptAt {
+    /// In the kept list, at this index
+    List(usize),
+    /// As the last ejected disk of the drive in this bus and slot
+    LastEjected((String, String)),
+}
+
 /// Does the file work for the floppy drives: loads image files into disks, puts disks in
 /// drives, and writes their writes back to their files
 #[derive(Default)]
 pub struct FloppyManager {
     /// The disk last ejected from each drive, by the ids of its bus and of its slot
     last_ejected: HashMap<(String, String), AnyFloppyDisk>,
+    /// The disks with writes that aren't saved, out of their drives and pushed out of the last
+    /// ejected slot of their drive by a later eject. Loading the file of one inserts it.
+    kept: Vec<AnyFloppyDisk>,
     /// The blank disks made so far, which number the next
     blanks: u32,
 }
@@ -391,6 +471,11 @@ impl FloppyManager {
     /// the image files of the disks in the other drives: a disk of one of them is refused (see
     /// `check_in_use()`). A refused load leaves the drive as it was. A disk whose image can't be
     /// written back goes in without writeback, with an error that says so.
+    ///
+    /// If the manager holds a disk of the file with writes that aren't saved, that disk goes in
+    /// the drive with its writes, and the file isn't read (see `insert_kept()`). It goes in
+    /// without writeback, so the file isn't changed: with writeback asked for, with an error that
+    /// says so.
     pub fn load(
         &mut self,
         info: &FloppyInfo,
@@ -399,8 +484,20 @@ impl FloppyManager {
         mode: FloppyAccessMode,
         in_use: &[PathBuf],
     ) -> Result<()> {
+        if let Some(at) = self.find_kept(path) {
+            let writeback = mode == FloppyAccessMode::Writeback;
+            let mode = if writeback {
+                FloppyAccessMode::NoWriteback
+            } else {
+                mode
+            };
+            self.insert_kept(info, drive, at, mode, in_use)?;
+            if writeback {
+                bail!("Writeback unavailable: the disk went in with writes that aren't saved");
+            }
+            return Ok(());
+        }
         let write_protected = mode == FloppyAccessMode::WriteProtected;
-        let writeback = mode == FloppyAccessMode::Writeback;
         let cannot_load = |e: Error| anyhow!("Cannot load image '{}': {:?}", path.display(), e);
         let mut disk = match info.form {
             FloppyForm::Bits => {
@@ -433,7 +530,9 @@ impl FloppyManager {
         };
         Self::check_in_use(path, in_use)?;
         // A refused writeback is reported once the disk is in
-        let writeback = disk.as_mut().set_writeback(writeback);
+        let writeback = disk
+            .as_mut()
+            .set_writeback(mode == FloppyAccessMode::Writeback);
         self.insert(drive, disk)?;
         writeback
     }
@@ -449,6 +548,86 @@ impl FloppyManager {
             bail!("This image is already in a drive");
         }
         Ok(())
+    }
+
+    /// The disk of the image file `path` that has writes that aren't saved, out of its drive:
+    /// in the kept list, or the last ejected disk of a drive
+    fn find_kept(&self, path: &Path) -> Option<KeptAt> {
+        let of_path = |disk: &AnyFloppyDisk| disk.dirty() && disk.uses_image(path);
+        if let Some(index) = self.kept.iter().position(of_path) {
+            return Some(KeptAt::List(index));
+        }
+        self.last_ejected
+            .iter()
+            .find(|(_, disk)| of_path(disk))
+            .map(|(key, _)| KeptAt::LastEjected(key.clone()))
+    }
+
+    /// Takes the disk at `at` out of the manager
+    fn take_kept(&mut self, at: &KeptAt) -> AnyFloppyDisk {
+        match at {
+            KeptAt::List(index) => self.kept.remove(*index),
+            KeptAt::LastEjected(key) => self.last_ejected.remove(key).unwrap(),
+        }
+    }
+
+    /// Puts a disk taken out with `take_kept()` back where it was
+    fn put_back(&mut self, at: KeptAt, disk: AnyFloppyDisk) {
+        match at {
+            KeptAt::List(index) => self.kept.insert(index, disk),
+            KeptAt::LastEjected(key) => {
+                self.last_ejected.insert(key, disk);
+            }
+        }
+    }
+
+    /// Puts the disk at `at`, which has writes that aren't saved, in a drive, converted to the
+    /// form the drive takes, with the access `mode`. It is refused write-protected: a
+    /// write-protected disk is never written back to its file, so its writes would be stuck.
+    /// A disk refused for that, or because its file is in another drive, stays where it was, as
+    /// it was. A disk the drive itself refuses goes back in the form of that drive: it is
+    /// converted again when another drive needs it.
+    fn insert_kept(
+        &mut self,
+        info: &FloppyInfo,
+        drive: &mut dyn FloppyFunction,
+        at: KeptAt,
+        mode: FloppyAccessMode,
+        in_use: &[PathBuf],
+    ) -> Result<()> {
+        let disk = self.take_kept(&at);
+        let refused = if mode == FloppyAccessMode::WriteProtected {
+            Err(anyhow!(
+                "'{}' has writes that aren't saved: load it writable to get them back",
+                disk.title()
+            ))
+        } else {
+            disk.image()
+                .map_or(Ok(()), |image| Self::check_in_use(image.path(), in_use))
+        };
+        if let Err(e) = refused {
+            self.put_back(at, disk);
+            return Err(e);
+        }
+        let result = disk
+            .convert_for_drive(info.form)
+            .and_then(|disk| drive.insert(disk));
+        if let Err((disk, e)) = result {
+            self.put_back(at, disk);
+            return Err(e);
+        }
+        // Its writeback once the drive holds it: a refused disk keeps its own
+        let mut disk = drive.disk_mut().context("The drive holds no disk")?;
+        disk.set_writeback(mode == FloppyAccessMode::Writeback)
+    }
+
+    /// Keeps `disk`, pushed out of the last ejected slot of its drive, if it has writes that
+    /// aren't saved
+    fn keep(&mut self, disk: AnyFloppyDisk) {
+        if disk.dirty() {
+            info!("Floppy: keeping the writes of '{}'", disk.title());
+            self.kept.push(disk);
+        }
     }
 
     /// Puts a disk in a drive. A disk already there is ejected first.
@@ -560,8 +739,12 @@ impl FloppyManager {
             Ok(())
         };
         let title = disk.title().to_owned();
-        self.last_ejected
-            .insert((bus.to_owned(), slot.to_owned()), disk);
+        if let Some(pushed_out) = self
+            .last_ejected
+            .insert((bus.to_owned(), slot.to_owned()), disk)
+        {
+            self.keep(pushed_out);
+        }
         Some((title, saved))
     }
 
@@ -571,10 +754,12 @@ impl FloppyManager {
             .contains_key(&(bus.to_owned(), slot.to_owned()))
     }
 
-    /// Puts the disk last ejected from the drive in a slot back in it. `in_use` lists the image
-    /// files of the disks in the other drives, as for `load()`.
+    /// Puts the disk last ejected from the drive in a slot back in it. Another drive that refused
+    /// the disk may have left it converted to its form: it is converted back. `in_use` lists the
+    /// image files of the disks in the other drives, as for `load()`.
     pub fn reinsert(
         &mut self,
+        info: &FloppyInfo,
         bus: &str,
         slot: &str,
         drive: &mut dyn FloppyFunction,
@@ -592,10 +777,12 @@ impl FloppyManager {
             self.last_ejected.insert(key, disk);
             return Err(e);
         }
-        drive.insert(disk).map_err(|(disk, e)| {
-            self.last_ejected.insert(key, disk);
-            e
-        })
+        disk.convert_for_drive(info.form)
+            .and_then(|disk| drive.insert(disk))
+            .map_err(|(disk, e)| {
+                self.last_ejected.insert(key, disk);
+                e
+            })
     }
 
     /// Saves the disk last ejected from the drive in a slot to a new image file `path`. A disk

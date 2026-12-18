@@ -68,9 +68,14 @@ If your emulated system ejected your floppy and you want to re-insert it
 including any changes that were made, you can click 'Re-insert last ejected floppy'
 in the menu for that drive.
 
-Note: if you do not use 'Re-insert last ejected floppy' but instead load the
-original image after the OS has written to it, the OS will not recognize it as
-the same floppy!
+If the floppy had changes that weren't saved, loading its image again inserts
+the floppy with its changes, not the image as it is on disk, and without
+writeback, so the image isn't changed. Snow keeps such a
+floppy in memory until you load its image again, even after you eject other
+floppies. It can't be loaded write-protected while it has changes. The kept
+floppies stay when another machine starts: another ROM or a workspace. A floppy
+with changes still in a drive is then ejected, and kept too. The kept floppies
+aren't in save states, and are lost when you load a save state or quit Snow.
 
 To forcibly eject a floppy, use the 'Force eject' menu item. This is equivalent
 to using a paperclip to forcibly eject a floppy on real hardware.

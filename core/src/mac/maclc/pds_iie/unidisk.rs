@@ -1285,6 +1285,151 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_with_writes_goes_from_the_unidisk_to_a_mac_drive() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyDiskMut, FloppyManager};
+        use crate::mac::swim::drive::{DriveType, FloppyDrive, INFO_800K};
+
+        let (FunctionInfo::Floppy(info), FunctionInfo::Floppy(mac_info)) =
+            (INFO.function, INFO_800K.function)
+        else {
+            unreachable!()
+        };
+        let mut manager = FloppyManager::default();
+        let mut unidisk = UniDisk::new();
+        let file = TestFile::new("moving.po", &vec![0; 1600 * 512]);
+        manager
+            .load(
+                &info,
+                &mut unidisk,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(unidisk.put_block(5, &[0x5A; BLOCK_SIZE]), 0);
+        unidisk.eject();
+        manager.take_ejected("Floppy:PDS_LC.0", "U", &mut unidisk);
+
+        // Loading the file in a Mac drive takes the disk, as bits
+        let mut mac = FloppyDrive::new(DriveType::GCR800K);
+        manager
+            .load(
+                &mac_info,
+                &mut mac,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        let Some(FloppyDiskMut::Bits(disk)) = mac.disk_mut() else {
+            panic!("No disk of bits");
+        };
+        assert!(disk.dirty);
+        let sectors = disk.data.decode().unwrap();
+        assert_eq!(
+            &sectors.data[5 * BLOCK_SIZE..6 * BLOCK_SIZE],
+            &[0x5A; BLOCK_SIZE]
+        );
+        // The file is as it was
+        assert_eq!(std::fs::read(&file.0).unwrap(), vec![0; 1600 * 512]);
+    }
+
+    #[test]
+    fn a_kept_disk_the_unidisk_refuses_stays_kept() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyDiskMut, FloppyManager};
+        use crate::mac::swim::drive::{DriveType, FloppyDrive, INFO_SUPERDRIVE};
+
+        let (FunctionInfo::Floppy(info), FunctionInfo::Floppy(mac_info)) =
+            (INFO.function, INFO_SUPERDRIVE.function)
+        else {
+            unreachable!()
+        };
+        let mut manager = FloppyManager::default();
+        let mut mac = FloppyDrive::new(DriveType::SuperDrive);
+        let file = TestFile::new("big.img", &vec![0; 2880 * 512]);
+        manager
+            .load(
+                &mac_info,
+                &mut mac,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        let Some(FloppyDiskMut::Bits(disk)) = mac.disk_mut() else {
+            panic!("No disk of bits");
+        };
+        disk.dirty = true;
+        FloppyFunction::eject(&mut mac);
+        manager.take_ejected("SWIM", "1", &mut mac);
+
+        // The UniDisk takes no 1.44MB disk: the disk stays kept
+        let mut unidisk = UniDisk::new();
+        let e = manager.load(
+            &info,
+            &mut unidisk,
+            &file.0,
+            FloppyAccessMode::NoWriteback,
+            &[],
+        );
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with("Cannot insert UniDisk 3.5 image"), "{e}");
+        assert!(FloppyFunction::status(&unidisk).ejected);
+
+        // It goes back in the SuperDrive with its writes
+        manager
+            .load(
+                &mac_info,
+                &mut mac,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert!(mac.status().dirty);
+    }
+
+    #[test]
+    fn a_disk_the_unidisk_refused_goes_back_in_its_mac_drive() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyDiskMut, FloppyManager};
+        use crate::mac::swim::drive::{DriveType, FloppyDrive, INFO_SUPERDRIVE};
+
+        let (FunctionInfo::Floppy(info), FunctionInfo::Floppy(mac_info)) =
+            (INFO.function, INFO_SUPERDRIVE.function)
+        else {
+            unreachable!()
+        };
+        let mode = FloppyAccessMode::NoWriteback;
+        let mut manager = FloppyManager::default();
+        let mut mac = FloppyDrive::new(DriveType::SuperDrive);
+        let file = TestFile::new("hd.img", &vec![0; 2880 * 512]);
+        manager
+            .load(&mac_info, &mut mac, &file.0, mode, &[])
+            .unwrap();
+        let Some(FloppyDiskMut::Bits(disk)) = mac.disk_mut() else {
+            panic!("No disk of bits");
+        };
+        disk.dirty = true;
+        FloppyFunction::eject(&mut mac);
+        manager.take_ejected("SWIM", "1", &mut mac);
+
+        // A 1.44MB disk: refused, but converted to sectors
+        let mut unidisk = UniDisk::new();
+        manager
+            .load(&info, &mut unidisk, &file.0, mode, &[])
+            .unwrap_err();
+        assert!(FloppyFunction::status(&unidisk).ejected);
+
+        manager
+            .reinsert(&mac_info, "SWIM", "1", &mut mac, &[])
+            .unwrap();
+        assert!(matches!(mac.disk_mut(), Some(FloppyDiskMut::Bits(disk)) if disk.dirty));
+    }
+
+    #[test]
     fn a_unidisk_writes_its_disk_back() {
         use super::super::disk::tests::TestFile;
         use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager, WRITEBACK_DELAY};

@@ -60,3 +60,9 @@ want to keep the disk image from after the state load, you **must**
 
 Floppy images are also stored in the save state but are never actively written back as
 the emulator runs and therefore do not need special attention.
+
+Loading a save state replaces the whole emulated system. The floppies of the system that was
+running are dropped, including the [kept floppies](../manual/media/floppies.md), and their
+unsaved changes are lost. Floppies with writeback on are written back to their image files
+first. If that fails, for example because the file can't be written, Snow doesn't warn you: the
+error is only in the log, and the changes are lost.
