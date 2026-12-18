@@ -635,7 +635,7 @@ another device there, remove the one in the slot first with `remove_device()`. W
 a device that is there has a command of its own, as every method of a function has:
 `EthernetSetLink` for an Ethernet link, `CdromSetFolder` for a CD-ROM drive's folder.
 
-The media commands are `LoadMedia`, `EjectMedia`, `InsertFloppyImage` (a floppy image already in
+The media commands are `LoadMedia`, `EjectMedia`, `LoadFloppyBytes` (a floppy image already in
 memory) and `BranchDisk` (a hard disk carries on from a copy of its image). `LoadMedia` on a hard
 disk replaces its image, on a drive that offers it (`HardDiskFunction::load()`, such as an HD20 on
 its chain); a SCSI hard disk refuses it, and is removed and added instead. A floppy drive also

@@ -15,8 +15,8 @@ use anyhow::{Context, Error, Result, anyhow, bail};
 use log::*;
 use serde::{Deserialize, Serialize};
 use snow_floppy::files::{self, FloppyDataRef, ImageFile};
-use snow_floppy::loaders::{FloppyImageSaver, Moof};
-use snow_floppy::{Floppy, FloppyBitData};
+use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
+use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 
 use super::{FloppyFunction, FloppyInfo};
 
@@ -268,6 +268,53 @@ impl FloppyManager {
     /// Puts a disk in a drive. A disk already there is ejected first.
     pub fn insert(&mut self, drive: &mut dyn FloppyFunction, disk: AnyFloppyDisk) -> Result<()> {
         drive.insert(disk).map_err(|(_, e)| e)
+    }
+
+    /// Puts a blank disk of the type `floppy_type` in a drive. The disk has no file.
+    pub fn insert_blank(
+        &mut self,
+        info: &FloppyInfo,
+        drive: &mut dyn FloppyFunction,
+        floppy_type: FloppyType,
+    ) -> Result<()> {
+        if !info.blank_formats.contains(&floppy_type) {
+            bail!("This drive takes no blank {} disk", floppy_type);
+        }
+        let bits = FloppyBitData::new(floppy_type, "Blank");
+        self.insert(drive, Self::make_bits_disk(info, bits, None, false)?)
+    }
+
+    /// Puts the disk of an image that isn't a file in a drive, such as a disk built into the
+    /// frontend. The disk has no file.
+    pub fn load_bytes(
+        &mut self,
+        info: &FloppyInfo,
+        drive: &mut dyn FloppyFunction,
+        bytes: &[u8],
+        write_protected: bool,
+    ) -> Result<()> {
+        let bits = Autodetect::load(bytes, None)?;
+        self.insert(
+            drive,
+            Self::make_bits_disk(info, bits, None, write_protected)?,
+        )
+    }
+
+    /// A disk of bits, for a drive that takes one
+    fn make_bits_disk(
+        info: &FloppyInfo,
+        bits: FloppyBitData,
+        image: Option<Box<dyn ImageFile>>,
+        write_protected: bool,
+    ) -> Result<AnyFloppyDisk> {
+        if info.form != Some(FloppyForm::Bits) {
+            bail!("This drive takes no disk from memory");
+        }
+        Ok(AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(
+            bits,
+            image,
+            write_protected,
+        ))))
     }
 
     /// Saves the disk in a drive to a new MOOF image file, `path`

@@ -23,7 +23,7 @@ use crate::cpu_m68k::{
     CpuM68000, CpuM68020, CpuM68030, CpuM68040, FPU_M68040, FPU_M68881, FPU_M68882, FPU_NONE,
 };
 use crate::debuggable::{Debuggable, DebuggableProperties};
-use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDisk, FloppyManager};
+use crate::devices::floppy_manager::FloppyManager;
 use crate::devices::{
     AppleIIeCardFunction, BusOps, DeviceConfig, DisplayHandle, FunctionConfig, FunctionMut,
     FunctionStatus, RefusedDevice, bus_id, complete_device_configs,
@@ -1478,10 +1478,18 @@ impl Tickable for Emulator {
                             card.set_game_port(port);
                         }
                     }
-                    EmulatorCommand::InsertFloppyImage(bus, slot, img, wp) => {
-                        let disk = AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(*img, None, wp)));
-                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.insert(drive, disk)
+                    EmulatorCommand::InsertBlankFloppy(bus, slot, floppy_type) => {
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.insert_blank(info, drive, floppy_type)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::LoadFloppyBytes(bus, slot, bytes, wp) => {
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.load_bytes(info, drive, &bytes, wp)
                         });
                         if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));

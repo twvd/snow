@@ -59,6 +59,8 @@ for the requests of the frontend that concern a floppy drive. It:
   `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
   "Save last ejected image..." saves it as MOOF. The status of a drive (`FloppyStatus`) says
   whether the manager holds such a disk;
+- **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists, and
+  the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
 - **saves** the disk in a drive to a new MOOF image.
 
 The disks the manager holds outlive the machine. When an emulator quits, the frontend takes its
@@ -144,11 +146,12 @@ Neither is in save states: the user inserts the disk again after loading a state
 
 ## The frontend
 
-The frontend asks the emulator to load an image into a drive, eject its disk, save it, or turn
-its writeback on or off. Before it loads a MOOF image that isn't write-protected, it decides on
-writeback, as the user chose in Floppy > Writeback (ask, always, never), and asks for it with the
-load (`LoadFloppy`). For an image it can't write back, it can offer to save a MOOF copy next to
-the image and load that instead (Floppy > Convert to MOOF).
+The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a
+disk, save it, or turn its writeback on or off. It never holds a disk. Before it loads a MOOF
+image that isn't write-protected, it decides on writeback, as the user chose in Floppy >
+Writeback (ask, always, never), and asks for it with the load (`LoadFloppy`). For an image it
+can't write back, it can offer to save a MOOF copy next to the image and load that instead
+(Floppy > Convert to MOOF).
 
 Once the image file is picked, one function decides what it can of the load
 (`floppy_load_options()`, which holds the rules of write protection and writeback) into a

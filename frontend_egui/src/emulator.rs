@@ -41,8 +41,7 @@ use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
 use snow_core::tickable::{Tickable, Ticks};
 use snow_core::types::LatchingEvent;
-use snow_floppy::loaders::FloppyImageLoader;
-use snow_floppy::{FloppyBitData, FloppyType};
+use snow_floppy::FloppyType;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -913,16 +912,10 @@ impl EmulatorState {
         for drive in self.floppy_slots() {
             if drive.takes_mac_images() && drive.status.ejected {
                 sender
-                    .send(EmulatorCommand::InsertFloppyImage(
+                    .send(EmulatorCommand::LoadFloppyBytes(
                         drive.bus,
                         drive.slot,
-                        Box::new(
-                            snow_floppy::loaders::Moof::load(
-                                include_bytes!("../assets/BlueSCSI Toolbox.moof"),
-                                None,
-                            )
-                            .unwrap(),
-                        ),
+                        include_bytes!("../assets/BlueSCSI Toolbox.moof").to_vec(),
                         true,
                     ))
                     .unwrap();
@@ -966,11 +959,10 @@ impl EmulatorState {
         };
 
         sender
-            .send(EmulatorCommand::InsertFloppyImage(
+            .send(EmulatorCommand::InsertBlankFloppy(
                 bus.to_string(),
                 slot.to_string(),
-                Box::new(FloppyBitData::new(t, "Blank")),
-                false,
+                t,
             ))
             .unwrap();
     }

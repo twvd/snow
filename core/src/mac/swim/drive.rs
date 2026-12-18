@@ -1112,6 +1112,30 @@ mod tests {
     }
 
     #[test]
+    fn the_manager_makes_blank_and_built_in_disks() {
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        assert_eq!(drv.status().title, "Blank");
+        assert!(!drv.status().writeback_supported);
+        // Only the types the drive's model takes
+        let e = manager.insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mfm144M);
+        assert!(e.is_err());
+
+        let mut bytes = vec![];
+        let blank = FloppyBitData::new(FloppyType::Mac400K, "Built in");
+        Moof::write(&blank, &mut bytes).unwrap();
+        manager
+            .load_bytes(&MAC_FLOPPY, &mut drv, &bytes, true)
+            .unwrap();
+        assert_eq!(drv.status().title, "Built in");
+        assert!(drv.stream.disk().unwrap().write_protected);
+        assert!(!drv.status().writeback_supported);
+    }
+
+    #[test]
     fn eject_hands_over_the_disk_once() {
         let mut drv = drive(0, DriveType::GCR800K);
         drv.insert(AnyFloppyDisk::Bits(Box::new(blank("blank", false))))
