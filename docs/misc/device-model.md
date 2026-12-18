@@ -590,11 +590,9 @@ pub trait FloppyFunction {
 
     // What only some drives can do, which the FloppyInfo of their ModelInfo says.
     // Refused by default.
-    // For a drive with no `form`, which loads its own image files
-    fn load(&mut self, path: &Path, read_only: bool) -> Result<()>;
     fn set_rpm_adjustment(&mut self, rpm: i32) -> Result<()>;
 
-    // Called by the floppy manager, for a drive with a `form` (see floppies.md).
+    // Called by the floppy manager (see floppies.md).
     // Puts a disk in the drive; a refused disk comes back
     fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)>;
     // Takes the disk ejected since the last call

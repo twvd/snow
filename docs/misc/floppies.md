@@ -38,8 +38,9 @@ data `D`, in the form the drive works on, and what goes with it:
 - `writeback`: the writes go to the image file, as the drive stops.
 
 A disk has one owner at a time. While it is in a drive, the drive owns it, in the form it works
-on: a Mac drive holds a `FloppyDisk<FloppyBitData>`, the UniDisk 3.5 a
-`FloppyDisk<FloppySectorData>`. When a disk moves, it is an
+on, which its `FloppyInfo` names (`form`): a Mac drive holds a `FloppyDisk<FloppyBitData>`, the
+UniDisk 3.5 a `FloppyDisk<FloppySectorData>`, a 5.25" drive a `FloppyDisk<Floppy525BitData>`.
+When a disk moves, it is an
 **`AnyFloppyDisk`**, an enum with one case for each form, boxed: a drive checks the form when it
 takes the disk, and never again. A drive lends its disk to the manager as a **`FloppyDiskMut`**,
 the same cases with a borrow.
@@ -52,9 +53,9 @@ for the requests of the frontend that concern a floppy drive. It:
   a drive of sectors, it loads a 2IMG, DiskCopy 4.2 or raw image with
   `files::load_block_image()`. A raw image has no header, and its first block could look like
   the header of another format: so no other format is looked for, and a DiskCopy 4.2 image is
-  one only if the sizes in its header fit the image. A `FloppyAccessMode` says how the disk
-  goes in: write-protected, without writeback, or with writeback. A refused load leaves the
-  drive as it was;
+  one only if the sizes in its header fit the image. For a 5.25" drive, it loads a 5.25" image
+  with `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
+  without writeback, or with writeback. A refused load leaves the drive as it was;
 - **writes back** a disk, after each batch of instructions: when its writeback is on, it has
   writes, and its drive's motor stopped (`FloppyFunction::take_activity()`); at once at
   quit;
@@ -71,9 +72,6 @@ for the requests of the frontend that concern a floppy drive. It:
 The disks the manager holds outlive the machine. When an emulator quits, the frontend takes its
 manager (`Emulator::take_floppies()`), and gives it to the next emulator (`set_floppies()`): for
 another ROM, a workspace or a save state. They are lost when Snow quits.
-
-A drive whose `FloppyInfo` has no `form` loads its own files, with `FloppyFunction::load()`: the
-manager passes the request on.
 
 ## The floppy crate
 
@@ -145,9 +143,9 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
   ejects the disk with the CONTROL command; the manager then keeps it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
-  `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. The
-  drive loads its own files, with `files::load_525()`: a .dsk, .do, .po, 2IMG or WOZ image. It
-  never writes.
+  `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. It
+  takes a disk from a .dsk, .do, .po, 2IMG or WOZ image. It never writes: its disks are
+  write-protected.
 
 The disk of neither is in save states: the user inserts it again after loading a state.
 

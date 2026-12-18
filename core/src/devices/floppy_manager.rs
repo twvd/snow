@@ -17,7 +17,7 @@ use log::*;
 use serde::{Deserialize, Serialize};
 use snow_floppy::files::{self, FloppyDataRef, ImageFile};
 use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
-use snow_floppy::{Floppy, FloppyBitData, FloppySectorData, FloppyType};
+use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, FloppySectorData, FloppyType};
 
 use super::{FloppyFunction, FloppyInfo};
 
@@ -100,6 +100,7 @@ macro_rules! with_disk {
         match $value {
             Self::Bits($disk) => $body,
             Self::Sectors($disk) => $body,
+            Self::Bits525($disk) => $body,
         }
     };
 }
@@ -111,6 +112,8 @@ pub enum AnyFloppyDisk {
     Bits(Box<FloppyDisk<FloppyBitData>>),
     /// A disk of sectors, for a drive that reads blocks
     Sectors(Box<FloppyDisk<FloppySectorData>>),
+    /// A 5.25" disk of bits, for a 5.25" drive
+    Bits525(Box<FloppyDisk<Floppy525BitData>>),
 }
 
 impl AnyFloppyDisk {
@@ -123,6 +126,7 @@ impl AnyFloppyDisk {
         match self {
             Self::Bits(disk) => FloppyDiskMut::Bits(disk),
             Self::Sectors(disk) => FloppyDiskMut::Sectors(disk),
+            Self::Bits525(disk) => FloppyDiskMut::Bits525(disk),
         }
     }
 }
@@ -133,6 +137,8 @@ pub enum FloppyDiskMut<'a> {
     Bits(&'a mut FloppyDisk<FloppyBitData>),
     /// A disk of sectors, in a drive that reads blocks
     Sectors(&'a mut FloppyDisk<FloppySectorData>),
+    /// A 5.25" disk of bits, in a 5.25" drive
+    Bits525(&'a mut FloppyDisk<Floppy525BitData>),
 }
 
 impl FloppyDiskMut<'_> {
@@ -166,11 +172,13 @@ impl FloppyDiskMut<'_> {
         Ok(())
     }
 
-    /// The disk as bits: a disk of sectors is encoded
+    /// The disk as the bits of a 3.5" disk: a disk of sectors is encoded. A 5.25" disk has
+    /// none.
     pub fn bits(&self) -> Result<Cow<'_, FloppyBitData>> {
         Ok(match self {
             Self::Bits(disk) => Cow::Borrowed(&disk.data),
             Self::Sectors(disk) => Cow::Owned(disk.data.encode()?),
+            Self::Bits525(_) => bail!("A 5.25\" disk can't be saved as a 3.5\" disk"),
         })
     }
 
@@ -192,6 +200,7 @@ impl FloppyDiskMut<'_> {
                 FloppyDataRef::Sectors(&disk.data),
                 &mut disk.dirty,
             ),
+            Self::Bits525(_) => bail!("Snow doesn't write 5.25\" images"),
         };
         image
             .as_mut()
@@ -211,6 +220,8 @@ pub enum FloppyForm {
     /// The data of the sectors (`FloppySectorData`), for a drive that reads and writes blocks,
     /// such as the UniDisk 3.5
     Sectors,
+    /// The bits of the tracks of a 5.25" disk (`Floppy525BitData`), for a 5.25" drive
+    Bits525,
 }
 
 /// What a drive did since it was last asked, which decides when its disk is written back
@@ -263,15 +274,8 @@ impl FloppyManager {
     ) -> Result<()> {
         let write_protected = mode == FloppyAccessMode::WriteProtected;
         let writeback = mode == FloppyAccessMode::Writeback;
-        let Some(form) = info.form else {
-            // A drive that loads its own files
-            if writeback {
-                bail!("This drive has no writeback");
-            }
-            return drive.load(path, write_protected);
-        };
         let cannot_load = |e: Error| anyhow!("Cannot load image '{}': {:?}", path.display(), e);
-        let mut disk = match form {
+        let mut disk = match info.form {
             FloppyForm::Bits => {
                 let (data, image) = files::load(path).map_err(cannot_load)?;
                 let bits = data.into_bits().map_err(cannot_load)?;
@@ -288,6 +292,16 @@ impl FloppyManager {
                     Some(image),
                     write_protected,
                 )))
+            }
+            FloppyForm::Bits525 => {
+                let (data, image) = files::load_525(path).map_err(cannot_load)?;
+                let title = image
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // The drive never writes
+                AnyFloppyDisk::Bits525(Box::new(FloppyDisk::new(data, Some(image), title, true)))
             }
         };
         // A refused writeback is reported once the disk is in
@@ -338,7 +352,7 @@ impl FloppyManager {
         image: Option<Box<dyn ImageFile>>,
         write_protected: bool,
     ) -> Result<AnyFloppyDisk> {
-        if info.form != Some(FloppyForm::Bits) {
+        if info.form != FloppyForm::Bits {
             bail!("This drive takes no disk from memory");
         }
         Ok(AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(

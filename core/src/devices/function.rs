@@ -22,12 +22,6 @@ use crate::renderer::{AudioProvider, FrameReceiver};
 pub trait FloppyFunction {
     /// The live state of the drive. Called at each status update.
     fn status(&self) -> FloppyStatus;
-    /// Puts the disk of the image file `path` in the drive, for a drive that loads its own
-    /// files: one whose `FloppyInfo` has no `form`. Called when the user picks an image.
-    /// Refused by default: the floppy manager loads the files of the other drives.
-    fn load(&mut self, _path: &Path, _read_only: bool) -> Result<()> {
-        bail!("The floppy manager loads the files of this drive")
-    }
     /// Ejects the disk. Called when the user ejects it from the menu.
     fn eject(&mut self);
     /// Puts a disk in the drive, of the form its `FloppyInfo` gives. A disk already there is
@@ -265,9 +259,8 @@ pub struct FloppyInfo {
     pub rpm_control: bool,
     /// It writes to its image
     pub writable: bool,
-    /// The form of floppy data it works on, which the floppy manager gives it. None: it loads
-    /// its own image files.
-    pub form: Option<FloppyForm>,
+    /// The form of floppy data it works on, which the floppy manager gives it
+    pub form: FloppyForm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

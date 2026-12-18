@@ -21,7 +21,7 @@ enum Disk {
     /// states: the frontend inserts it again.
     Apple525 {
         #[serde(skip)]
-        image: Option<Floppy525BitData>,
+        disk: Option<FloppyDisk<Floppy525BitData>>,
     },
 }
 
@@ -79,7 +79,7 @@ impl FloppyStream {
     /// The stream of a 5.25" drive, with no disk. It always says it spins: the Disk II
     /// controller of the Apple IIe Card runs the motor itself, and doesn't read `spinning`.
     pub(crate) fn new_525() -> Self {
-        let mut stream = Self::with_disk(Disk::Apple525 { image: None }, 0, false);
+        let mut stream = Self::with_disk(Disk::Apple525 { disk: None }, 0, false);
         stream.spinning = true;
         stream
     }
@@ -133,27 +133,41 @@ impl FloppyStream {
     }
 
     /// Gets the disk of a 5.25" drive, if it has one
-    pub(crate) fn disk_525(&self) -> Option<&Floppy525BitData> {
+    pub(crate) fn disk_525(&self) -> Option<&FloppyDisk<Floppy525BitData>> {
         match &self.disk {
-            Disk::Apple525 { image } => image.as_ref(),
+            Disk::Apple525 { disk } => disk.as_ref(),
             Disk::Mac(_) => None,
         }
     }
 
-    /// Puts a disk in a 5.25" drive, or takes it out with `None`
-    pub(crate) fn set_disk_525(&mut self, disk: Option<Floppy525BitData>) {
-        self.disk = Disk::Apple525 { image: disk };
+    /// Gets the disk of a 5.25" drive, if it has one, to change it
+    pub(crate) fn disk_525_mut(&mut self) -> Option<&mut FloppyDisk<Floppy525BitData>> {
+        match &mut self.disk {
+            Disk::Apple525 { disk } => disk.as_mut(),
+            Disk::Mac(_) => None,
+        }
+    }
+
+    /// Puts a disk in a 5.25" drive, or takes it out with `None`. Returns the disk it held.
+    pub(crate) fn set_disk_525(
+        &mut self,
+        disk: Option<FloppyDisk<Floppy525BitData>>,
+    ) -> Option<FloppyDisk<Floppy525BitData>> {
+        match &mut self.disk {
+            Disk::Apple525 { disk: held } => std::mem::replace(held, disk),
+            Disk::Mac(_) => unreachable!("Not the stream of a 5.25\" drive"),
+        }
     }
 
     /// Gets the amount of cells in one turn of the track under the head of a 5.25" drive
     pub(crate) fn track_len_525(&self) -> usize {
         self.disk_525()
-            .map_or(CELLS, |disk| disk.track_len(self.track))
+            .map_or(CELLS, |disk| disk.data.track_len(self.track))
     }
 
     /// Gets the time a bit of a 5.25" disk is under the head, in units of 125 ns
     pub fn bit_timing_525(&self) -> Option<u8> {
-        self.disk_525().map(Floppy525BitData::bit_timing)
+        self.disk_525().map(|disk| disk.data.bit_timing())
     }
 
     /// Seeds the noise source, for runs that must repeat. `None` reverts to non-deterministic
@@ -204,10 +218,10 @@ impl FloppyStream {
             Disk::Mac(Some(disk)) => &disk.data,
             Disk::Mac(None) => return false,
             // No bit with no disk, or no track there
-            Disk::Apple525 { image } => {
-                return image
+            Disk::Apple525 { disk } => {
+                return disk
                     .as_ref()
-                    .is_some_and(|disk| disk.bit(self.track, self.track_position));
+                    .is_some_and(|disk| disk.data.bit(self.track, self.track_position));
             }
         };
         match floppy.get_track_type(head, self.track) {
