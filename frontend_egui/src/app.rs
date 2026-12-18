@@ -2506,24 +2506,14 @@ impl SnowGui {
                     // What a drive can't do now is greyed; what it can never do isn't drawn
                     let mac_images = drive.takes_mac_images();
                     if !drive.info.blank_formats.is_empty() {
-                        if ui
-                            .add_enabled(
-                                drive.info.blank_formats.contains(&FloppyType::Mac800K),
-                                egui::Button::new("Insert blank 400/800K floppy"),
-                            )
-                            .clicked()
-                        {
-                            self.emu.insert_blank_floppy(bus, slot, FloppyType::Mac800K);
-                        }
-                        if ui
-                            .add_enabled(
-                                drive.info.blank_formats.contains(&FloppyType::Mfm144M),
-                                egui::Button::new("Insert blank 1.44MB floppy"),
-                            )
-                            .clicked()
-                        {
-                            self.emu.insert_blank_floppy(bus, slot, FloppyType::Mfm144M);
-                        }
+                        // The sizes the drive takes
+                        ui.menu_button("Insert blank floppy", |ui| {
+                            for &format in drive.info.blank_formats {
+                                if ui.button(Self::format_blank_size(format)).clicked() {
+                                    self.emu.insert_blank_floppy(bus, slot, format);
+                                }
+                            }
+                        });
                         ui.separator();
                     }
                     if ui.button("Load image...").clicked() {
@@ -2884,6 +2874,16 @@ impl SnowGui {
         match images {
             FloppyImages::Mac => "Floppy images",
             FloppyImages::Files { label, .. } => label,
+        }
+    }
+
+    /// Formats the size of a blank disk for a menu. The guest formats a blank 800K disk on one side
+    /// or both.
+    fn format_blank_size(format: FloppyType) -> &'static str {
+        match format {
+            FloppyType::Mac400K => "400K",
+            FloppyType::Mac800K => "400K/800K",
+            FloppyType::Mfm144M => "1.44MB",
         }
     }
 
