@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, anyhow, bail};
 use log::*;
@@ -36,10 +37,20 @@ pub struct FloppyDisk<D> {
     pub write_protected: bool,
     /// The disk has writes that aren't saved to a file
     pub dirty: bool,
-    /// The writes of the disk go to its image file, as the drive stops
+    /// The writes of the disk go to its image file (see `writeback_due()`)
     #[serde(skip)]
     pub writeback: bool,
+    /// The drive wrote to the disk since the floppy manager last looked. A drive sets it with
+    /// `dirty`, and reads no clock.
+    #[serde(skip)]
+    pub written: bool,
+    /// When the floppy manager saw the last write that isn't saved yet
+    #[serde(skip)]
+    pub last_write: Option<Instant>,
 }
+
+/// How long after the last write a writeback is due, if the drive doesn't stop first
+pub const WRITEBACK_DELAY: Duration = Duration::from_secs(1);
 
 impl<D> FloppyDisk<D> {
     /// A disk with no writes, and writeback off
@@ -56,7 +67,31 @@ impl<D> FloppyDisk<D> {
             write_protected,
             dirty: false,
             writeback: false,
+            written: false,
+            last_write: None,
         }
+    }
+
+    /// The writes of the disk are due to go to its image file: its writeback is on, it has
+    /// writes, and its drive stopped (`stopped`) or `WRITEBACK_DELAY` passed since the last
+    /// write, whichever comes first; or `force` asks for it at once. A due writeback is tried
+    /// once: after a failed save, the next is due at the next write or stop. Called by the
+    /// floppy manager after each batch of instructions, and while the machine is paused.
+    pub fn writeback_due(&mut self, stopped: bool, force: bool) -> bool {
+        if std::mem::take(&mut self.written) {
+            self.last_write = Some(Instant::now());
+        }
+        if !self.writeback || !self.dirty {
+            return false;
+        }
+        let waited = self
+            .last_write
+            .is_some_and(|time| time.elapsed() >= WRITEBACK_DELAY);
+        if !(force || stopped || waited) {
+            return false;
+        }
+        self.last_write = None;
+        true
     }
 
     /// Writeback can be turned on: the disk has an image file that Snow can save to
@@ -168,8 +203,17 @@ impl FloppyDiskMut<'_> {
         if !self.can_write_back() {
             bail!("Writeback unavailable: image was not loaded from a writeback-capable file");
         }
-        with_disk!(self, disk => disk.writeback = true);
+        // The writes the disk already has are due too, after `WRITEBACK_DELAY`
+        with_disk!(self, disk => {
+            disk.writeback = true;
+            disk.written = true;
+        });
         Ok(())
+    }
+
+    /// See `FloppyDisk::writeback_due()`
+    pub fn writeback_due(&mut self, stopped: bool, force: bool) -> bool {
+        with_disk!(self, disk => disk.writeback_due(stopped, force))
     }
 
     /// The disk as the bits of a 3.5" disk: a disk of sectors is encoded. A 5.25" disk has
@@ -368,15 +412,15 @@ impl FloppyManager {
         Moof::save_file(&*disk.bits()?, &path.to_string_lossy())
     }
 
-    /// Writes the disk in a drive back to its image file, if its writeback is on, it has
-    /// writes, and its drive stopped; with `force`, even if the drive didn't stop. Called after
-    /// each batch of instructions, and with `force` at quit.
+    /// Writes the disk in a drive back to its image file, if a writeback is due
+    /// (`FloppyDisk::writeback_due()`). Called after each batch of instructions, while the
+    /// machine is paused and, with `force`, at quit.
     pub fn write_back(&mut self, drive: &mut dyn FloppyFunction, force: bool) -> Result<()> {
         let stopped = drive.take_activity().stopped;
         let Some(mut disk) = drive.disk_mut() else {
             return Ok(());
         };
-        if !disk.writeback() || !disk.dirty() || !(stopped || force) {
+        if !disk.writeback_due(stopped, force) {
             return Ok(());
         }
         Self::write_back_disk(&mut disk)
@@ -394,7 +438,8 @@ impl FloppyManager {
     ) -> Option<(String, Result<()>)> {
         let mut disk = drive.take_ejected()?;
         let mut disk_mut = disk.as_mut();
-        let saved = if disk_mut.writeback() && disk_mut.dirty() {
+        // A disk that leaves its drive is written back at once
+        let saved = if disk_mut.writeback_due(false, true) {
             Self::write_back_disk(&mut disk_mut)
         } else {
             Ok(())
