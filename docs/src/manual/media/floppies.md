@@ -51,7 +51,8 @@ how and when changes are written to the disk image.
 You can also insert an empty floppy, which you can format and write to, with
 'Insert blank floppy'. Its submenu lists the sizes the drive takes: 400K for
 the 400K drive of the Macintosh 128K and 512K, 400K and 800K for the 800K
-drives, and 1.44MB as well for the SuperDrive.
+drives, and 1.44MB as well for the SuperDrive. Each blank floppy has a number,
+'Blank disk 1', 'Blank disk 2' and so on, so that you can tell them apart.
 
 ## Ejecting floppies
 
