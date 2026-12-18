@@ -45,7 +45,16 @@ The `floppy` crate holds what isn't tied to a drive:
   `TwoImgData::to_sectors()`), then encode it. DART images are encoded as they are parsed.
   `Autodetect` finds the format of an image from its bytes and calls its parser.
 - **Savers**: a `FloppyImageSaver` writes a `FloppyBitData` into an image. Only MOOF has one, so
-  a disk can only be saved as MOOF, and only a disk parsed from a MOOF image can be written back.
+  a disk can only be saved as MOOF.
+- **Image files** (`files.rs`): `files::load()` reads an image file and gives two things: the
+  floppy data, as a `FloppyData` (`Bits` or `Sectors`, the form the image stores), and an
+  `ImageFile`, the object that stands for the file from then on. `ImageFile` is a trait with one
+  type for each format: `MoofFile`, `Dc42File`, `RawFile`, `TwoImgFile`, and `ReadOnlyFile` for
+  the formats Snow only reads. The object knows the file's path and format, says whether Snow
+  can save to it (`can_save()`), and saves floppy data to it (`save()`). A save writes a
+  temporary file next to the image, then renames it over the image, so a crash in the middle
+  leaves the old image whole. Only a `MoofFile` saves, and only when no track holds flux
+  transitions.
 
 | Format | Parsed from | Saved |
 | --- | --- | --- |
@@ -67,12 +76,13 @@ An empty drive holds no disk.
 
 A Mac drive does its own file work:
 
-- **Loading**: `FloppyFunction::load()` reads the image with `Autodetect`, and inserts the
-  floppy data. A disk already in the drive is ejected first.
+- **Loading**: `FloppyFunction::load()` reads the image with `files::load()`, encodes sectors
+  into tracks, and inserts the floppy data. The drive keeps the `ImageFile` while the disk is in.
+  A disk already in the drive is ejected first.
 - **Write-protect**: a disk is write-protected when the user mounts it so, when its image says
   so (a WOZ header, a locked 2IMG), or when it has flux tracks, which can't be written. The drive
   reads this once at insert. It then records nothing the guest writes to the disk.
-- **Writeback**: only for a disk parsed from a MOOF image, and only when the user turns it on.
+- **Writeback**: only when the disk's `ImageFile` can save, and only when the user turns it on.
   The drive saves the disk to its image when its motor stops after a write, when the disk is
   ejected, and at once before the frontend ejects it or when the emulator quits.
 - **Eject**: the drive hands the ejected disk to the emulator, which sends it to the frontend in
