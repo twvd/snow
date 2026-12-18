@@ -939,6 +939,15 @@ impl EmulatorState {
         }
     }
 
+    /// The file is a raw floppy image shorter than a disk, and a drive of the machine takes such
+    /// files
+    pub fn is_short_floppy_image(&self, path: &Path) -> bool {
+        self.floppy_slots().iter().any(|drive| {
+            drive.is_machine_drive()
+                && snow_floppy::files::load_short_image(path, drive.info.short_images).is_some()
+        })
+    }
+
     /// Loads the included toolbox floppy.
     pub fn load_toolbox_floppy(&self) -> bool {
         let Some(ref sender) = self.cmdsender else {

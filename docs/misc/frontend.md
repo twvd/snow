@@ -203,6 +203,7 @@ pub struct FloppyInfo {
     pub guest_ejects: bool,                    // The guest ejects its disks. False: the user does.
     pub rpm_control: bool,                     // Its speed can be changed
     pub writable: bool,                        // It writes to its image
+    pub short_images: &'static [FloppyType],   // What a raw image shorter than a disk loads as
 }
 
 pub enum FloppyImages {
@@ -220,6 +221,7 @@ pub enum FloppyImages {
 | `guest_ejects` | Shows "Force eject" when the guest ejects the disks, "Eject" when the user does | The Mac's drives eject on the guest's order. The Apple IIe Card's drives are ejected by hand. |
 | `rpm_control` | Shows the speed adjustment | Only the 400K drive and the 800K (PWM) drive have it. |
 | `writable` | Offers "Mount write-protected" as a choice, in the menu and in the file dialog; a drive that never writes always mounts so | The 5.25" drive of an Apple IIe Card never writes to its image. |
+| `short_images` | Nothing: the floppy manager loads such files | No drive takes them yet. |
 
 So the Devices menu has no code for a given drive: a new floppy drive with its own `FloppyInfo`
 gets the right menu.

@@ -1084,6 +1084,7 @@ const LISA_FLOPPY: FloppyInfo = FloppyInfo {
     rpm_control: false,
     writable: true,
     form: FloppyForm::Sectors,
+    short_images: &[],
 };
 
 /// The Lisa 2's

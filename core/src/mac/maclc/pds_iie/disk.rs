@@ -131,6 +131,7 @@ pub const INFO: ModelInfo = ModelInfo {
             // The drive never writes to its image
             writable: false,
             form: FloppyForm::Bits525,
+            short_images: &[],
         }),
     )
 };
