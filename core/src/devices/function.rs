@@ -262,6 +262,9 @@ pub struct FloppyInfo {
     pub writable: bool,
     /// The form of floppy data it works on, which the floppy manager gives it
     pub form: FloppyForm,
+    /// The types of disk a raw image shorter than a disk loads as: the smallest that holds it,
+    /// the rest blank. Some boot floppy images are such files. Empty: such a file is refused.
+    pub short_images: &'static [FloppyType],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

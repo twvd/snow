@@ -611,6 +611,7 @@ pub const INFO: ModelInfo = ModelInfo {
             rpm_control: false,
             writable: true,
             form: FloppyForm::Sectors,
+            short_images: &[],
         }),
     )
 };

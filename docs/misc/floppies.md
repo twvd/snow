@@ -55,7 +55,12 @@ for the requests of the frontend that concern a floppy drive. It:
 - **loads** an image file and puts the disk in the drive (`FloppyFunction::insert()`). For a
   3.5" drive, it loads any image with `files::load()`. It then encodes sectors into tracks for a
   drive of bits, or decodes tracks into sectors for a drive of sectors, which refuses a disk
-  with a sector that can't be read. For a 5.25" drive, it loads a 5.25" image with
+  with a sector that can't be read. A drive of sectors whose `FloppyInfo` lists `short_images`
+  also takes a raw image shorter than a disk, as some boot floppy images are
+  (`files::load_short_image()`): the start of the smallest disk of those types that holds it,
+  the rest blank. Such a file is written back as long as it was, or longer to hold the last
+  sector past its end that isn't blank. Other drives refuse it: it is more likely a disk of
+  another machine, such as a 140K Apple II disk. For a 5.25" drive, it loads a 5.25" image with
   `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
   without writeback, or with writeback. A refused load leaves the drive as it was;
 - **refuses an image file in two drives**. Each drive would load its own copy of the file: the

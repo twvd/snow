@@ -655,7 +655,9 @@ impl FloppyManager {
                 )))
             }
             FloppyForm::Sectors => {
-                let (data, image) = files::load(path).map_err(cannot_load)?;
+                let (data, image) = files::load(path)
+                    .or_else(|e| files::load_short_image(path, info.short_images).ok_or(e))
+                    .map_err(cannot_load)?;
                 let sectors = data.into_sectors().map_err(cannot_load)?;
                 AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(
                     sectors,

@@ -18,7 +18,7 @@ use crate::loaders::{
     Autodetect, Dc42Header, Diskcopy42, FloppyImageLoader, FloppyImageSaver, ImageType, Moof,
     RawImage, TwoImg, Woz,
 };
-use crate::{Floppy525BitData, FloppyBitData, FloppySectorData};
+use crate::{Floppy525BitData, FloppyBitData, FloppySectorData, FloppyType};
 
 /// Floppy data in either form, as an image file gives it. The bits are boxed: they are the
 /// larger, and moving the box moves a pointer.
@@ -111,6 +111,7 @@ pub enum ImageFileState {
     },
     Raw {
         path: PathBuf,
+        short: Option<usize>,
     },
     TwoImg {
         path: PathBuf,
@@ -129,7 +130,7 @@ impl ImageFileState {
         match self {
             Self::Moof { path, savable } => Box::new(MoofFile { path, savable }),
             Self::Dc42 { path, header } => Box::new(Dc42File { path, header }),
-            Self::Raw { path } => Box::new(RawFile { path }),
+            Self::Raw { path, short } => Box::new(RawFile { path, short }),
             Self::TwoImg {
                 path,
                 header,
@@ -228,6 +229,9 @@ impl ImageFile for Dc42File {
 /// A raw image: the data of every sector, and nothing else. A save loses the tags.
 pub struct RawFile {
     path: PathBuf,
+    /// The length of the file, when it is shorter than its disk (see `RawImage::parse_short()`).
+    /// A save writes as much, or more to hold the last sector that isn't blank.
+    short: Option<usize>,
 }
 
 impl ImageFile for RawFile {
@@ -238,6 +242,7 @@ impl ImageFile for RawFile {
     fn state(&self) -> ImageFileState {
         ImageFileState::Raw {
             path: self.path.clone(),
+            short: self.short,
         }
     }
 
@@ -251,7 +256,16 @@ impl ImageFile for RawFile {
 
     fn save(&mut self, data: FloppyDataRef) -> Result<()> {
         let sectors = data.to_sectors()?;
-        write_atomically(&self.path, |f| RawImage::write(&sectors, f))
+        let Some(length) = self.short else {
+            return write_atomically(&self.path, |f| RawImage::write(&sectors, f));
+        };
+        let mut written = length;
+        write_atomically(&self.path, |f| {
+            written = RawImage::write_short(&sectors, length, f)?;
+            Ok(())
+        })?;
+        self.short = (written < sectors.data.len()).then_some(written);
+        Ok(())
     }
 }
 
@@ -389,7 +403,7 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
         }
         ImageType::Raw => (
             FloppyData::Sectors(RawImage::parse(&bytes, filename)?),
-            Box::new(RawFile { path }),
+            Box::new(RawFile { path, short: None }),
         ),
         ImageType::TwoImg => {
             let (sectors, file) = TwoImgFile::parse(path, &bytes)?;
@@ -459,13 +473,38 @@ fn create_as(path: &Path, format: ImageType) -> Result<Box<dyn ImageFile>> {
             savable: true,
         }),
         ImageType::DC42 => Box::new(Dc42File { path, header: None }),
-        ImageType::Raw => Box::new(RawFile { path }),
+        ImageType::Raw => Box::new(RawFile { path, short: None }),
         _ => Box::new(TwoImgFile {
             path,
             header: TwoImg::make_header(),
             trailer: vec![],
         }),
     })
+}
+
+/// Loads the raw image file `path`, shorter than a disk
+///
+/// It is the start of the smallest disk of the types `types` that holds it, the rest blank
+/// (`RawImage::parse_short()`). Some boot floppy images, such as NeXT's own, are such files. None
+/// if `types` has no such disk, or if the file is an image that [`load()`] knows.
+///
+/// This is for a drive that asks for it: elsewhere, such a file is more likely a disk of another
+/// machine, such as a 140K Apple II disk.
+pub fn load_short_image(
+    path: &Path,
+    types: &[FloppyType],
+) -> Option<(FloppyData, Box<dyn ImageFile>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if Autodetect::detect(&bytes).is_ok() {
+        return None;
+    }
+    let filename = path.file_name().and_then(|s| s.to_str());
+    let sectors = RawImage::parse_short(&bytes, filename, types)?;
+    let file = RawFile {
+        path: path.to_path_buf(),
+        short: Some(bytes.len()),
+    };
+    Some((FloppyData::Sectors(sectors), Box::new(file)))
 }
 
 /// Loads the image file `path` of a 5.25" disk: a 16-sector `.dsk` image, or a 5.25" WOZ
@@ -743,6 +782,29 @@ mod tests {
         let sectors = floppy.into_sectors().unwrap();
         assert_eq!(sectors.data, data);
         assert!(!sectors.write_protected);
+    }
+
+    #[test]
+    fn a_short_raw_image_loads_only_when_asked_and_grows_when_written() {
+        let dir = TestDir::new("short");
+        let path = dir.0.join("boot.img");
+        std::fs::write(&path, vec![1; 300 * 1024]).unwrap();
+        assert!(load(&path).is_err());
+        assert!(load_short_image(&path, &[]).is_none());
+
+        let types = [FloppyType::Mfm144M, FloppyType::Mfm720K];
+        let (data, mut file) = load_short_image(&path, &types).unwrap();
+        let mut sectors = data.into_sectors().unwrap();
+        assert_eq!(sectors.floppy_type, FloppyType::Mfm720K);
+        // The file keeps its length, until a sector past its end is written
+        file.save(FloppyDataRef::Sectors(&sectors)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), 300 * 1024);
+        sectors.data[350 * 1024] = 2;
+        file.save(FloppyDataRef::Sectors(&sectors)).unwrap();
+        let mut grown = vec![1; 300 * 1024];
+        grown.resize(350 * 1024 + 512, 0);
+        grown[350 * 1024] = 2;
+        assert!(std::fs::read(&path).unwrap() == grown);
     }
 
     #[test]

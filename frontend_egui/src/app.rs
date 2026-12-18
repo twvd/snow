@@ -4995,23 +4995,30 @@ impl eframe::App for SnowGui {
                                             );
                                         });
                                 }
+                            }
 
-                                // A save uses neither checkbox
-                                if matches!(self.floppy_dialog_target, FloppyDialogTarget::Load(..)) {
-                                    ui.separator();
-                                    Self::floppy_wp_checkbox(ui, &mut self.floppy_dialog_wp, img.get_write_protect());
-                                    // The disk of the image tells what its header doesn't, such as
-                                    // flux tracks, which Snow can't write
-                                    let possible = !self.floppy_dialog_wp
-                                        && !img.get_write_protect()
-                                        && last.as_ref().is_some_and(|d| {
-                                            Self::floppy_writeback_possible_cached(
-                                                &mut self.floppy_dialog_wb_possible,
-                                                d.as_path(),
-                                            )
-                                        });
-                                    Self::draw_floppy_wb_checkbox(ui, &mut self.floppy_dialog_wb, possible);
-                                }
+                            // A save uses neither checkbox. A file that shows nothing may still
+                            // load, such as a raw image shorter than a disk.
+                            if matches!(self.floppy_dialog_target, FloppyDialogTarget::Load(..))
+                                && last.as_ref().is_some_and(|d| d.is_file())
+                            {
+                                ui.separator();
+                                // The disk of the image tells what its header doesn't, such as
+                                // flux tracks, which Snow can't write
+                                let protected = self
+                                    .floppy_dialog_last_image
+                                    .as_ref()
+                                    .is_some_and(|img| img.get_write_protect());
+                                Self::floppy_wp_checkbox(ui, &mut self.floppy_dialog_wp, protected);
+                                let possible = !self.floppy_dialog_wp
+                                    && !protected
+                                    && last.as_ref().is_some_and(|d| {
+                                        Self::floppy_writeback_possible_cached(
+                                            &mut self.floppy_dialog_wb_possible,
+                                            d.as_path(),
+                                        )
+                                    });
+                                Self::draw_floppy_wb_checkbox(ui, &mut self.floppy_dialog_wb, possible);
                             }
                         }
                     }
