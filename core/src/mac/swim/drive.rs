@@ -488,7 +488,7 @@ impl FloppyDrive {
             DriveReg::RDDATA1 => self.drive_type.io_rddata1(),
             DriveReg::MFM => self.mfm,
             DriveReg::SUPERDRIVE => self.drive_type.io_superdrive(),
-            DriveReg::WRTPRT => !self.stream.floppy().get_write_protect(),
+            DriveReg::WRTPRT => !self.stream.write_protected,
             DriveReg::SWITCHED => self.switched,
             _ => {
                 warn!(
@@ -634,6 +634,11 @@ impl FloppyDrive {
             image.get_track_count() * image.get_side_count(),
             image.get_title()
         );
+        // "When /WRTGATE is a zero, when /ENBL is a zero and if the inserted disk is not write
+        // protected, data on WRTDATA are recorded on the disk" (800K drive ERS 669-0452-A,
+        // 3.2.5). The specs of the 400K drive and of the SuperDrive don't say so. Every drive
+        // gets the rule all the same: a write to a write-protected disk would reach its file.
+        self.stream.write_protected = image.get_write_protect();
         *self.stream.floppy_mut() = image;
         self.floppy_inserted = true;
         self.switched = true;
@@ -1183,6 +1188,27 @@ mod tests {
         assert!(!drv.status().writeback_enabled);
         // Turning it off is never refused
         drv.set_writeback(false).unwrap();
+    }
+
+    #[test]
+    fn a_drive_records_nothing_on_a_write_protected_disk() {
+        for drive_type in [
+            DriveType::GCR400K,
+            DriveType::GCR800K,
+            DriveType::GCR800KPWM,
+            DriveType::SuperDrive,
+        ] {
+            for protected in [false, true] {
+                let mut drv = drive(0, drive_type);
+                let image = Box::new(FloppyImage::new(FloppyType::Mac400K, ""));
+                drv.insert_image(image, protected).unwrap();
+                assert_eq!(drv.read_sense(DriveReg::WRTPRT as u8), !protected);
+                let bit = flip_bit(&mut drv);
+                let recorded = drv.stream.floppy().get_track_bit(0, 4, 0) == bit;
+                assert_eq!(recorded, !protected, "{:?}", drive_type);
+                assert_eq!(drv.status().dirty, !protected, "{:?}", drive_type);
+            }
+        }
     }
 
     #[test]

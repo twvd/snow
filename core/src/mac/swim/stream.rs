@@ -56,6 +56,10 @@ pub struct FloppyStream {
     /// The drive has two heads
     double_sided: bool,
 
+    /// The disk is write-protected: the drive records nothing on it. Read once when the disk
+    /// goes in, as asking the disk looks at every one of its tracks.
+    pub(super) write_protected: bool,
+
     /// Amount of flux ticks for current transition (for flux tracks)
     pub(super) flux_ticks: FluxTicks,
 
@@ -96,6 +100,7 @@ impl FloppyStream {
             spinning: false,
             not_ready: false,
             double_sided,
+            write_protected: false,
             flux_ticks: 0,
             flux_ticks_left: 0,
             head_bit: [false; 2],
@@ -239,7 +244,9 @@ impl FloppyStream {
     /// Writes a bit to the current track position. A 5.25" drive doesn't write.
     #[inline]
     pub fn write_bit(&mut self, head: usize, bit: bool) {
-        if let Disk::Mac(floppy) = &mut self.disk {
+        if let Disk::Mac(floppy) = &mut self.disk
+            && !self.write_protected
+        {
             floppy.set_track_bit(head, self.track, self.track_position, bit);
         }
     }
