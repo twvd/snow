@@ -79,6 +79,7 @@ impl Dc42Raw {
             (Dc42Encoding::GcrClvDsDd, Dc42Format::Mac800K) => Ok(FloppyType::Mac800K),
             (Dc42Encoding::GcrClvDsDd, Dc42Format::Prodos800K) => Ok(FloppyType::Mac800K),
             (Dc42Encoding::MfmCavDsHd, _) => Ok(FloppyType::Mfm144M),
+            (Dc42Encoding::MfmCavDsDd, _) => Ok(FloppyType::Mfm720K),
             _ => bail!(
                 "Unknown type, encoding: {:?} format: {:?}",
                 self.encoding,
@@ -116,6 +117,7 @@ impl Dc42Header {
             FloppyType::Mac400K => Dc42Encoding::GcrClvSsDd,
             FloppyType::Mac800K => Dc42Encoding::GcrClvDsDd,
             FloppyType::Mfm144M => Dc42Encoding::MfmCavDsHd,
+            FloppyType::Mfm720K => Dc42Encoding::MfmCavDsDd,
         };
         // The format byte the file had, for a disk of the same encoding
         let kept_format = kept
@@ -130,7 +132,7 @@ impl Dc42Header {
                 Some(format) => format,
                 None => kept_format.unwrap_or(Dc42Format::Mac800K),
             },
-            FloppyType::Mfm144M => Dc42Format::Mac800K,
+            FloppyType::Mfm144M | FloppyType::Mfm720K => Dc42Format::Mac800K,
         };
         let name = match kept {
             Some(kept) => kept.name.clone(),
@@ -259,7 +261,7 @@ impl Diskcopy42 {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 sectors.floppy_type.get_sector_count() * TAG_SIZE
             }
-            FloppyType::Mfm144M => 0,
+            FloppyType::Mfm144M | FloppyType::Mfm720K => 0,
         };
         tags.resize(tag_size, 0);
         let raw = Dc42Raw {
@@ -366,10 +368,14 @@ mod tests {
         let (read, _) = Diskcopy42::parse(&image(&sectors), None).unwrap();
         assert_eq!(read.tags, vec![0; 800 * 12]);
 
-        let sectors = FloppySectorData::new(&vec![0; 1474560], "").unwrap();
-        let file = image(&sectors);
-        assert_eq!(type_bytes(&file), [0x03, 0x22]);
-        assert!(Diskcopy42::parse(&file, None).unwrap().0.tags.is_empty());
+        for (size, encoding) in [(1474560, 0x03), (737280, 0x02)] {
+            let sectors = FloppySectorData::new(&vec![0; size], "").unwrap();
+            let file = image(&sectors);
+            assert_eq!(type_bytes(&file), [encoding, 0x22]);
+            let (read, _) = Diskcopy42::parse(&file, None).unwrap();
+            assert_eq!(read.floppy_type, sectors.floppy_type);
+            assert!(read.tags.is_empty());
+        }
     }
 
     #[test]
