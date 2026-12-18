@@ -44,7 +44,16 @@ impl ImageType {
             Self::MOOF => &["moof"],
             Self::PFI => &["pfi"],
             Self::PRI => &["pri"],
-            Self::Raw => &["dsk", "raw", "img", "image", "po"],
+            Self::Raw => &[
+                "dsk",
+                "raw",
+                "img",
+                "image",
+                "po",
+                "ima",
+                "flp",
+                "floppyimage",
+            ],
             Self::TwoImg => &["2mg", "2img"],
             Self::WOZ => &["woz"],
         }
