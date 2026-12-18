@@ -1107,6 +1107,138 @@ mod tests {
         }
     }
 
+    /// Ejects the disk of a drive, and gives it to the floppy manager, as after a batch
+    fn eject(manager: &mut FloppyManager, drv: &mut FloppyDrive) {
+        drv.eject();
+        let slot = (drv.idx + 1).to_string();
+        manager.take_ejected("SWIM", &slot, drv).unwrap().1.unwrap();
+    }
+
+    #[test]
+    fn a_disk_pushed_out_with_its_writes_is_kept() {
+        let dir = TestDir::new("kept");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        let bit = flip_bit(&mut drv);
+        eject(&mut manager, &mut drv);
+        // Another disk pushes it out of the last ejected slot
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        eject(&mut manager, &mut drv);
+        assert_eq!(file_bit(&path), !bit);
+
+        // Loading its file again gives it back, with its writes
+        manager
+            .load(
+                &MAC_FLOPPY,
+                &mut drv,
+                &path,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert!(drv.status().dirty);
+        assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
+    }
+
+    #[test]
+    fn the_last_ejected_disk_of_a_file_goes_in_another_drive() {
+        let dir = TestDir::new("moved");
+        let path = dir.moof();
+        let (mut manager, mut one) = loaded(&path, false);
+        let mut two = drive(1, DriveType::GCR800K);
+        let bit = flip_bit(&mut one);
+        eject(&mut manager, &mut one);
+
+        manager
+            .load(
+                &MAC_FLOPPY,
+                &mut two,
+                &path,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(two.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
+        assert!(!manager.has_last_ejected("SWIM", "1"));
+    }
+
+    #[test]
+    fn a_kept_disk_isnt_loaded_write_protected() {
+        let dir = TestDir::new("keptwp");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        flip_bit(&mut drv);
+        eject(&mut manager, &mut drv);
+
+        let e = manager.load(
+            &MAC_FLOPPY,
+            &mut drv,
+            &path,
+            FloppyAccessMode::WriteProtected,
+            &[],
+        );
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("has writes that aren't saved"), "{e}");
+        assert!(drv.status().ejected);
+        assert!(manager.has_last_ejected("SWIM", "1"));
+    }
+
+    #[test]
+    fn a_kept_disk_isnt_loaded_with_writeback() {
+        let dir = TestDir::new("keptwb");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        let bit = flip_bit(&mut drv);
+        eject(&mut manager, &mut drv);
+
+        let e = manager.load(
+            &MAC_FLOPPY,
+            &mut drv,
+            &path,
+            FloppyAccessMode::Writeback,
+            &[],
+        );
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with("Writeback unavailable"), "{e}");
+        // It went in with its writes, and they don't go to the file
+        let status = drv.status();
+        assert!(status.dirty && !status.writeback_enabled);
+        assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
+        assert_eq!(file_bit(&path), !bit);
+    }
+
+    #[test]
+    fn a_disk_changes_form_between_drives() {
+        // Into sectors, with what goes with it
+        let data: Vec<u8> = (0..819200).map(|i| (i / 512) as u8).collect();
+        let mut bits = FloppyDisk::bits(
+            snow_floppy::FloppySectorData::new(&data, "Disk")
+                .unwrap()
+                .encode()
+                .unwrap(),
+            None,
+            false,
+        );
+        // Set as is: a disk with no file can't have writeback otherwise
+        bits.writeback = true;
+        let disk = AnyFloppyDisk::Bits(Box::new(bits));
+        let AnyFloppyDisk::Sectors(sectors) =
+            disk.convert_for_drive(FloppyForm::Sectors).ok().unwrap()
+        else {
+            panic!("Not sectors");
+        };
+        assert_eq!(sectors.data.data, data);
+        assert!(sectors.writeback);
+
+        // A disk on which a sector can't be read stays bits
+        let blank = AnyFloppyDisk::Bits(Box::new(blank("blank", false)));
+        let Err((AnyFloppyDisk::Bits(_), _)) = blank.convert_for_drive(FloppyForm::Sectors) else {
+            panic!("Converted");
+        };
+    }
+
     #[test]
     fn a_disk_isnt_saved_as_the_file_of_another_drive() {
         let dir = TestDir::new("saveinuse");
@@ -1156,7 +1288,7 @@ mod tests {
             )
             .unwrap();
 
-        let e = manager.reinsert("SWIM", "1", &mut one, &in_use(&mut two));
+        let e = manager.reinsert(&MAC_FLOPPY, "SWIM", "1", &mut one, &in_use(&mut two));
         assert!(e.is_err());
         assert!(one.status().ejected);
         // The disk is still the drive's last ejected disk
@@ -1652,7 +1784,11 @@ mod tests {
         drv.disk_insert(blank("blank", false));
         let bit = flip_bit(&mut drv);
         assert!(!manager.has_last_ejected("SWIM", "1"));
-        assert!(manager.reinsert("SWIM", "1", &mut drv, &[]).is_err());
+        assert!(
+            manager
+                .reinsert(&MAC_FLOPPY, "SWIM", "1", &mut drv, &[])
+                .is_err()
+        );
 
         drv.eject();
         manager
@@ -1667,7 +1803,9 @@ mod tests {
         assert_eq!(file_bit(&path), bit);
 
         // The disk itself comes back, once, as the disk of the file it was saved to
-        manager.reinsert("SWIM", "1", &mut drv, &[]).unwrap();
+        manager
+            .reinsert(&MAC_FLOPPY, "SWIM", "1", &mut drv, &[])
+            .unwrap();
         assert_eq!(drv.status().title, "saved.moof");
         assert!(!drv.status().dirty);
         assert!(drv.status().writeback_supported);

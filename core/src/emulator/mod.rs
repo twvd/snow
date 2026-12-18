@@ -817,8 +817,12 @@ impl Emulator {
     }
 
     /// Takes the floppy manager out of the emulator, with the disks it holds. Once the emulator
-    /// quits, the frontend gives them to the next one with `set_floppies()`.
+    /// quits, the frontend gives them to the next one with `set_floppies()`. A disk in a drive
+    /// with writes that aren't saved is ejected first, so the manager holds it too.
     pub fn take_floppies(&mut self) -> FloppyManager {
+        if let Err(e) = self.eject_unsaved_floppies() {
+            error!("Failed to eject the floppies with unsaved writes: {:#}", e);
+        }
         std::mem::take(&mut self.floppies)
     }
 
@@ -1590,8 +1594,8 @@ impl Tickable for Emulator {
                     }
                     EmulatorCommand::ReinsertFloppy(bus, slot) => {
                         let in_use = self.list_floppies_in_use(&bus, &slot);
-                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.reinsert(&bus, &slot, drive, &in_use)
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.reinsert(info, &bus, &slot, drive, &in_use)
                         });
                         if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));

@@ -76,6 +76,16 @@ for the requests of the frontend that concern a floppy drive. It:
   `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
   "Save last ejected image..." saves it. The status of a drive (`FloppyStatus`) says
   whether the manager holds such a disk;
+- **keeps the writes** of a disk that leaves its drive unsaved: with writeback off, or after a
+  failed writeback. A disk with writes that a later eject pushes out of its drive's last
+  ejected slot goes to the kept list. Loading the file of a disk with writes, kept or the last
+  ejected disk of a drive, inserts that disk instead of reading the file, without writeback:
+  the file isn't changed. The disk goes in writable only: a write-protected disk is never
+  written back, so its writes would be stuck;
+- **converts a disk** to the form of the drive it goes in (`AnyFloppyDisk::convert_for_drive()`):
+  bits are decoded into sectors, sectors encoded into bits. Its image file, title,
+  write-protect, writes and writeback setting go with it. A disk on which a sector can't be read
+  stays bits, and a disk of a size the drive doesn't take is refused;
 - **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
   titled "Blank disk" and its number, from 1, so that two blank disks are told apart; and
   the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
@@ -93,7 +103,8 @@ for the requests of the frontend that concern a floppy drive. It:
 
 The disks the manager holds outlive the machine. When an emulator quits, the frontend takes its
 manager (`Emulator::take_floppies()`), and gives it to the next emulator (`set_floppies()`): for
-another ROM, a workspace or a save state. They are lost when Snow quits.
+another ROM, a workspace or a save state. `take_floppies()` first ejects the disks in the drives
+that have unsaved writes, so the manager holds them too. They are lost when Snow quits.
 
 ## The floppy crate
 
@@ -205,4 +216,5 @@ is loaded without questions, with writeback only if the setting is always.
 A Mac drive is in a save state with its disk: every track of its floppy data, its title, and
 whether it is write-protected and has unsaved writes. The disk's image and its writeback
 setting are not: after a restore, the disk is the same, but writeback is off
-and nothing ties it to its image. So a restored state never writes to an image.
+and nothing ties it to its image. So a restored state never writes to an image. The disks the
+floppy manager keeps aren't in save states either.

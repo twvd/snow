@@ -482,6 +482,19 @@ impl Emulator {
         Ok(())
     }
 
+    /// Ejects the disks with writes that aren't saved: the floppy manager keeps them
+    pub(super) fn eject_unsaved_floppies(&mut self) -> Result<()> {
+        let buses = self.buses.clone();
+        for (bus, slot) in floppy_slots(&buses) {
+            if let Ok(floppy) = self.floppy_in(&bus.id, &slot.id)
+                && floppy.disk_mut().is_some_and(|disk| disk.dirty())
+            {
+                floppy.eject();
+            }
+        }
+        self.update_floppies(false)
+    }
+
     /// Seeds the random bits of every floppy drive
     pub(super) fn seed_weak_bits(&mut self, seed: Option<u64>) {
         let buses = self.buses.clone();
@@ -2440,5 +2453,36 @@ mod tests {
         let copy_a = copy_a.unwrap();
         assert!(copy_a.starts_with(&tmp) && copy_b.unwrap().starts_with(&tmp));
         assert_eq!(std::fs::read(copy_a).unwrap(), vec![0xA5; 1024 * 1024]);
+    }
+
+    /// A disk still in a drive goes to the next machine too, if it has writes that aren't saved
+    #[test]
+    fn a_floppy_with_unsaved_writes_outlives_the_machine() {
+        use crate::devices::floppy_manager::FloppyDiskMut;
+        use snow_floppy::loaders::{FloppyImageSaver, Moof};
+        use snow_floppy::{FloppyBitData, FloppyType};
+
+        let dir = TestDir::new("unsaved_floppy");
+        let path = dir.0.join("disk.moof");
+        let bits = FloppyBitData::new(FloppyType::Mac800K, "Disk");
+        Moof::save_file(&bits, &path.to_string_lossy()).unwrap();
+
+        for dirty in [false, true] {
+            let mut emu = make(MacModel::Plus, vec![]).unwrap();
+            let buses = emu.buses();
+            let (bus, slot) = floppy_slots(&buses).next().unwrap();
+            let (bus, slot) = (bus.id.as_str(), slot.id.as_str());
+            emu.load_floppy(bus, slot, &path, FloppyAccessMode::NoWriteback)
+                .unwrap();
+            let Some(FloppyDiskMut::Bits(disk)) = emu.floppy_in(bus, slot).unwrap().disk_mut()
+            else {
+                panic!("The drive has a disk of bits");
+            };
+            disk.dirty = dirty;
+
+            let mut next = make(MacModel::Plus, vec![]).unwrap();
+            next.set_floppies(emu.take_floppies());
+            assert_eq!(next.floppies.has_last_ejected(bus, slot), dirty);
+        }
     }
 }
