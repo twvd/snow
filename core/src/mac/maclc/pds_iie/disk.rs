@@ -191,13 +191,14 @@ impl FloppyFunction for Drive5 {
     fn status(&self) -> FloppyStatus {
         let disk = self.stream.disk_525();
         FloppyStatus {
+            disk: disk.map(|disk| disk.id),
             title: disk.map_or_else(String::new, |disk| disk.title.clone()),
             image: disk.and_then(|disk| disk.image_path()),
             ejected: disk.is_none(),
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
-            last_ejected: false,
+            last_ejected: None,
         }
     }
 

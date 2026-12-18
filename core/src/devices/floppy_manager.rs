@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, anyhow, bail};
@@ -24,6 +25,9 @@ use super::{FloppyFunction, FloppyInfo};
 /// A floppy disk: its floppy data `D`, in the form a drive works on, and what goes with it
 #[derive(Serialize, Deserialize)]
 pub struct FloppyDisk<D> {
+    /// The number that names the disk in the requests of the frontend, wherever the disk is
+    #[serde(skip, default = "make_disk_id")]
+    pub id: u32,
     /// The content of the disk
     pub data: D,
     /// The image file the disk came from, which its writes go back to. None for a disk that has
@@ -48,6 +52,12 @@ pub struct FloppyDisk<D> {
     pub last_write: Option<Instant>,
 }
 
+/// Makes the number of a new disk. A number isn't used twice while Snow runs.
+fn make_disk_id() -> u32 {
+    static LAST_ID: AtomicU32 = AtomicU32::new(0);
+    LAST_ID.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// How long after the last write a writeback is due, if the drive doesn't stop first
 pub const WRITEBACK_DELAY: Duration = Duration::from_secs(1);
 
@@ -60,6 +70,7 @@ impl<D> FloppyDisk<D> {
         write_protected: bool,
     ) -> Self {
         Self {
+            id: make_disk_id(),
             data,
             image,
             title,
@@ -110,10 +121,11 @@ impl<D> FloppyDisk<D> {
         self.image.as_ref().is_some_and(|image| image.can_save())
     }
 
-    /// The disk with the data `data` in place of its own, and all that goes with it: its image
-    /// file, title, write-protect, writes and writeback setting
+    /// The disk with the data `data` in place of its own, and all that goes with it: its number,
+    /// image file, title, write-protect, writes and writeback setting
     fn with_data<E>(self, data: E) -> FloppyDisk<E> {
         FloppyDisk {
+            id: self.id,
             data,
             image: self.image,
             title: self.title,
@@ -178,12 +190,20 @@ pub enum AnyFloppyDisk {
 }
 
 impl AnyFloppyDisk {
+    pub fn id(&self) -> u32 {
+        with_disk!(self, disk => disk.id)
+    }
+
     pub fn title(&self) -> &str {
         with_disk!(self, disk => &disk.title)
     }
 
     pub fn dirty(&self) -> bool {
         with_disk!(self, disk => disk.dirty)
+    }
+
+    pub fn can_write_back(&self) -> bool {
+        with_disk!(self, disk => disk.can_write_back())
     }
 
     /// The image file of the disk, if it has one
@@ -252,6 +272,10 @@ pub enum FloppyDiskMut<'a> {
 }
 
 impl FloppyDiskMut<'_> {
+    pub fn id(&self) -> u32 {
+        with_disk!(self, disk => disk.id)
+    }
+
     pub fn title(&self) -> &str {
         with_disk!(self, disk => &disk.title)
     }
@@ -445,6 +469,20 @@ impl FloppyAccessMode {
     }
 }
 
+/// A disk the floppy manager keeps for its writes, in the kept list or as the last ejected disk
+/// of a drive, as the frontend lists it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptFloppy {
+    /// The number that names the disk in the requests of the frontend
+    pub id: u32,
+    /// The title of the disk
+    pub title: String,
+    /// The image file of the disk, None for a disk with no file, such as a blank disk
+    pub path: Option<PathBuf>,
+    /// Snow can write the disk to its image file
+    pub can_write: bool,
+}
+
 /// Where the floppy manager holds a disk with writes that aren't saved, out of its drive
 enum KeptAt {
     /// In the kept list, at this index
@@ -571,6 +609,14 @@ impl FloppyManager {
         }
     }
 
+    /// The disk at `at`
+    fn get_kept_disk(&mut self, at: &KeptAt) -> &mut AnyFloppyDisk {
+        match at {
+            KeptAt::List(index) => &mut self.kept[*index],
+            KeptAt::LastEjected(key) => self.last_ejected.get_mut(key).unwrap(),
+        }
+    }
+
     /// Puts a disk taken out with `take_kept()` back where it was
     fn put_back(&mut self, at: KeptAt, disk: AnyFloppyDisk) {
         match at {
@@ -630,6 +676,96 @@ impl FloppyManager {
         }
     }
 
+    /// The disks with writes that aren't saved, out of their drives, for the frontend to list:
+    /// the kept list, and the last ejected disks of the drives, in the order they were made
+    pub fn kept(&self) -> Vec<KeptFloppy> {
+        let last_ejected = self.last_ejected.values().filter(|disk| disk.dirty());
+        let mut list: Vec<KeptFloppy> = self
+            .kept
+            .iter()
+            .chain(last_ejected)
+            .map(|disk| KeptFloppy {
+                id: disk.id(),
+                title: disk.title().to_owned(),
+                path: disk.image().map(|image| image.path().to_path_buf()),
+                can_write: disk.can_write_back(),
+            })
+            .collect();
+        list.sort_by_key(|kept| kept.id);
+        list
+    }
+
+    /// Where the disk numbered `id` is held: a kept disk, or the last ejected disk of a drive
+    fn find_kept_by_id(&self, id: u32) -> Result<KeptAt> {
+        if let Some(index) = self.kept.iter().position(|disk| disk.id() == id) {
+            return Ok(KeptAt::List(index));
+        }
+        self.last_ejected
+            .iter()
+            .find(|(_, disk)| disk.id() == id)
+            .map(|(key, _)| KeptAt::LastEjected(key.clone()))
+            .context("The disk is gone")
+    }
+
+    /// Puts the kept disk numbered `id` in a drive, with the access `mode` (see
+    /// `insert_kept()`)
+    pub fn insert_kept_disk(
+        &mut self,
+        info: &FloppyInfo,
+        drive: &mut dyn FloppyFunction,
+        id: u32,
+        mode: FloppyAccessMode,
+        in_use: &[PathBuf],
+    ) -> Result<()> {
+        let at = self.find_kept_by_id(id)?;
+        self.insert_kept(info, drive, at, mode, in_use)
+    }
+
+    /// Writes the kept disk numbered `id` to its image file. Its writes are then saved: the
+    /// manager no longer keeps it in the kept list. A last ejected disk stays the last ejected
+    /// disk of its drive.
+    pub fn write_kept(&mut self, id: u32) -> Result<()> {
+        let at = self.find_kept_by_id(id)?;
+        self.get_kept_disk(&at).as_mut().save_to_image()?;
+        if let KeptAt::List(index) = at {
+            self.kept.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Saves the disk numbered `id`, a kept disk or the last ejected disk of a drive, to a new
+    /// image file `path`. With `copy`, a disk that has a file keeps its file and its writes (see
+    /// `FloppyDiskMut::save_copy()`). Without it, or for a disk with no file, the disk becomes
+    /// that of the new file (see `save_as()`): its writes are then saved, and the manager no
+    /// longer keeps it in the kept list.
+    pub fn save_kept(&mut self, id: u32, path: &Path, copy: bool) -> Result<()> {
+        let at = self.find_kept_by_id(id)?;
+        let disk = self.get_kept_disk(&at);
+        if copy && disk.image().is_some() {
+            disk.as_mut().save_copy(path)?;
+        } else {
+            disk.as_mut().save_as(path)?;
+        }
+        if !disk.dirty()
+            && let KeptAt::List(index) = at
+        {
+            self.kept.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Drops the kept disk numbered `id`, and its writes
+    pub fn forget_kept(&mut self, id: u32) {
+        self.kept.retain(|disk| disk.id() != id);
+        self.last_ejected.retain(|_, disk| disk.id() != id);
+    }
+
+    /// Drops every kept disk, and its writes: the last ejected disks with writes too
+    pub fn forget_all_kept(&mut self) {
+        self.kept.clear();
+        self.last_ejected.retain(|_, disk| !disk.dirty());
+    }
+
     /// Puts a disk in a drive. A disk already there is ejected first.
     pub fn insert(&mut self, drive: &mut dyn FloppyFunction, disk: AnyFloppyDisk) -> Result<()> {
         drive.insert(disk).map_err(|(_, e)| e)
@@ -683,6 +819,12 @@ impl FloppyManager {
             image,
             write_protected,
         ))))
+    }
+
+    /// Writes the disk in a drive to its image file, whatever its writeback setting
+    pub fn write(&mut self, drive: &mut dyn FloppyFunction) -> Result<()> {
+        let mut disk = drive.disk_mut().context("No disk in the drive")?;
+        disk.save_to_image()
     }
 
     /// Saves the disk in a drive to a new image file `path` (see `FloppyDiskMut::save_as()`).
@@ -748,10 +890,11 @@ impl FloppyManager {
         Some((title, saved))
     }
 
-    /// The manager holds a disk ejected from the drive in a slot
-    pub fn has_last_ejected(&self, bus: &str, slot: &str) -> bool {
+    /// The number of the disk last ejected from the drive in a slot, if the manager holds it
+    pub fn find_last_ejected(&self, bus: &str, slot: &str) -> Option<u32> {
         self.last_ejected
-            .contains_key(&(bus.to_owned(), slot.to_owned()))
+            .get(&(bus.to_owned(), slot.to_owned()))
+            .map(AnyFloppyDisk::id)
     }
 
     /// Puts the disk last ejected from the drive in a slot back in it. Another drive that refused
@@ -785,22 +928,6 @@ impl FloppyManager {
             })
     }
 
-    /// Saves the disk last ejected from the drive in a slot to a new image file `path`. A disk
-    /// with no file becomes the disk of the new file (see `FloppyDiskMut::save_as()`). For a disk
-    /// with a file, the new file is a copy (see `FloppyDiskMut::save_copy()`).
-    pub fn save_last_ejected(&mut self, bus: &str, slot: &str, path: &Path) -> Result<()> {
-        let disk = self
-            .last_ejected
-            .get_mut(&(bus.to_owned(), slot.to_owned()))
-            .context("No disk was ejected from this drive")?;
-        let mut disk = disk.as_mut();
-        if disk.image().is_some() {
-            disk.save_copy(path)
-        } else {
-            disk.save_as(path)
-        }
-    }
-
     fn write_back_disk(disk: &mut FloppyDiskMut) -> Result<()> {
         let name = disk
             .image()
@@ -816,6 +943,6 @@ impl FloppyManager {
 
 /// The path `path` names, with its links followed, to compare two paths of one file. A path
 /// that can't be followed stays as it is.
-fn follow_links(path: &Path) -> PathBuf {
+pub fn follow_links(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

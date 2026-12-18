@@ -23,7 +23,7 @@ use crate::cpu_m68k::{
     CpuM68000, CpuM68020, CpuM68030, CpuM68040, FPU_M68040, FPU_M68881, FPU_M68882, FPU_NONE,
 };
 use crate::debuggable::{Debuggable, DebuggableProperties};
-use crate::devices::floppy_manager::FloppyManager;
+use crate::devices::floppy_manager::{FloppyManager, KeptFloppy};
 use crate::devices::{
     AppleIIeCardFunction, BusOps, DeviceConfig, DisplayHandle, FunctionConfig, FunctionMut,
     FunctionStatus, RefusedDevice, bus_id, complete_device_configs,
@@ -475,6 +475,8 @@ pub struct Emulator {
     iie_in_front: bool,
     /// Does the file work for the floppy drives
     floppies: FloppyManager,
+    /// The kept disks of the floppy manager, as last sent to the frontend
+    kept_floppies_sent: Vec<KeptFloppy>,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -647,6 +649,7 @@ impl Emulator {
             last_update: Instant::now(),
             iie_in_front: false,
             floppies: FloppyManager::default(),
+            kept_floppies_sent: vec![],
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -775,6 +778,7 @@ impl Emulator {
             last_update: Instant::now(),
             iie_in_front: false,
             floppies: FloppyManager::default(),
+            kept_floppies_sent: vec![],
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -826,9 +830,11 @@ impl Emulator {
         std::mem::take(&mut self.floppies)
     }
 
-    /// Gives the emulator the floppy manager of the one before it, before it runs
-    pub fn set_floppies(&mut self, floppies: FloppyManager) {
+    /// Gives the emulator the floppy manager of the one before it, before it runs, and tells the
+    /// frontend the disks it keeps, for the loads that follow at once
+    pub fn set_floppies(&mut self, floppies: FloppyManager) -> Result<()> {
         self.floppies = floppies;
+        self.send_kept_floppies()
     }
 
     /// Sets a path to persist the PRAM in. If the file exists, it is loaded. Otherwise, an empty
@@ -864,6 +870,7 @@ impl Emulator {
     /// emulator's methods itself calls this after it changed a device.
     pub fn status_update(&mut self) -> Result<()> {
         self.update_floppies(false)?;
+        self.send_kept_floppies()?;
         for (id, target) in self
             .config
             .scsi_mut()
@@ -1608,24 +1615,50 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
-                    EmulatorCommand::SaveFloppy(bus, slot, filename) => {
-                        let in_use = self.list_floppies_in_use(&bus, &slot);
-                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.save_as(drive, &filename, &in_use)
-                        });
-                        self.report_floppy_save(result.and_then(|r| r), &filename);
-                        self.status_update()?;
-                    }
-                    EmulatorCommand::SaveFloppyCopy(bus, slot, filename) => {
-                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.save_copy(drive, &filename)
-                        });
-                        self.report_floppy_save(result.and_then(|r| r), &filename);
-                        self.status_update()?;
-                    }
-                    EmulatorCommand::SaveLastEjectedFloppy(bus, slot, filename) => {
-                        let result = self.floppies.save_last_ejected(&bus, &slot, &filename);
+                    EmulatorCommand::SaveFloppy(id, filename) => {
+                        let result = self.save_floppy(id, &filename, false);
                         self.report_floppy_save(result, &filename);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::SaveFloppyCopy(id, filename) => {
+                        let result = self.save_floppy(id, &filename, true);
+                        self.report_floppy_save(result, &filename);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::InsertKeptFloppy(bus, slot, id, mode) => {
+                        let in_use = self.list_floppies_in_use(&bus, &slot);
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.insert_kept_disk(info, drive, id, mode, &in_use)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::WriteKeptFloppy(id) => {
+                        if let Err(e) = self.floppies.write_kept(id) {
+                            self.user_error(&format!("Cannot write the floppy: {:#}", e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::WriteFloppy(bus, slot) => {
+                        let result = self
+                            .with_floppy(&bus, &slot, |floppies, _, drive| floppies.write(drive));
+                        if let Err(e) = result.and_then(|r| r) {
+                            let label = self.slot_label(&bus, &slot);
+                            self.user_error(&format!(
+                                "{}: Cannot write the floppy: {:#}",
+                                label, e
+                            ));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::ForgetKeptFloppy(id) => {
+                        self.floppies.forget_kept(id);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::ForgetAllKeptFloppies => {
+                        self.floppies.forget_all_kept();
                         self.status_update()?;
                     }
                     EmulatorCommand::Run => {
