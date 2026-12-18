@@ -802,6 +802,7 @@ impl Emulator {
         #[cfg(feature = "ethernet")]
         emu.share_nat();
         let buses = emu.buses();
+        emu.count_restored_blanks(&buses);
         emu.send_buses(buses)?;
         emu.status_update()?;
 

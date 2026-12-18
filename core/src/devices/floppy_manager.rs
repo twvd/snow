@@ -7,6 +7,10 @@
 //! The [`FloppyManager`] does the file work for the drives: it loads image files into disks,
 //! puts disks in drives, and saves their writes to their files. It keeps the disk last ejected
 //! from each drive.
+//!
+//! A disk in a drive is in save states with its content, but not its image file: the state may be
+//! loaded on another machine, or after the file has changed. A restored disk has no file until
+//! it is saved to one.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +35,7 @@ pub struct FloppyDisk<D> {
     /// The content of the disk
     pub data: D,
     /// The image file the disk came from, which its writes go back to. None for a disk that has
-    /// no file, such as a blank disk.
+    /// no file, such as a blank disk or a disk of a restored save state.
     #[serde(skip)]
     pub image: Option<Box<dyn ImageFile>>,
     /// The name of the disk, for the user
@@ -57,6 +61,9 @@ fn make_disk_id() -> u32 {
     static LAST_ID: AtomicU32 = AtomicU32::new(0);
     LAST_ID.fetch_add(1, Ordering::Relaxed) + 1
 }
+
+/// The title of a blank disk, before its number
+const BLANK_TITLE: &str = "Blank disk ";
 
 /// How long after the last write a writeback is due, if the drive doesn't stop first
 pub const WRITEBACK_DELAY: Duration = Duration::from_secs(1);
@@ -872,9 +879,20 @@ impl FloppyManager {
             bail!("This drive takes no blank {} disk", floppy_type);
         }
         self.blanks += 1;
-        let title = format!("Blank disk {}", self.blanks);
+        let title = format!("{}{}", BLANK_TITLE, self.blanks);
         let bits = FloppyBitData::new(floppy_type, &title);
         self.insert(drive, Self::make_bits_disk(info, bits, None, false)?)
+    }
+
+    /// Counts a disk of the title `title`, in a drive of a restored save state: the next blank
+    /// disk is numbered past a blank disk it numbered
+    pub fn count_restored_blank(&mut self, title: &str) {
+        if let Some(number) = title
+            .strip_prefix(BLANK_TITLE)
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            self.blanks = self.blanks.max(number);
+        }
     }
 
     /// Puts the disk of an image that isn't a file in a drive, such as a disk built into the

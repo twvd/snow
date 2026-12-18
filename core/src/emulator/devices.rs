@@ -428,6 +428,20 @@ impl Emulator {
         in_use
     }
 
+    /// Has the floppy manager number the next blank disk past those in the drives, which a
+    /// restored save state may have put there
+    pub(super) fn count_restored_blanks(&mut self, buses: &[Bus]) {
+        for (bus, slot) in floppy_slots(buses) {
+            let Ok((_, drive)) = self.get_floppy_with_info(&bus.id, &slot.id) else {
+                continue;
+            };
+            if let Some(disk) = drive.disk_mut() {
+                let title = disk.title().to_owned();
+                self.floppies.count_restored_blank(&title);
+            }
+        }
+    }
+
     /// The floppy drive in a slot, and what its model can do
     fn get_floppy_with_info(
         &mut self,
