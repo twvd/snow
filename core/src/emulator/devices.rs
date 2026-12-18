@@ -416,6 +416,24 @@ impl Emulator {
         in_use
     }
 
+    /// Tells the floppy manager the disks in the drives of a restored save state. A disk it
+    /// holds of the image file of one of them lets go of the file.
+    pub(super) fn register_restored_floppies(&mut self, buses: &[Bus]) {
+        for (bus, slot) in floppy_slots(buses) {
+            let Ok((_, drive)) = self.get_floppy_with_info(&bus.id, &slot.id) else {
+                continue;
+            };
+            if let Some(disk) = drive.disk_mut() {
+                let title = disk.title().to_owned();
+                let path = disk.image().map(|image| image.path().to_path_buf());
+                self.floppies.count_restored_blank(&title);
+                if let Some(path) = path {
+                    self.floppies.release_file(&path, None);
+                }
+            }
+        }
+    }
+
     /// The floppy drive in a slot, and what its model can do
     fn get_floppy_with_info(
         &mut self,
@@ -2585,5 +2603,50 @@ mod tests {
             next.set_floppies(emu.take_floppies());
             assert_eq!(next.floppies.find_last_ejected(bus, slot).is_some(), dirty);
         }
+    }
+
+    /// The machine that comes next takes over the disks the floppy manager holds. A disk of a
+    /// file that a restored disk has too keeps its writes, and loses the file.
+    #[cfg(feature = "savestates")]
+    #[test]
+    fn kept_floppies_outlive_the_machine() {
+        use crate::devices::floppy_manager::FloppyDiskMut;
+        use snow_floppy::loaders::{FloppyImageSaver, Moof};
+        use snow_floppy::{FloppyBitData, FloppyType};
+
+        let dir = TestDir::new("kept_floppies");
+        let path = dir.0.join("disk.moof");
+        let bits = FloppyBitData::new(FloppyType::Mac800K, "Disk");
+        Moof::save_file(&bits, &path.to_string_lossy()).unwrap();
+
+        let mut emu = make(MacModel::Plus, vec![]).unwrap();
+        let buses = emu.buses();
+        let (bus, slot) = floppy_slots(&buses).next().unwrap();
+        let (bus, slot) = (bus.id.as_str(), slot.id.as_str());
+        emu.load_floppy(bus, slot, &path, FloppyAccessMode::NoWriteback)
+            .unwrap();
+        let state = dir.0.join("machine.snows");
+        emu.save_state(&state, None).unwrap();
+        let Some(FloppyDiskMut::Bits(disk)) = emu.floppy_in(bus, slot).unwrap().disk_mut() else {
+            panic!("The drive has a disk of bits");
+        };
+        disk.dirty = true;
+        emu.eject_media(bus, slot).unwrap();
+        emu.update_floppies(true).unwrap();
+        assert_eq!(emu.floppies.kept()[0].path.as_ref(), Some(&path));
+
+        // A new machine, with no disk in its drives
+        let mut next = make(MacModel::Plus, vec![]).unwrap();
+        next.set_floppies(emu.take_floppies());
+        assert_eq!(next.floppies.kept()[0].path.as_ref(), Some(&path));
+        assert!(next.floppies.find_last_ejected(bus, slot).is_some());
+
+        // A save state, with a disk of the file in the drive
+        let (mut restored, _) = Emulator::load_state(&state, &dir.0).unwrap();
+        restored.set_floppies(next.take_floppies());
+        let kept = restored.floppies.kept();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, None);
+        assert_eq!(restored.list_floppies_in_use(None), vec![path]);
     }
 }

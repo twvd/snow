@@ -802,6 +802,7 @@ impl Emulator {
         #[cfg(feature = "ethernet")]
         emu.share_nat();
         let buses = emu.buses();
+        emu.register_restored_floppies(&buses);
         emu.send_buses(buses)?;
         emu.status_update()?;
 
@@ -833,6 +834,8 @@ impl Emulator {
     /// Gives the emulator the floppy manager of the one before it, before it runs
     pub fn set_floppies(&mut self, floppies: FloppyManager) {
         self.floppies = floppies;
+        let buses = self.buses.clone();
+        self.register_restored_floppies(&buses);
     }
 
     /// Sets a path to persist the PRAM in. If the file exists, it is loaded. Otherwise, an empty

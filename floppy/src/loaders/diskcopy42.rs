@@ -8,9 +8,10 @@ use crate::{FloppyBitData, FloppySectorData, FloppyType};
 use anyhow::{Result, bail};
 use binrw::io::Cursor;
 use binrw::{BinRead, BinWrite, binrw};
+use serde::{Deserialize, Serialize};
 
 #[binrw]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Dc42Encoding {
     /// 00 = GCR CLV ssdd (400k)
     #[brw(magic = 0u8)]
@@ -27,7 +28,7 @@ enum Dc42Encoding {
 }
 
 #[binrw]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Dc42Format {
     /// $02 = Mac 400k
     #[brw(magic = 0x02u8)]
@@ -90,7 +91,7 @@ impl Dc42Raw {
 
 /// What a DiskCopy 4.2 image says of its disk, besides the sectors: its name and how it is
 /// formatted, and the bytes past its tags. Saving the sectors back keeps what still holds.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Dc42Header {
     /// The name, as stored in the file
     name: Vec<u8>,

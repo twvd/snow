@@ -91,7 +91,9 @@ write-protected. Saving another floppy to the image of a kept floppy leaves the
 kept floppy with no image, and its changes: you can save it to another. The kept
 floppies stay when another machine starts: another ROM, a workspace or a save
 state. A floppy with changes still in a drive is then ejected, and kept too. The
-kept floppies aren't in save states, and are lost when Snow quits.
+kept floppies aren't in save states, and are lost when Snow quits. If a save
+state you load has a floppy of the same image in a drive, the kept floppy is
+left with no image too.
 
 To forcibly eject a floppy, use the 'Force eject' menu item. This is equivalent
 to using a paperclip to forcibly eject a floppy on real hardware.

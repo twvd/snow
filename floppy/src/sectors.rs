@@ -8,6 +8,7 @@ use crate::macformat::MacFormatEncoder;
 use crate::{FloppyBitData, FloppyType};
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
 /// The content of a floppy in memory, as the data of its sectors
@@ -15,7 +16,7 @@ use strum::IntoEnumIterator;
 /// This is what a drive that reads and writes blocks works on, such as the UniDisk 3.5, and what
 /// the sector image formats (raw, DiskCopy 4.2, 2IMG) store. It holds no bit cells: what only the
 /// tracks hold, such as copy protection, isn't there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloppySectorData {
     /// The type of the disk, which says how many sectors it has
     pub floppy_type: FloppyType,

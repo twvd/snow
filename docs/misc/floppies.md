@@ -209,7 +209,7 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
   takes a disk from a .dsk, .do, .po, 2IMG or WOZ image. It never writes: its disks are
   write-protected.
 
-The disk of neither is in save states: the user inserts it again after loading a state.
+The 5.25" disk isn't in save states: the user inserts it again after loading a state.
 
 ## The frontend
 
@@ -240,8 +240,18 @@ is loaded without questions, with writeback only if the setting is always.
 
 ## Save states
 
-A Mac drive is in a save state with its disk: every track of its floppy data, its title, and
-whether it is write-protected and has unsaved writes. The disk's image and its writeback
-setting are not: after a restore, the disk is the same, but writeback is off
-and nothing ties it to its image. So a restored state never writes to an image. The disks the
-floppy manager keeps aren't in save states either.
+A Mac drive and a UniDisk 3.5 are in a save state with their disks: the floppy data, the
+title, whether the disk is write-protected and has unsaved writes, and its image file. The
+image file is in the state as what `ImageFile::state()` gives: the type of the object and its
+fields, such as the path and the kept header of a DiskCopy 4.2 or 2IMG file, never the
+content of the file. `ImageFileState::into_file()` makes the object again on a restore.
+A path that isn't valid UTF-8 can't be stored: the disk is then restored with no image file.
+
+Writeback is off after a restore: the file may have changed since the state was saved, and
+the user turns writeback on again to write the disk over it. A save or a writeback writes the
+whole disk, from its floppy data, so nothing of the file is read again.
+
+The floppy manager numbers the next blank disk past the blank disks of the restored drives.
+The disks it keeps, and the disk last ejected from each drive, aren't in save states: those of the
+machine before the restore stay. When a restored disk has the image file of one of them, the
+restored disk has the file: the other is dropped, or loses its file if it has unsaved writes.

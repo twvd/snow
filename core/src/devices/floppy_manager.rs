@@ -7,6 +7,9 @@
 //! The [`FloppyManager`] does the file work for the drives: it loads image files into disks,
 //! puts disks in drives, and saves their writes to their files. It keeps the disk last ejected
 //! from each drive.
+//!
+//! A disk in a drive is in save states, with its image file (see `image_state`). Its writeback
+//! is off after a restore: the file may have changed since the state was saved.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use log::*;
 use serde::{Deserialize, Serialize};
-use snow_floppy::files::{self, FloppyDataRef, ImageFile};
+use snow_floppy::files::{self, FloppyDataRef, ImageFile, ImageFileState};
 use snow_floppy::loaders::{Autodetect, FloppyImageLoader};
 use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, FloppySectorData, FloppyType};
 
@@ -32,7 +35,7 @@ pub struct FloppyDisk<D> {
     pub data: D,
     /// The image file the disk came from, which its writes go back to. None for a disk that has
     /// no file, such as a blank disk.
-    #[serde(skip)]
+    #[serde(with = "image_state")]
     pub image: Option<Box<dyn ImageFile>>,
     /// The name of the disk, for the user
     pub title: String,
@@ -57,6 +60,42 @@ fn make_disk_id() -> u32 {
     static LAST_ID: AtomicU32 = AtomicU32::new(0);
     LAST_ID.fetch_add(1, Ordering::Relaxed) + 1
 }
+
+/// The image file of a disk in save states: the state of the object (`ImageFile::state()`),
+/// which makes the object again on a restore. serde can't store a path that isn't valid UTF-8: a
+/// disk of such a file is saved with no file.
+mod image_state {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        image: &Option<Box<dyn ImageFile>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let image = image.as_ref().filter(|image| {
+            let valid = image.path().to_str().is_some();
+            if !valid {
+                warn!(
+                    "Floppy: the save state doesn't hold the image file '{}': its path isn't valid \
+                     UTF-8",
+                    image.path().display()
+                );
+            }
+            valid
+        });
+        image.map(|image| image.state()).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Box<dyn ImageFile>>, D::Error> {
+        let state = Option::<ImageFileState>::deserialize(deserializer)?;
+        Ok(state.map(ImageFileState::into_file))
+    }
+}
+
+/// The title of a blank disk, before its number
+const BLANK_TITLE: &str = "Blank disk ";
 
 /// How long after the last write a writeback is due, if the drive doesn't stop first
 pub const WRITEBACK_DELAY: Duration = Duration::from_secs(1);
@@ -645,11 +684,11 @@ impl FloppyManager {
         Ok(())
     }
 
-    /// Lets go of the disks the manager holds of the image file `path`, which a save or a load
-    /// just gave to another disk, but the disk numbered `except`, if any: a disk with no writes
-    /// that aren't saved is dropped, and a disk with writes loses its file. It keeps its writes,
-    /// to be saved to another file.
-    fn release_file(&mut self, path: &Path, except: Option<u32>) {
+    /// Lets go of the disks the manager holds of the image file `path`, which a save, a
+    /// load or a restored save state just gave to another disk, but the disk numbered `except`,
+    /// if any: a disk with no writes that aren't saved is dropped, and a disk with writes loses
+    /// its file. It keeps its writes, to be saved to another file.
+    pub fn release_file(&mut self, path: &Path, except: Option<u32>) {
         let release = |disk: &mut AnyFloppyDisk| {
             if Some(disk.id()) == except || !disk.uses_image(path) {
                 return true;
@@ -657,7 +696,7 @@ impl FloppyManager {
             if !disk.dirty() {
                 return false;
             }
-            info!("Floppy: '{}' loses its file, saved over", disk.title());
+            info!("Floppy: '{}' loses its file to another disk", disk.title());
             disk.as_mut().drop_image();
             true
         };
@@ -874,9 +913,20 @@ impl FloppyManager {
             bail!("This drive takes no blank {} disk", floppy_type);
         }
         self.blanks += 1;
-        let title = format!("Blank disk {}", self.blanks);
+        let title = format!("{}{}", BLANK_TITLE, self.blanks);
         let bits = FloppyBitData::new(floppy_type, &title);
         self.insert(drive, Self::make_bits_disk(info, bits, None, false)?)
+    }
+
+    /// Counts a disk of the title `title`, in a drive of a restored save state: the next blank
+    /// disk is numbered past a blank disk it numbered
+    pub fn count_restored_blank(&mut self, title: &str) {
+        if let Some(number) = title
+            .strip_prefix(BLANK_TITLE)
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            self.blanks = self.blanks.max(number);
+        }
     }
 
     /// Puts the disk of an image that isn't a file in a drive, such as a disk built into the

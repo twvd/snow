@@ -117,9 +117,7 @@ enum Bus {
 /// The UniDisk 3.5 and its disk.
 #[derive(Default, Serialize, Deserialize)]
 pub struct UniDisk {
-    /// The inserted disk (skipped in save states: the host
-    /// re-inserts it from the menu).
-    #[serde(skip, default)]
+    /// The inserted disk
     disk: Option<Box<FloppyDisk<FloppySectorData>>>,
     /// The disk last ejected, until the floppy manager takes it.
     #[serde(skip, default)]
@@ -1467,5 +1465,80 @@ mod tests {
         assert!(!status(&unidisk).dirty);
         let saved = std::fs::read(&file.0).unwrap();
         assert_eq!(&saved[2 * BLOCK_SIZE..3 * BLOCK_SIZE], &[0xA5; BLOCK_SIZE]);
+    }
+
+    #[cfg(feature = "savestates")]
+    #[test]
+    fn a_save_state_holds_the_disk_and_its_file() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let status = |unidisk: &UniDisk| FloppyFunction::status(unidisk);
+        let mut manager = FloppyManager::default();
+        let mut unidisk = UniDisk::new();
+        let file = TestFile::new("state.po", &vec![0; 1600 * 512]);
+        manager
+            .load(
+                &info,
+                &mut unidisk,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        unidisk.disk_mut().unwrap().set_writeback(true).unwrap();
+        assert_eq!(unidisk.put_block(2, &[0xA5; BLOCK_SIZE]), 0);
+
+        let bytes = postcard::to_allocvec(&unidisk).unwrap();
+        let mut restored: UniDisk = postcard::from_bytes(&bytes).unwrap();
+        let after = status(&restored);
+        assert!(!after.ejected);
+        assert!(after.dirty);
+        assert_eq!(after.title, status(&unidisk).title);
+        // The file is the same, but its writeback is off until the user turns it on
+        assert!(after.writeback_supported);
+        assert!(!after.writeback_enabled);
+        let mut disk = restored.disk_mut().unwrap();
+        assert_eq!(disk.image().unwrap().path(), file.0.as_path());
+
+        // The writes go to the file of the disk
+        disk.save_to_image().unwrap();
+        let saved = std::fs::read(&file.0).unwrap();
+        assert_eq!(&saved[2 * BLOCK_SIZE..3 * BLOCK_SIZE], &[0xA5; BLOCK_SIZE]);
+    }
+
+    // Other systems refuse such a file name
+    #[cfg(all(feature = "savestates", target_os = "linux"))]
+    #[test]
+    fn a_save_state_leaves_out_an_image_path_that_isnt_utf8() {
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let name = format!("snow-{}-", std::process::id()).into_bytes();
+        let name = [&name[..], b"Syst\x8fme.po"].concat();
+        let path = std::env::temp_dir().join(OsStr::from_bytes(&name));
+        std::fs::write(&path, vec![0; 1600 * BLOCK_SIZE]).unwrap();
+        let mut unidisk = UniDisk::new();
+        let mode = FloppyAccessMode::NoWriteback;
+        let loaded = FloppyManager::default().load(&info, &mut unidisk, &path, mode, &[]);
+        std::fs::remove_file(&path).unwrap();
+        loaded.unwrap();
+        assert_eq!(unidisk.put_block(2, &[0xA5; BLOCK_SIZE]), 0);
+
+        let bytes = postcard::to_allocvec(&unidisk).unwrap();
+        let restored: UniDisk = postcard::from_bytes(&bytes).unwrap();
+        let after = FloppyFunction::status(&restored);
+        assert!(after.image.is_none());
+        // The disk and its writes are there
+        assert!(after.dirty);
+        let data = &restored.disk.as_ref().unwrap().data.data;
+        assert_eq!(&data[2 * BLOCK_SIZE..3 * BLOCK_SIZE], &[0xA5; BLOCK_SIZE]);
     }
 }

@@ -1642,6 +1642,20 @@ mod tests {
     }
 
     #[test]
+    fn blank_disks_are_numbered_past_those_of_a_restored_state() {
+        let mut manager = FloppyManager::default();
+        manager.count_restored_blank("Blank disk 3");
+        manager.count_restored_blank("Blank disk 2");
+        manager.count_restored_blank("Blank disk x");
+        manager.count_restored_blank("disk");
+        let mut drv = drive(0, DriveType::GCR800K);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        assert_eq!(drv.status().title, "Blank disk 4");
+    }
+
+    #[test]
     fn the_manager_makes_blank_and_built_in_disks() {
         let mut manager = FloppyManager::default();
         let mut drv = drive(0, DriveType::GCR800K);
@@ -1787,6 +1801,35 @@ mod tests {
         }
         let e = manager.save_as(&mut drv, &dir.0.join("saved.woz"), &[]);
         assert!(e.unwrap_err().to_string().contains(".moof, .dc42"));
+    }
+
+    #[cfg(feature = "savestates")]
+    #[test]
+    fn a_save_state_holds_the_image_file_of_the_disk() {
+        let dir = TestDir::new("state");
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data = vec![0; 819200];
+        let sectors = snow_floppy::FloppySectorData::new(&data, "Disk").unwrap();
+        drv.disk_insert(FloppyDisk::bits(sectors.encode().unwrap(), None, false));
+        let path = dir.0.join("state.dc42");
+        manager.save_as(&mut drv, &path, &[]).unwrap();
+        drv.disk_mut().unwrap().set_writeback(true).unwrap();
+
+        let bytes = postcard::to_allocvec(&drv).unwrap();
+        let mut restored: FloppyDrive = postcard::from_bytes(&bytes).unwrap();
+        assert!(restored.status().writeback_supported);
+        assert!(!restored.status().writeback_enabled);
+        let mut disk = restored.disk_mut().unwrap();
+        let image = disk.image().unwrap();
+        assert_eq!(image.path(), path.as_path());
+        assert_eq!(image.format(), snow_floppy::loaders::ImageType::DC42);
+        disk.save_to_image().unwrap();
+        let (saved, _) = snow_floppy::files::load(&path).unwrap();
+        let snow_floppy::files::FloppyData::Sectors(saved) = saved else {
+            panic!("Not sectors");
+        };
+        assert_eq!(saved.data, data);
     }
 
     #[test]

@@ -58,5 +58,7 @@ file, which is lost when Snow exits. This means, if you have loaded a save state
 want to keep the disk image from after the state load, you **must** 
 [branch off the disk image to another (new) file](../manual/media/harddrives.md#branching-off-an-image).
 
-Floppy images are also stored in the save state but are never actively written back as
-the emulator runs and therefore do not need special attention.
+A floppy is also stored in the save state, with the name of its image file. After a
+state is loaded, writeback is off: the image file stays as it is until you turn
+writeback on again, or save the floppy. The floppies of the Apple IIe Card's
+5.25" drives aren't in save states.

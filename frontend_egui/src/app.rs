@@ -670,8 +670,10 @@ impl SnowGui {
             if app.emu.is_initialized() {
                 let writeback = WritebackRequest::SettingsNoQuestion;
                 for (floppy_path, wp) in floppies {
-                    let path = Path::new(floppy_path);
-                    if !app.request_load_floppy_firstfree(path, *wp, writeback) {
+                    // A save state keeps the path: it must not depend on the current folder
+                    let path = std::path::absolute(floppy_path)
+                        .unwrap_or_else(|_| PathBuf::from(floppy_path));
+                    if !app.request_load_floppy_firstfree(&path, *wp, writeback) {
                         log::warn!(
                             "Failed to load floppy '{}': no available drives",
                             path.display()

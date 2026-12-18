@@ -3,13 +3,15 @@
 //! An image file holds a floppy disk on the host. [`load()`] reads one: it gives the floppy data,
 //! in the form the image stores it, and an [`ImageFile`], the object that stands for the file
 //! from then on. The object knows the file's path and format, and saves floppy data back to the
-//! file, for the formats Snow can write.
+//! file, for the formats Snow can write. A save state holds what [`ImageFile::state()`] gives,
+//! and [`ImageFileState::into_file()`] makes the object again.
 
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::bits525::DskOrder;
 use crate::loaders::{
@@ -81,6 +83,56 @@ pub trait ImageFile: Send {
     fn save(&mut self, _data: FloppyDataRef) -> Result<()> {
         bail!("Snow can't write {} images", self.format())
     }
+
+    /// What a save state holds of the object, to make it again
+    fn state(&self) -> ImageFileState;
+}
+
+/// An image file object in a save state: its type and fields. The file itself isn't read: a
+/// save writes it whole, from the floppy data of the disk.
+#[derive(Serialize, Deserialize)]
+pub enum ImageFileState {
+    Moof {
+        path: PathBuf,
+        savable: bool,
+    },
+    Dc42 {
+        path: PathBuf,
+        header: Option<Dc42Header>,
+    },
+    Raw {
+        path: PathBuf,
+    },
+    TwoImg {
+        path: PathBuf,
+        header: Vec<u8>,
+        trailer: Vec<u8>,
+    },
+    ReadOnly {
+        path: PathBuf,
+        format: ImageType,
+    },
+}
+
+impl ImageFileState {
+    /// The image file object this state was taken from
+    pub fn into_file(self) -> Box<dyn ImageFile> {
+        match self {
+            Self::Moof { path, savable } => Box::new(MoofFile { path, savable }),
+            Self::Dc42 { path, header } => Box::new(Dc42File { path, header }),
+            Self::Raw { path } => Box::new(RawFile { path }),
+            Self::TwoImg {
+                path,
+                header,
+                trailer,
+            } => Box::new(TwoImgFile {
+                path,
+                header,
+                trailer,
+            }),
+            Self::ReadOnly { path, format } => Box::new(ReadOnlyFile { path, format }),
+        }
+    }
 }
 
 /// A MOOF image: the bits of every track. Snow saves it, unless a track holds flux
@@ -94,6 +146,13 @@ pub struct MoofFile {
 impl ImageFile for MoofFile {
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn state(&self) -> ImageFileState {
+        ImageFileState::Moof {
+            path: self.path.clone(),
+            savable: self.savable,
+        }
     }
 
     fn format(&self) -> ImageType {
@@ -133,6 +192,13 @@ impl ImageFile for Dc42File {
         &self.path
     }
 
+    fn state(&self) -> ImageFileState {
+        ImageFileState::Dc42 {
+            path: self.path.clone(),
+            header: self.header.clone(),
+        }
+    }
+
     fn format(&self) -> ImageType {
         ImageType::DC42
     }
@@ -158,6 +224,12 @@ pub struct RawFile {
 impl ImageFile for RawFile {
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn state(&self) -> ImageFileState {
+        ImageFileState::Raw {
+            path: self.path.clone(),
+        }
     }
 
     fn format(&self) -> ImageType {
@@ -204,6 +276,14 @@ impl ImageFile for TwoImgFile {
         &self.path
     }
 
+    fn state(&self) -> ImageFileState {
+        ImageFileState::TwoImg {
+            path: self.path.clone(),
+            header: self.header.clone(),
+            trailer: self.trailer.clone(),
+        }
+    }
+
     fn format(&self) -> ImageType {
         ImageType::TwoImg
     }
@@ -234,6 +314,13 @@ pub struct ReadOnlyFile {
 impl ImageFile for ReadOnlyFile {
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn state(&self) -> ImageFileState {
+        ImageFileState::ReadOnly {
+            path: self.path.clone(),
+            format: self.format,
+        }
     }
 
     fn format(&self) -> ImageType {
