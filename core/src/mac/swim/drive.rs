@@ -1,4 +1,4 @@
-use anyhow::{Error, Result, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use log::*;
 use num::clamp;
 use num_derive::FromPrimitive;
@@ -757,9 +757,13 @@ impl FloppyFunction for FloppyDrive {
     }
 
     fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)> {
-        let AnyFloppyDisk::Bits(disk) = disk;
-        self.disk_insert(*disk);
-        Ok(())
+        match disk {
+            AnyFloppyDisk::Bits(disk) => {
+                self.disk_insert(*disk);
+                Ok(())
+            }
+            other => Err((other, anyhow!("A Mac drive takes disks of bits"))),
+        }
     }
 
     fn take_ejected(&mut self) -> Option<AnyFloppyDisk> {
@@ -970,7 +974,9 @@ mod tests {
 
     /// The disk taken from a drive, as a disk of bits
     fn bits(disk: AnyFloppyDisk) -> FloppyDisk<FloppyBitData> {
-        let AnyFloppyDisk::Bits(disk) = disk;
+        let AnyFloppyDisk::Bits(disk) = disk else {
+            panic!("Not a disk of bits");
+        };
         *disk
     }
 

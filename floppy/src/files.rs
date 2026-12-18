@@ -200,6 +200,35 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
     })
 }
 
+/// Loads the image file `path` of a disk of blocks: a 2IMG or DiskCopy 4.2 image, or else a
+/// raw one
+///
+/// This is for a drive that reads blocks, such as the UniDisk 3.5. No other format is looked
+/// for: a raw image has no header, and its first block could look like the header of another
+/// format. A DiskCopy 4.2 image is one only if the sizes in its header fit the image
+/// (`Diskcopy42::detect()`).
+pub fn load_block_image(path: &Path) -> Result<(FloppySectorData, Box<dyn ImageFile>)> {
+    let bytes = std::fs::read(path)?;
+    let filename = path.file_name().and_then(|s| s.to_str());
+    let path = path.to_path_buf();
+    Ok(if TwoImg::detect(&bytes) {
+        (
+            TwoImg::parse(&bytes)?.to_sectors(filename)?,
+            Box::new(TwoImgFile { path }),
+        )
+    } else if Diskcopy42::detect(&bytes) {
+        (
+            Diskcopy42::parse(&bytes, filename)?,
+            Box::new(Dc42File { path }),
+        )
+    } else {
+        (
+            RawImage::parse(&bytes, filename)?,
+            Box::new(RawFile { path }),
+        )
+    })
+}
+
 /// Writes the file `path` through a sibling temporary file, synced and then renamed over it, so
 /// that a crash in the middle can't leave a truncated file. A symbolic link is followed: the
 /// file it points to is replaced, and keeps its permissions.
@@ -343,6 +372,21 @@ mod tests {
         assert_eq!(file.format(), ImageType::Raw);
         assert!(!file.can_save());
         assert!(file.save(FloppyDataRef::Sectors(&sectors)).is_err());
+    }
+
+    #[test]
+    fn a_block_image_is_a_2img_or_raw_image() {
+        let dir = TestDir::new("blocks");
+        let path = dir.0.join("disk.po");
+        let mut data = vec![0; FloppyType::Mac800K.get_logical_size()];
+        // What the DiskCopy 4.2 detection looks for
+        data[0x52] = 1;
+        std::fs::write(&path, &data).unwrap();
+
+        let (sectors, file) = load_block_image(&path).unwrap();
+        assert_eq!(file.format(), ImageType::Raw);
+        assert_eq!(sectors.data, data);
+        assert!(!sectors.write_protected);
     }
 
     #[test]

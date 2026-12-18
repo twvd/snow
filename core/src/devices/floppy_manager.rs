@@ -8,6 +8,7 @@
 //! puts disks in drives, and saves their writes to their files. It keeps the disk last ejected
 //! from each drive.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -16,7 +17,7 @@ use log::*;
 use serde::{Deserialize, Serialize};
 use snow_floppy::files::{self, FloppyDataRef, ImageFile};
 use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
-use snow_floppy::{Floppy, FloppyBitData, FloppyType};
+use snow_floppy::{Floppy, FloppyBitData, FloppySectorData, FloppyType};
 
 use super::{FloppyFunction, FloppyInfo};
 
@@ -78,24 +79,50 @@ impl FloppyDisk<FloppyBitData> {
     }
 }
 
+impl FloppyDisk<FloppySectorData> {
+    /// A disk of the sectors `data`. It is write-protected if `write_protected` asks for it, or
+    /// if the data says so.
+    pub fn sectors(
+        data: FloppySectorData,
+        image: Option<Box<dyn ImageFile>>,
+        write_protected: bool,
+    ) -> Self {
+        let title = data.title.clone();
+        let write_protected = write_protected || data.write_protected;
+        Self::new(data, image, title, write_protected)
+    }
+}
+
+/// Runs `$body` on the disk of `$value`, an `AnyFloppyDisk` or a `FloppyDiskMut`, whatever its
+/// form: `$disk` names the disk in `$body`. The body is compiled once for each form.
+macro_rules! with_disk {
+    ($value:expr, $disk:ident => $body:expr) => {
+        match $value {
+            Self::Bits($disk) => $body,
+            Self::Sectors($disk) => $body,
+        }
+    };
+}
+
 /// A floppy disk in any form, as it moves between the manager and a drive. A drive holds a
 /// disk of its own form.
 pub enum AnyFloppyDisk {
     /// A disk of bits, for a Mac drive
     Bits(Box<FloppyDisk<FloppyBitData>>),
+    /// A disk of sectors, for a drive that reads blocks
+    Sectors(Box<FloppyDisk<FloppySectorData>>),
 }
 
 impl AnyFloppyDisk {
     pub fn title(&self) -> &str {
-        match self {
-            Self::Bits(disk) => &disk.title,
-        }
+        with_disk!(self, disk => &disk.title)
     }
 
     /// The disk, to look at or change what goes with it
     pub fn as_mut(&mut self) -> FloppyDiskMut<'_> {
         match self {
             Self::Bits(disk) => FloppyDiskMut::Bits(disk),
+            Self::Sectors(disk) => FloppyDiskMut::Sectors(disk),
         }
     }
 }
@@ -104,64 +131,52 @@ impl AnyFloppyDisk {
 pub enum FloppyDiskMut<'a> {
     /// A disk of bits, in a Mac drive
     Bits(&'a mut FloppyDisk<FloppyBitData>),
+    /// A disk of sectors, in a drive that reads blocks
+    Sectors(&'a mut FloppyDisk<FloppySectorData>),
 }
 
 impl FloppyDiskMut<'_> {
     pub fn title(&self) -> &str {
-        match self {
-            Self::Bits(disk) => &disk.title,
-        }
+        with_disk!(self, disk => &disk.title)
     }
 
     pub fn dirty(&self) -> bool {
-        match self {
-            Self::Bits(disk) => disk.dirty,
-        }
+        with_disk!(self, disk => disk.dirty)
     }
 
     pub fn writeback(&self) -> bool {
-        match self {
-            Self::Bits(disk) => disk.writeback,
-        }
+        with_disk!(self, disk => disk.writeback)
     }
 
     pub fn can_write_back(&self) -> bool {
-        match self {
-            Self::Bits(disk) => disk.can_write_back(),
-        }
+        with_disk!(self, disk => disk.can_write_back())
     }
 
     /// Turns the writeback of the disk on or off. A disk whose image can't be written back is
     /// left without writeback, and the result says why.
     pub fn set_writeback(&mut self, enabled: bool) -> Result<()> {
-        let writeback = match self {
-            Self::Bits(disk) => &mut disk.writeback,
-        };
-        *writeback = false;
+        with_disk!(self, disk => disk.writeback = false);
         if !enabled {
             return Ok(());
         }
         if !self.can_write_back() {
             bail!("Writeback unavailable: image was not loaded from a writeback-capable file");
         }
-        match self {
-            Self::Bits(disk) => disk.writeback = true,
-        }
+        with_disk!(self, disk => disk.writeback = true);
         Ok(())
     }
 
-    /// The bits of the disk
-    pub fn bit_data(&self) -> &FloppyBitData {
-        match self {
-            Self::Bits(disk) => &disk.data,
-        }
+    /// The disk as bits: a disk of sectors is encoded
+    pub fn bits(&self) -> Result<Cow<'_, FloppyBitData>> {
+        Ok(match self {
+            Self::Bits(disk) => Cow::Borrowed(&disk.data),
+            Self::Sectors(disk) => Cow::Owned(disk.data.encode()?),
+        })
     }
 
     /// The image file of the disk, if it has one
     pub fn image(&self) -> Option<&dyn ImageFile> {
-        match self {
-            Self::Bits(disk) => disk.image.as_deref(),
-        }
+        with_disk!(self, disk => disk.image.as_deref())
     }
 
     /// Saves the disk to its image file. Its writes are then saved.
@@ -170,6 +185,11 @@ impl FloppyDiskMut<'_> {
             Self::Bits(disk) => (
                 &mut disk.image,
                 FloppyDataRef::Bits(&disk.data),
+                &mut disk.dirty,
+            ),
+            Self::Sectors(disk) => (
+                &mut disk.image,
+                FloppyDataRef::Sectors(&disk.data),
                 &mut disk.dirty,
             ),
         };
@@ -188,6 +208,9 @@ pub enum FloppyForm {
     /// The bits of the tracks (`FloppyBitData`), for a drive that reads and writes them one by
     /// one, such as a Mac drive
     Bits,
+    /// The data of the sectors (`FloppySectorData`), for a drive that reads and writes blocks,
+    /// such as the UniDisk 3.5
+    Sectors,
 }
 
 /// What a drive did since it was last asked, which decides when its disk is written back
@@ -248,12 +271,20 @@ impl FloppyManager {
             return drive.load(path, write_protected);
         };
         let cannot_load = |e: Error| anyhow!("Cannot load image '{}': {:?}", path.display(), e);
-        let (data, image) = files::load(path).map_err(cannot_load)?;
         let mut disk = match form {
             FloppyForm::Bits => {
+                let (data, image) = files::load(path).map_err(cannot_load)?;
                 let bits = data.into_bits().map_err(cannot_load)?;
                 AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(
                     bits,
+                    Some(image),
+                    write_protected,
+                )))
+            }
+            FloppyForm::Sectors => {
+                let (sectors, image) = files::load_block_image(path).map_err(cannot_load)?;
+                AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(
+                    sectors,
                     Some(image),
                     write_protected,
                 )))
@@ -320,7 +351,7 @@ impl FloppyManager {
     /// Saves the disk in a drive to a new MOOF image file, `path`
     pub fn save(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
         let disk = drive.disk_mut().context("No disk in the drive")?;
-        Moof::save_file(disk.bit_data(), &path.to_string_lossy())
+        Moof::save_file(&*disk.bits()?, &path.to_string_lossy())
     }
 
     /// Writes the disk in a drive back to its image file, if its writeback is on, it has
@@ -390,7 +421,7 @@ impl FloppyManager {
             .last_ejected
             .get_mut(&(bus.to_owned(), slot.to_owned()))
             .context("No disk was ejected from this drive")?;
-        Moof::save_file(disk.as_mut().bit_data(), &path.to_string_lossy())
+        Moof::save_file(&*disk.as_mut().bits()?, &path.to_string_lossy())
     }
 
     fn write_back_disk(disk: &mut FloppyDiskMut) -> Result<()> {

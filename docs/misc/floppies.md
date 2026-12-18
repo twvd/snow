@@ -38,7 +38,8 @@ data `D`, in the form the drive works on, and what goes with it:
 - `writeback`: the writes go to the image file, as the drive stops.
 
 A disk has one owner at a time. While it is in a drive, the drive owns it, in the form it works
-on: a Mac drive holds a `FloppyDisk<FloppyBitData>`. When a disk moves, it is an
+on: a Mac drive holds a `FloppyDisk<FloppyBitData>`, the UniDisk 3.5 a
+`FloppyDisk<FloppySectorData>`. When a disk moves, it is an
 **`AnyFloppyDisk`**, an enum with one case for each form, boxed: a drive checks the form when it
 takes the disk, and never again. A drive lends its disk to the manager as a **`FloppyDiskMut`**,
 the same cases with a borrow.
@@ -46,10 +47,14 @@ the same cases with a borrow.
 The **`FloppyManager`** does the file work for the drives. The emulator holds one, and calls it
 for the requests of the frontend that concern a floppy drive. It:
 
-- **loads** an image file with `files::load()`, turns the floppy data into the form the drive
-  works on, and puts the disk in the drive (`FloppyFunction::insert()`). A
-  `FloppyAccessMode` says how: write-protected, without writeback, or with writeback. A
-  refused load leaves the drive as it was;
+- **loads** an image file and puts the disk in the drive (`FloppyFunction::insert()`). For a
+  drive of bits, it loads any image with `files::load()`, and encodes sectors into tracks. For
+  a drive of sectors, it loads a 2IMG, DiskCopy 4.2 or raw image with
+  `files::load_block_image()`. A raw image has no header, and its first block could look like
+  the header of another format: so no other format is looked for, and a DiskCopy 4.2 image is
+  one only if the sizes in its header fit the image. A `FloppyAccessMode` says how the disk
+  goes in: write-protected, without writeback, or with writeback. A refused load leaves the
+  drive as it was;
 - **writes back** a disk, after each batch of instructions: when its writeback is on, it has
   writes, and its drive's motor stopped (`FloppyFunction::take_activity()`); at once at
   quit;
@@ -133,16 +138,17 @@ A Mac drive knows nothing of files:
 
 The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:PDS_LC.0`):
 
-- **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It loads its own images:
-  a 2IMG image (whose header can lock the disk), or a raw one, which it keeps as the bytes of
-  the file. The guest's writes change those bytes, but the drive never saves them: there is no
-  writeback, and an ejected disk is gone.
+- **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It takes a 400K or 800K
+  disk of sectors from the manager, from a 2IMG image (whose header can lock the disk), a
+  DiskCopy 4.2 image, or a raw one. It reads the tags of a sector as zeros, and drops the tags the guest writes. The guest's
+  writes change the disk's sectors, but they are never saved: there is no writeback. The guest
+  ejects the disk with the CONTROL command; the manager then keeps it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
   `DskImage` (`core/src/mac/maclc/pds_iie/disk.rs`), built from a .dsk, .do, .po, 2IMG or WOZ
   image. It never writes.
 
-Neither is in save states: the user inserts the disk again after loading a state.
+The disk of neither is in save states: the user inserts it again after loading a state.
 
 ## The frontend
 
