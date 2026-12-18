@@ -41,6 +41,8 @@ pub enum FloppyType {
     /// Apple FileWare ("Twiggy") 5.25", double sided, of the Lisa 1 and the Twiggy Mac:
     /// GCR, 46 tracks a side in zones of 22 down to 15 sectors
     Twiggy,
+    /// MFM CAV 3.5", double sided, extra-high density: the disk of the NeXT's 2.88MB drive
+    Mfm288M,
 }
 
 /// Type of the original track when loaded from the image
@@ -79,7 +81,7 @@ pub enum TrackLength {
 impl FloppyType {
     /// The disk is in the IBM MFM format
     pub fn is_mfm(self) -> bool {
-        matches!(self, Self::Mfm144M | Self::Mfm720K)
+        matches!(self, Self::Mfm144M | Self::Mfm720K | Self::Mfm288M)
     }
 
     /// Gets the (approximate) track length in bits
@@ -98,6 +100,8 @@ impl FloppyType {
             // 600 rpm, twice as fast (TIL04677)
             Self::Mfm720K => 100000,
             Self::Twiggy => twiggy::track_bits(track),
+            // Twice the cells of 1.44MB: twice the data rate, at the same speed
+            Self::Mfm288M => 400000,
         }
     }
 
@@ -115,7 +119,7 @@ impl FloppyType {
     pub fn get_formatted_sides(self) -> usize {
         match self {
             Self::Mac400K => 1,
-            Self::Mac800K | Self::Mfm144M | Self::Mfm720K | Self::Twiggy => 2,
+            Self::Mac800K | Self::Mfm144M | Self::Mfm720K | Self::Mfm288M | Self::Twiggy => 2,
         }
     }
 
@@ -135,6 +139,7 @@ impl FloppyType {
             Self::Mfm144M => 18,
             Self::Mfm720K => 9,
             Self::Twiggy => twiggy::sectors_on_track(track),
+            Self::Mfm288M => 36,
         }
     }
 
@@ -146,6 +151,7 @@ impl FloppyType {
             Self::Mfm144M => 1440 * 1024,
             Self::Mfm720K => 720 * 1024,
             Self::Twiggy => twiggy::SECTORS * 512,
+            Self::Mfm288M => 2880 * 1024,
         }
     }
 }
@@ -161,6 +167,7 @@ impl std::fmt::Display for FloppyType {
                 Self::Mfm144M => "MFM 1.44MB",
                 Self::Mfm720K => "MFM 720KB",
                 Self::Twiggy => "Twiggy GCR 851KB",
+                Self::Mfm288M => "MFM 2.88MB",
             }
         )
     }
@@ -371,11 +378,14 @@ impl FloppyBitData {
 
     /// The type the disk is formatted as, from its track 0, which its sectors are decoded as. A
     /// double-density disk is formatted as GCR on one side (400K) or both (800K), or as MFM
-    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, a Twiggy disk only
-    /// ever a Twiggy disk, and a disk that isn't formatted stays its type.
+    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, an extra-high-density
+    /// disk only ever 2.88MB, a Twiggy disk only ever a Twiggy disk, and a disk that isn't
+    /// formatted stays its type.
     pub fn formatted_type(&self) -> FloppyType {
-        if matches!(self.floppy_type, FloppyType::Mfm144M | FloppyType::Twiggy)
-            || self.get_track_type(0, 0) != TrackType::Bitstream
+        if matches!(
+            self.floppy_type,
+            FloppyType::Mfm144M | FloppyType::Mfm288M | FloppyType::Twiggy
+        ) || self.get_track_type(0, 0) != TrackType::Bitstream
         {
             return self.floppy_type;
         }
@@ -397,7 +407,7 @@ impl FloppyBitData {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 macformat::MacFormatDecoder::decode(self, floppy_type)?
             }
-            FloppyType::Mfm144M | FloppyType::Mfm720K => {
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => {
                 (mfmformat::decode(self, floppy_type)?, vec![])
             }
             FloppyType::Twiggy => bail!("The tracks of a Twiggy disk can't be decoded"),

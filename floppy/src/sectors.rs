@@ -190,8 +190,8 @@ impl FloppySectorData {
     }
 
     /// Encodes the sectors into the bit cells of tracks, as a drive formats and writes them:
-    /// GCR for a 400K, 800K or Twiggy disk, MFM for a 1.44MB or 720K disk (which needs the
-    /// fluxfox feature). An unformatted track is empty.
+    /// GCR for a 400K, 800K or Twiggy disk, MFM for a 720K, 1.44MB or 2.88MB disk (which needs
+    /// the fluxfox feature). An unformatted track is empty.
     pub fn encode(&self) -> Result<FloppyBitData> {
         let mut bits = self.encode_formatted()?;
         for (i, &formatted) in self.formatted.iter().enumerate() {

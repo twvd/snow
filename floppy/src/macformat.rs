@@ -183,7 +183,7 @@ impl<'a> MacFormatEncoder<'a> {
         let format = match self.image.floppy_type {
             FloppyType::Mac400K => 0x02,
             FloppyType::Mac800K => 0x22,
-            FloppyType::Mfm144M | FloppyType::Mfm720K => todo!(),
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => todo!(),
             // What the images in circulation have in their header: the Twiggy Mac's
             // driver doesn't look at it
             FloppyType::Twiggy => 0x01,
