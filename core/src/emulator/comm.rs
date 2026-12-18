@@ -1,7 +1,7 @@
 //! Communication between emulator and frontend
 
 use serde::{Deserialize, Serialize};
-use snow_floppy::FloppyBitData;
+use snow_floppy::FloppyType;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -48,10 +48,12 @@ pub enum EmulatorCommand {
     /// Ejects the disk of the drive in a slot, or takes the image out of a hard disk that can't
     /// be removed while the machine runs
     EjectMedia(String, String),
-    /// Inserts a floppy image, passing the image as boxed object.
-    /// Parameters: bus id, slot id, image, write-protect
+    /// Puts a blank disk of this type in the floppy drive in a slot
+    InsertBlankFloppy(String, String, FloppyType),
+    /// Loads a floppy image built into the frontend, such as the BlueSCSI Toolbox disk, in
+    /// the floppy drive in a slot. The last argument asks for the disk to be write-protected.
     #[serde(skip)]
-    InsertFloppyImage(String, String, Box<FloppyBitData>, bool),
+    LoadFloppyBytes(String, String, Vec<u8>, bool),
     /// Saves the disk of the floppy drive in a slot to this file
     SaveFloppy(String, String, PathBuf),
     /// Puts the disk last ejected from the floppy drive in a slot back in it
