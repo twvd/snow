@@ -5,7 +5,7 @@
 //! https://gswv.apple2.org.za/a2zine/Docs/DiskImage_2MG_Info.txt
 
 use super::{FloppyImageLoader, RawImage};
-use crate::FloppyBitData;
+use crate::{FloppyBitData, FloppySectorData};
 
 use anyhow::{Result, bail};
 
@@ -55,18 +55,22 @@ fn le32(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
+impl TwoImgData<'_> {
+    /// The sectors of a 3.5" disk in ProDOS block order, which is also the sector order of a Mac
+    /// disk. A locked image gives a write-protected disk.
+    pub fn to_sectors(&self, filename: Option<&str>) -> Result<FloppySectorData> {
+        if self.format != TwoImg::FORMAT_PRODOS {
+            bail!("Unsupported 2IMG image format {}", self.format);
+        }
+        let mut sectors = RawImage::parse(self.data, filename)?;
+        sectors.write_protected = self.locked;
+        Ok(sectors)
+    }
+}
+
 impl FloppyImageLoader for TwoImg {
     fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
-        let img = Self::parse(data)?;
-        if img.format != Self::FORMAT_PRODOS {
-            bail!("Unsupported 2IMG image format {}", img.format);
-        }
-
-        let mut floppy = RawImage::load(img.data, filename)?;
-        if img.locked {
-            floppy.set_force_wp();
-        }
-        Ok(floppy)
+        Self::parse(data)?.to_sectors(filename)?.encode()
     }
 }
 

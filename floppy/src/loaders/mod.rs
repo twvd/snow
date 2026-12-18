@@ -6,7 +6,7 @@ mod dart;
 mod diskcopy42;
 
 #[cfg(feature = "fluxfox")]
-mod fluxfox;
+pub(crate) mod fluxfox;
 
 mod moof;
 mod pfi;

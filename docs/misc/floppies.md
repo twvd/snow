@@ -13,7 +13,9 @@ menu does with them is in [frontend.md](frontend.md).
 - **Load / save**: read an image file from the host, write one to the host. These words mean
   nothing else.
 - **Floppy data**: the content of a floppy disk in memory, which the drive reads and the guest
-  changes. It is made from an image; the guest's writes change the data, not the file.
+  changes. It is made from an image; the guest's writes change the data, not the file. It comes
+  in two forms: the bits of its tracks (`FloppyBitData`), or the data of its sectors
+  (`FloppySectorData`).
 - **Parse**: turn the bytes of an image into floppy data. A parser reads one image format.
 - **Track, bit cell, sector**: a disk turns under the drive's head, and each turn of a track is
   a stream of bit cells, as the controller reads them. On a formatted track, the cells encode
@@ -32,11 +34,16 @@ The `floppy` crate holds what isn't tied to a drive:
   flux transitions of a track read from a flux image. It also holds the disk's type
   (`FloppyType`: 400K, 800K, 1.44MB), its title, its metadata, a write-protect flag and a dirty
   flag, set by a write and cleared by a save.
+- **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
+  order, with the tags of a GCR disk, its type, its title, and whether its image says it is
+  write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
+  isn't there. `encode()` turns it into a `FloppyBitData`: GCR for 400K and 800K disks, MFM
+  (through the optional fluxfox library) for 1.44MB disks.
 - **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
-  the bytes of an image into a `FloppyBitData`. An image that holds sectors (DiskCopy 4.2, raw,
-  DART) is encoded into tracks as it is parsed: GCR for 400K and 800K disks, MFM (through the
-  optional fluxfox library) for 1.44MB disks. `Autodetect` finds the format of an image from its
-  bytes and calls its parser.
+  the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
+  parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,
+  `TwoImgData::to_sectors()`), then encode it. DART images are encoded as they are parsed.
+  `Autodetect` finds the format of an image from its bytes and calls its parser.
 - **Savers**: a `FloppyImageSaver` writes a `FloppyBitData` into an image. Only MOOF has one, so
   a disk can only be saved as MOOF, and only a disk parsed from a MOOF image can be written back.
 
@@ -44,8 +51,8 @@ The `floppy` crate holds what isn't tied to a drive:
 | --- | --- | --- |
 | MOOF | Bit cells, or flux | Yes |
 | WOZ, A2R, PFI, PRI, Bitfile, fluxfox formats | Bit cells, or flux | No |
-| DiskCopy 4.2, raw, DART | Sectors, encoded into tracks | No |
-| 2IMG (for the Mac drives) | Sectors, encoded into tracks | No |
+| DiskCopy 4.2, raw, 2IMG (ProDOS order) | A `FloppySectorData`, encoded into tracks | No |
+| DART | Sectors, encoded into tracks | No |
 
 ## The drives
 

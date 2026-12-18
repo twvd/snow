@@ -3,10 +3,7 @@
 //! https://www.discferret.com/wiki/Apple_DiskCopy_4.2
 
 use super::FloppyImageLoader;
-#[cfg(feature = "fluxfox")]
-use super::fluxfox::Fluxfox;
-use crate::macformat::MacFormatEncoder;
-use crate::{FloppyBitData, FloppyType};
+use crate::{FloppyBitData, FloppySectorData, FloppyType};
 
 use anyhow::{Result, bail};
 use binrw::io::Cursor;
@@ -93,8 +90,10 @@ impl Dc42Raw {
 /// Apple DiskCopy 4.2 image loader
 pub struct Diskcopy42 {}
 
-impl FloppyImageLoader for Diskcopy42 {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
+impl Diskcopy42 {
+    /// Parses a DiskCopy 4.2 image: the data and tags of its sectors. The disk takes the name
+    /// the image gives it, or `filename` if it has none.
+    pub fn parse(data: &[u8], filename: Option<&str>) -> Result<FloppySectorData> {
         let mut cursor = Cursor::new(data);
         let raw = Dc42Raw::read(&mut cursor)?;
         let title = if raw.name.is_empty() {
@@ -111,21 +110,18 @@ impl FloppyImageLoader for Diskcopy42 {
                 floppytype.get_logical_size()
             );
         }
+        Ok(FloppySectorData {
+            floppy_type: floppytype,
+            data: raw.data,
+            tags: raw.tags,
+            title: title.to_owned(),
+            write_protected: false,
+        })
+    }
+}
 
-        if raw.get_type()? == FloppyType::Mfm144M {
-            #[cfg(feature = "fluxfox")]
-            {
-                // Hand-off to Fluxfox
-                Fluxfox::load(&raw.data, filename)
-            }
-            #[cfg(not(feature = "fluxfox"))]
-            {
-                bail!("Requires fluxfox feature");
-            }
-        } else if raw.tags.is_empty() {
-            MacFormatEncoder::encode(floppytype, &raw.data, None, title)
-        } else {
-            MacFormatEncoder::encode(floppytype, &raw.data, Some(&raw.tags), title)
-        }
+impl FloppyImageLoader for Diskcopy42 {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
+        Self::parse(data, filename)?.encode()
     }
 }
