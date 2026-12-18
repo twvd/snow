@@ -836,6 +836,7 @@ mod tests {
     use snow_floppy::{Floppy, FloppyBitData, FloppyType, TrackLength};
 
     use super::*;
+    use crate::devices::floppy_manager::FloppyDisk;
     use crate::devices::{DeviceOps, FunctionConfig, FunctionMut, ModelInfo};
 
     const CA0H: Address = 1 << 9;
@@ -892,7 +893,8 @@ mod tests {
     /// The controller with a disk turning in its first drive, which is ready
     fn swim_with(drive: DriveType, image: FloppyBitData) -> Swim {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[drive]);
-        swim.drive(0).disk_insert(image).unwrap();
+        swim.drive(0)
+            .disk_insert(FloppyDisk::bits(image, None, false));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
         swim
@@ -1030,9 +1032,11 @@ mod tests {
     #[test]
     fn a_byte_written_to_a_stopped_drive_stays() {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[DriveType::GCR800K]);
-        swim.drive(0)
-            .disk_insert(FloppyBitData::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         // The IWM writes, but the motor of the drive is off: the disk doesn't spin
         swim.read(ENABLE);
         swim.read(Q6H);
