@@ -15,7 +15,7 @@ menu does with them is in [frontend.md](frontend.md).
 - **Floppy data**: the content of a floppy disk in memory, which the drive reads and the guest
   changes. It is made from an image; the guest's writes change the data, not the file. It comes
   in two forms: the bits of its tracks (`FloppyBitData`), or the data of its sectors
-  (`FloppySectorData`).
+  (`FloppySectorData`). A 5.25" disk has a form of its own (`Floppy525BitData`).
 - **Parse**: turn the bytes of an image into floppy data. A parser reads one image format.
 - **Track, bit cell, sector**: a disk turns under the drive's head, and each turn of a track is
   a stream of bit cells, as the controller reads them. On a formatted track, the cells encode
@@ -145,8 +145,9 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
   ejects the disk with the CONTROL command; the manager then keeps it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
-  `DskImage` (`core/src/mac/maclc/pds_iie/disk.rs`), built from a .dsk, .do, .po, 2IMG or WOZ
-  image. It never writes.
+  `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. The
+  drive loads its own files, with `files::load_525()`: a .dsk, .do, .po, 2IMG or WOZ image. It
+  never writes.
 
 The disk of neither is in save states: the user inserts it again after loading a state.
 

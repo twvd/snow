@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::bits525::DskOrder;
 use crate::loaders::{
     Autodetect, Diskcopy42, FloppyImageLoader, FloppyImageSaver, ImageType, Moof, RawImage, TwoImg,
+    Woz,
 };
-use crate::{FloppyBitData, FloppySectorData};
+use crate::{Floppy525BitData, FloppyBitData, FloppySectorData};
 
 /// Floppy data in either form, as an image file gives it. The bits are boxed: they are the
 /// larger, and moving the box moves a pointer.
@@ -149,7 +151,7 @@ impl ImageFile for TwoImgFile {
 }
 
 /// An image of a format Snow only reads: WOZ, A2R, PFI, PRI, Bitfile, DART, and the formats
-/// fluxfox reads
+/// fluxfox reads. Also the image of a 5.25" disk, which Snow doesn't write.
 pub struct ReadOnlyFile {
     path: PathBuf,
     format: ImageType,
@@ -227,6 +229,41 @@ pub fn load_block_image(path: &Path) -> Result<(FloppySectorData, Box<dyn ImageF
             Box::new(RawFile { path }),
         )
     })
+}
+
+/// Loads the image file `path` of a 5.25" disk: a 16-sector `.dsk` image, or a 5.25" WOZ
+/// image, in a 2IMG file or not
+///
+/// The sectors of a `.dsk` image are in DOS order, or in ProDOS order for a `.po` file. A 2IMG
+/// header names the order.
+pub fn load_525(path: &Path) -> Result<(Floppy525BitData, Box<dyn ImageFile>)> {
+    let file = std::fs::read(path)?;
+    let (bytes, order, format) = if TwoImg::detect(&file) {
+        let img = TwoImg::parse(&file)?;
+        let order = if img.format == TwoImg::FORMAT_PRODOS {
+            DskOrder::Prodos
+        } else {
+            DskOrder::Dos
+        };
+        (img.data, order, ImageType::TwoImg)
+    } else if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("po"))
+    {
+        (&file[..], DskOrder::Prodos, ImageType::Raw)
+    } else {
+        (&file[..], DskOrder::Dos, ImageType::Raw)
+    };
+    let (data, format) = if Woz::detect(bytes) {
+        let woz = Woz::parse(bytes)?;
+        (Floppy525BitData::from_woz(&woz)?, ImageType::WOZ)
+    } else {
+        let data = Floppy525BitData::from_dsk(bytes, order)
+            .context("not a 143 360-byte 16-sector DSK image")?;
+        (data, format)
+    };
+    let path = path.to_path_buf();
+    Ok((data, Box::new(ReadOnlyFile { path, format })))
 }
 
 /// Writes the file `path` through a sibling temporary file, synced and then renamed over it, so
@@ -387,6 +424,19 @@ mod tests {
         assert_eq!(file.format(), ImageType::Raw);
         assert_eq!(sectors.data, data);
         assert!(!sectors.write_protected);
+    }
+
+    #[test]
+    fn a_525_image_gives_its_tracks_and_isnt_saved() {
+        let dir = TestDir::new("525");
+        let path = dir.0.join("disk.po");
+        std::fs::write(&path, vec![0; 143_360]).unwrap();
+        let (_, file) = load_525(&path).unwrap();
+        assert_eq!(file.format(), ImageType::Raw);
+        assert!(!file.can_save());
+
+        std::fs::write(&path, vec![0; 1000]).unwrap();
+        assert!(load_525(&path).is_err());
     }
 
     #[test]

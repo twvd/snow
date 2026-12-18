@@ -1,9 +1,11 @@
+pub mod bits525;
 pub mod files;
 pub mod flux;
 pub mod loaders;
 mod macformat;
 mod sectors;
 
+pub use bits525::Floppy525BitData;
 pub use sectors::FloppySectorData;
 
 use std::collections::HashMap;

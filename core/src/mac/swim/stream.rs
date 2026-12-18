@@ -1,12 +1,12 @@
 //! The disk under the heads of a floppy drive
 
 use serde::{Deserialize, Serialize};
+use snow_floppy::bits525::CELLS;
 use snow_floppy::flux::FluxTicks;
-use snow_floppy::{Floppy, FloppyBitData, TrackLength, TrackType};
+use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, TrackLength, TrackType};
 
 use super::WeakBitRng;
 use crate::devices::floppy_manager::FloppyDisk;
-use crate::mac::maclc::pds_iie::disk::{CELLS, DskImage};
 use crate::tickable::Ticks;
 
 /// The disk of a stream
@@ -21,7 +21,7 @@ enum Disk {
     /// states: the frontend inserts it again.
     Apple525 {
         #[serde(skip)]
-        image: Option<DskImage>,
+        image: Option<Floppy525BitData>,
     },
 }
 
@@ -133,7 +133,7 @@ impl FloppyStream {
     }
 
     /// Gets the disk of a 5.25" drive, if it has one
-    pub(crate) fn disk_525(&self) -> Option<&DskImage> {
+    pub(crate) fn disk_525(&self) -> Option<&Floppy525BitData> {
         match &self.disk {
             Disk::Apple525 { image } => image.as_ref(),
             Disk::Mac(_) => None,
@@ -141,7 +141,7 @@ impl FloppyStream {
     }
 
     /// Puts a disk in a 5.25" drive, or takes it out with `None`
-    pub(crate) fn set_disk_525(&mut self, disk: Option<DskImage>) {
+    pub(crate) fn set_disk_525(&mut self, disk: Option<Floppy525BitData>) {
         self.disk = Disk::Apple525 { image: disk };
     }
 
@@ -153,7 +153,7 @@ impl FloppyStream {
 
     /// Gets the time a bit of a 5.25" disk is under the head, in units of 125 ns
     pub fn bit_timing_525(&self) -> Option<u8> {
-        self.disk_525().map(DskImage::bit_timing)
+        self.disk_525().map(Floppy525BitData::bit_timing)
     }
 
     /// Seeds the noise source, for runs that must repeat. `None` reverts to non-deterministic
