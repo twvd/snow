@@ -231,6 +231,22 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
 
 The 5.25" disk isn't in save states: the user inserts it again after loading a state.
 
+### The Lisa's drives
+
+The Lisa's floppy controller is a 6504 with its own ROM, which reads and writes whole sectors
+for the 68000 through a shared RAM. Snow simulates the controller at that level
+(`core/src/lisa/fdc_sim.rs`), so its drives work on sectors: a drive holds a
+`FloppyDisk<FloppySectorData>`, from the same images as a Mac drive.
+
+- The Lisa 2's drive takes 400K disks, of 800 sectors.
+- Each sector has 12 bytes of tags, which the Lisa's file system uses. A raw image has none:
+  the drive gives such a disk tags of zeroes.
+- On an unformatted track, a read is error `$17`, a write `$18` and a verify `$15`: the guest then
+  offers to format the disk. The controller formats a track or the whole disk, with zeros.
+- Each write sets the disk's `dirty` and `written`. A writeback is due a second after the last
+  write, or when the disk leaves the drive.
+- The guest ejects the disk; the manager then keeps it as any ejected disk.
+
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,
@@ -260,12 +276,12 @@ is loaded without questions, with writeback only if the setting is always.
 
 ## Save states
 
-A Mac drive and a UniDisk 3.5 are in a save state with their disks: the floppy data, the
-title, and whether the disk is write-protected and has unsaved writes. The image file isn't: the
-state may be loaded on another machine, or after the file has changed. So a restored disk has no
-file, as a blank disk, and no writeback: a restored state never writes to an image the user
-didn't name. "Save as..." gives the disk a new file. A DiskCopy 4.2 or 2IMG file is then written
-with a new header.
+A Mac drive, a UniDisk 3.5 and a Lisa's drive are in a save state with their disks: the
+floppy data, the title, and whether the disk is write-protected and has unsaved writes. The image
+file isn't: the state may be loaded on another machine, or after the file has changed. So a
+restored disk has no file, as a blank disk, and no writeback: a restored state never writes to an
+image the user didn't name. "Save as..." gives the disk a new file. A DiskCopy 4.2 or
+2IMG file is then written with a new header.
 
 The disks out of their drives with unsaved writes are in the save state too
 (`FloppyManager::list_kept_disks()`): the kept list, and the last ejected disks with writes.

@@ -7,6 +7,8 @@ use crate::loaders::fluxfox::Fluxfox;
 use crate::macformat::MacFormatEncoder;
 use crate::{FLOPPY_MAX_TRACKS, FloppyBitData, FloppyType};
 
+use std::ops::Range;
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
@@ -79,6 +81,43 @@ impl FloppySectorData {
     fn track_at(&self, i: usize) -> (usize, usize) {
         let sides = self.floppy_type.get_formatted_sides();
         (i % sides, i / sides)
+    }
+
+    /// The entry of a side of a track in `formatted`, None past the sides or tracks of the type
+    fn track_index(&self, side: usize, track: usize) -> Option<usize> {
+        let sides = self.floppy_type.get_formatted_sides();
+        let i = track * sides + side;
+        (side < sides && i < self.formatted.len()).then_some(i)
+    }
+
+    /// The sectors of a side of a track, counted in logical order from the start of the disk
+    pub fn track_sectors(&self, side: usize, track: usize) -> Option<Range<usize>> {
+        let first = (0..self.track_index(side, track)?)
+            .map(|i| self.floppy_type.get_sectors_on_track(self.track_at(i).1))
+            .sum();
+        Some(first..first + self.floppy_type.get_sectors_on_track(track))
+    }
+
+    /// A side of a track is formatted
+    pub fn is_track_formatted(&self, side: usize, track: usize) -> bool {
+        self.track_index(side, track)
+            .is_some_and(|i| self.formatted[i])
+    }
+
+    /// Formats a side of a track: its sectors, and their tags if the disk has tags, are zeros
+    pub fn format_track(&mut self, side: usize, track: usize) {
+        let (Some(i), Some(sectors)) = (
+            self.track_index(side, track),
+            self.track_sectors(side, track),
+        ) else {
+            return;
+        };
+        self.formatted[i] = true;
+        let size = self.floppy_type.get_sector_size();
+        self.data[sectors.start * size..sectors.end * size].fill(0);
+        if !self.tags.is_empty() {
+            self.tags[sectors.start * TAG_SIZE..sectors.end * TAG_SIZE].fill(0);
+        }
     }
 
     /// The sector `sector`, counted in logical order from the start of the disk, is on a
@@ -197,6 +236,28 @@ mod tests {
             assert!(sectors.is_sector_formatted(count - 1));
             assert!(!sectors.is_sector_formatted(count));
         }
+    }
+
+    #[test]
+    fn a_track_is_formatted_alone() {
+        for (floppy_type, side, first) in
+            [(FloppyType::Mac400K, 0, 192), (FloppyType::Mac800K, 1, 395)]
+        {
+            let mut sectors = FloppySectorData::new_blank(floppy_type, "");
+            assert_eq!(sectors.track_sectors(side, 16), Some(first..first + 11));
+            sectors.format_track(side, 16);
+            assert!(sectors.is_track_formatted(side, 16));
+            assert!(!sectors.is_track_formatted(side, 15));
+            assert!(sectors.is_sector_formatted(first));
+            assert!(!sectors.is_sector_formatted(first - 1));
+            assert!(!sectors.is_sector_formatted(first + 11));
+        }
+        let mut sectors = FloppySectorData::new_blank(FloppyType::Mac400K, "");
+        assert!(!sectors.is_track_formatted(1, 0));
+        assert_eq!(sectors.track_sectors(1, 0), None);
+        assert!(!sectors.is_track_formatted(0, 80));
+        sectors.format(FloppyType::Mac400K);
+        assert!(sectors.is_track_formatted(0, 79));
     }
 
     #[test]
