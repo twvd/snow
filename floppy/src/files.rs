@@ -218,7 +218,7 @@ impl ImageFile for Dc42File {
 
     fn save(&mut self, data: FloppyDataRef) -> Result<()> {
         let sectors = data.to_sectors()?;
-        let header = Dc42Header::new(&sectors, self.header.as_ref());
+        let header = Dc42Header::new(&sectors, self.header.as_ref())?;
         write_atomically(&self.path, |f| Diskcopy42::write(&sectors, &header, f))?;
         self.header = Some(header);
         Ok(())
@@ -672,7 +672,7 @@ mod tests {
         let path = dir.0.join("disk.dc42");
         let (mut sectors, _) = numbered(FloppyType::Mac400K);
         sectors.title = "Its name".to_owned();
-        let header = Dc42Header::new(&sectors, None);
+        let header = Dc42Header::new(&sectors, None).unwrap();
         let mut bytes = vec![];
         Diskcopy42::write(&sectors, &header, &mut bytes).unwrap();
         std::fs::write(&path, bytes).unwrap();

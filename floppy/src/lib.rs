@@ -38,6 +38,8 @@ pub enum FloppyType {
     Mfm144M,
     /// MFM CAV 3.5", double sided, double density: a PC disk, on the medium of an 800K disk
     Mfm720K,
+    /// MFM CAV 3.5", double sided, extra-high density: the disk of the NeXT's 2.88MB drive
+    Mfm288M,
 }
 
 /// Type of the original track when loaded from the image
@@ -76,7 +78,7 @@ pub enum TrackLength {
 impl FloppyType {
     /// The disk is in the IBM MFM format
     pub fn is_mfm(self) -> bool {
-        matches!(self, Self::Mfm144M | Self::Mfm720K)
+        matches!(self, Self::Mfm144M | Self::Mfm720K | Self::Mfm288M)
     }
 
     /// Gets the (approximate) track length in bits
@@ -94,6 +96,8 @@ impl FloppyType {
             // As many cells as 1.44MB at half the turn: the SuperDrive spins a 720K disk at
             // 600 rpm, twice as fast (TIL04677)
             Self::Mfm720K => 100000,
+            // Twice the cells of 1.44MB: twice the data rate, at the same speed
+            Self::Mfm288M => 400000,
         }
     }
 
@@ -114,6 +118,7 @@ impl FloppyType {
             Self::Mac800K => 800 * 1024,
             Self::Mfm144M => 1440 * 1024,
             Self::Mfm720K => 720 * 1024,
+            Self::Mfm288M => 2880 * 1024,
         }
     }
 }
@@ -128,6 +133,7 @@ impl std::fmt::Display for FloppyType {
                 Self::Mac800K => "Macintosh GCR 800KB",
                 Self::Mfm144M => "MFM 1.44MB",
                 Self::Mfm720K => "MFM 720KB",
+                Self::Mfm288M => "MFM 2.88MB",
             }
         )
     }
@@ -341,10 +347,10 @@ impl FloppyBitData {
 
     /// The type the disk is formatted as, from its track 0, which its sectors are decoded as. A
     /// double-density disk is formatted as GCR on one side (400K) or both (800K), or as MFM
-    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, and a disk that
-    /// isn't formatted stays its type.
+    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, an extra-high-density
+    /// disk only ever 2.88MB, and a disk that isn't formatted stays its type.
     pub fn formatted_type(&self) -> FloppyType {
-        if self.floppy_type == FloppyType::Mfm144M
+        if matches!(self.floppy_type, FloppyType::Mfm144M | FloppyType::Mfm288M)
             || self.get_track_type(0, 0) != TrackType::Bitstream
         {
             return self.floppy_type;
@@ -364,7 +370,7 @@ impl FloppyBitData {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 macformat::MacFormatDecoder::decode(self, floppy_type)?
             }
-            FloppyType::Mfm144M | FloppyType::Mfm720K => {
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => {
                 (mfmformat::decode(self, floppy_type)?, vec![])
             }
         };
@@ -431,7 +437,7 @@ impl Floppy for FloppyBitData {
         match self.floppy_type {
             FloppyType::Mac400K => 1,
             FloppyType::Mac800K => 2,
-            FloppyType::Mfm144M | FloppyType::Mfm720K => 2,
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => 2,
         }
     }
 

@@ -114,12 +114,15 @@ impl Dc42Header {
     ///   volume, or else the one the file had ($22 for a new file);
     /// - the format byte of an MFM disk is $22;
     /// - the bytes after the tags are those the file had, none for a new file.
-    pub fn new(sectors: &FloppySectorData, kept: Option<&Self>) -> Self {
+    ///
+    /// Fails for a 2.88MB disk: DiskCopy 4.2 has no encoding for it.
+    pub fn new(sectors: &FloppySectorData, kept: Option<&Self>) -> Result<Self> {
         let encoding = match sectors.floppy_type {
             FloppyType::Mac400K => Dc42Encoding::GcrClvSsDd,
             FloppyType::Mac800K => Dc42Encoding::GcrClvDsDd,
             FloppyType::Mfm144M => Dc42Encoding::MfmCavDsHd,
             FloppyType::Mfm720K => Dc42Encoding::MfmCavDsDd,
+            FloppyType::Mfm288M => bail!("DiskCopy 4.2 has no {} disk type", sectors.floppy_type),
         };
         // The format byte the file had, for a disk of the same encoding
         let kept_format = kept
@@ -134,19 +137,19 @@ impl Dc42Header {
                 Some(format) => format,
                 None => kept_format.unwrap_or(Dc42Format::Mac800K),
             },
-            FloppyType::Mfm144M | FloppyType::Mfm720K => Dc42Format::Mac800K,
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => Dc42Format::Mac800K,
         };
         let name = match kept {
             Some(kept) => kept.name.clone(),
             None => encode_mac_roman_name(&sectors.title),
         };
         let trailer = kept.map(|kept| kept.trailer.clone()).unwrap_or_default();
-        Self {
+        Ok(Self {
             name,
             encoding,
             format,
             trailer,
-        }
+        })
     }
 }
 
@@ -278,7 +281,7 @@ impl Diskcopy42 {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 sectors.floppy_type.get_sector_count() * TAG_SIZE
             }
-            FloppyType::Mfm144M | FloppyType::Mfm720K => 0,
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => 0,
         };
         tags.resize(tag_size, 0);
         let raw = Dc42Raw {
@@ -333,7 +336,7 @@ mod tests {
 
     /// A DiskCopy 4.2 image of `sectors`, with the header `kept`, and the header written
     fn write(sectors: &FloppySectorData, kept: Option<&Dc42Header>) -> (Vec<u8>, Dc42Header) {
-        let header = Dc42Header::new(sectors, kept);
+        let header = Dc42Header::new(sectors, kept).unwrap();
         let mut out = vec![];
         Diskcopy42::write(sectors, &header, &mut out).unwrap();
         (out, header)
@@ -394,6 +397,13 @@ mod tests {
         assert_eq!(file[0], 63);
         assert_eq!(file[1], b'?');
         assert_eq!(file[2..64], [0x8E; 62]);
+    }
+
+    #[test]
+    fn a_2_88mb_disk_has_no_diskcopy_type() {
+        let sectors = FloppySectorData::new(&vec![0; 2880 * 1024], "").unwrap();
+        assert_eq!(sectors.floppy_type, FloppyType::Mfm288M);
+        assert!(Dc42Header::new(&sectors, None).is_err());
     }
 
     #[test]

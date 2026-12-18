@@ -76,8 +76,8 @@ impl TryFrom<FloppyType> for MoofDiskType {
             FloppyType::Mac400K => Ok(Self::SSDDGCR400k),
             FloppyType::Mac800K => Ok(Self::DSDDGCR800k),
             FloppyType::Mfm144M => Ok(Self::DSHDMFM144Mb),
-            // The MOOF reference has no disk type for it
-            FloppyType::Mfm720K => bail!("MOOF has no {} disk type", value),
+            // The MOOF reference has no disk type for them
+            FloppyType::Mfm720K | FloppyType::Mfm288M => bail!("MOOF has no {} disk type", value),
         }
     }
 }

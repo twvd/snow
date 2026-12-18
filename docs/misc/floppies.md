@@ -127,7 +127,8 @@ The `floppy` crate holds what isn't tied to a drive:
 
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
-  (`FloppyType`: 400K, 800K, 720K, 1.44MB), its title, its metadata and a write-protect flag.
+  (`FloppyType`: 400K, 800K, 720K, 1.44MB, 2.88MB), its title, its metadata and a
+  write-protect flag.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
   (`formatted_type()`, from track 0). A two-sided double-density disk, 800K or 720K, is
   formatted as GCR on one side (400K) or both (800K), as the format byte of its sectors says,
@@ -140,8 +141,9 @@ The `floppy` crate holds what isn't tied to a drive:
   order, with the tags of a GCR disk, its type, its title, and whether its image says it is
   write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
   isn't there. `encode()` turns it into a `FloppyBitData`: GCR for 400K and 800K disks, MFM
-  (through the optional fluxfox library) for 720K and 1.44MB disks. A 720K disk can't be saved
-  as MOOF, whose reference has no 720K disk type.
+  (through the optional fluxfox library) for 720K, 1.44MB and 2.88MB disks. A 720K or 2.88MB disk
+  can't be saved as MOOF, whose reference has no disk type for them, and a 2.88MB disk can't be
+  saved as DiskCopy 4.2, which has no encoding for it.
 - **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
   the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
   parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,
