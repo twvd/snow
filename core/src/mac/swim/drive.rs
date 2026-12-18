@@ -637,8 +637,12 @@ impl FloppyDrive {
         self.update_ticks_per_bit();
     }
 
-    /// Inserts a disk into the disk drive
+    /// Inserts a disk into the disk drive. A disk already there is ejected first, so that its
+    /// writes reach its file as at any eject.
     pub(super) fn disk_insert(&mut self, image: FloppyImage) -> Result<()> {
+        if self.has_disk() {
+            self.eject();
+        }
         info!(
             "Drive {}: disk inserted, {} tracks, title: '{}'",
             self.idx,
@@ -1335,6 +1339,23 @@ mod tests {
         // The ejected disk took its file and its writeback with it
         assert!(!drv.status().writeback_enabled);
         assert!(!drv.status().writeback_supported);
+    }
+
+    #[test]
+    fn writeback_saves_a_disk_replaced_without_an_eject() {
+        let dir = TestDir::new("replaced");
+        let path = dir.moof();
+        let mut drv = drive(0, DriveType::GCR800K);
+        drv.load(&path, false).unwrap();
+        drv.set_writeback(true).unwrap();
+        let bit = flip_bit(&mut drv);
+
+        let image = Box::new(FloppyImage::new(FloppyType::Mac800K, "other"));
+        drv.insert_image(image, false).unwrap();
+        drv.write_back(false).unwrap();
+        assert_eq!(file_bit(&path), bit);
+        assert_eq!(drv.status().title, "other");
+        assert_eq!(drv.take_ejected_image().unwrap().get_title(), "disk");
     }
 
     #[test]
