@@ -14,6 +14,12 @@ impl RawImage {
         FloppySectorData::new(data, filename.unwrap_or_default())
             .map_err(|_| anyhow!("Invalid raw image length: {}", data.len()))
     }
+
+    /// Writes a raw image of `sectors`: their data. The tags are lost: a raw image has none.
+    pub fn write(sectors: &FloppySectorData, w: &mut impl std::io::Write) -> Result<()> {
+        w.write_all(&sectors.data)?;
+        Ok(())
+    }
 }
 
 impl FloppyImageLoader for RawImage {

@@ -22,6 +22,10 @@ pub struct TwoImgData<'a> {
     pub locked: bool,
     /// The sector image
     pub data: &'a [u8],
+    /// What the file holds before the sector image: the header
+    pub header: &'a [u8],
+    /// What the file holds after the sector image: a comment and the creator's data, if any
+    pub trailer: &'a [u8],
 }
 
 impl TwoImg {
@@ -43,16 +47,61 @@ impl TwoImg {
         let Some(sectors) = data.get(offset..offset + len) else {
             bail!("2IMG data out of bounds");
         };
+        if offset < HEADER_LEN {
+            bail!("2IMG data inside the header");
+        }
         Ok(TwoImgData {
             format: le32(data, 0x0C),
             locked: le32(data, 0x10) & FLAG_LOCKED != 0,
             data: sectors,
+            header: &data[..offset],
+            trailer: &data[offset + len..],
         })
+    }
+
+    /// Writes a 2IMG image of `sectors`, with the `header` and the `trailer` of the file they
+    /// came from. The header takes the new size of the data, and the offsets of the comment
+    /// and the creator's data that follow the data. Those before it stay. The tags are lost: a
+    /// 2IMG image has none.
+    pub fn write(
+        sectors: &FloppySectorData,
+        header: &[u8],
+        trailer: &[u8],
+        w: &mut impl std::io::Write,
+    ) -> Result<()> {
+        let mut header = header.to_vec();
+        let old_len = le32(&header, DATA_LEN);
+        let data_end = le32(&header, DATA_OFFSET) + old_len;
+        let len = sectors.data.len() as u32;
+        set_le32(&mut header, BLOCKS, len / 512);
+        set_le32(&mut header, DATA_LEN, len);
+        for field in [COMMENT_OFFSET, CREATOR_DATA_OFFSET] {
+            let offset = le32(&header, field);
+            if offset != 0 && offset >= data_end {
+                set_le32(&mut header, field, offset - old_len + len);
+            }
+        }
+        w.write_all(&header)?;
+        w.write_all(&sectors.data)?;
+        w.write_all(trailer)?;
+        Ok(())
     }
 }
 
+/// The length of the header, and the offsets of its fields
+const HEADER_LEN: usize = 0x40;
+const BLOCKS: usize = 0x14;
+const DATA_OFFSET: usize = 0x18;
+const DATA_LEN: usize = 0x1C;
+const COMMENT_OFFSET: usize = 0x20;
+const CREATOR_DATA_OFFSET: usize = 0x28;
+
 fn le32(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn set_le32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 impl TwoImgData<'_> {
@@ -106,6 +155,45 @@ mod tests {
     #[test]
     fn dos_order_rejected() {
         assert!(TwoImg::load(&image(TwoImg::FORMAT_DOS, 0, 819200), None).is_err());
+    }
+
+    #[test]
+    fn a_comment_before_the_data_stays_where_it_is() {
+        let image = image(TwoImg::FORMAT_PRODOS, 0, 819200);
+        let mut file = image[..64].to_vec();
+        file.extend_from_slice(b"Hello");
+        file.extend_from_slice(&image[64..]);
+        file[0x18..0x1C].copy_from_slice(&69u32.to_le_bytes());
+        file[0x20..0x24].copy_from_slice(&64u32.to_le_bytes());
+        file[0x24..0x28].copy_from_slice(&5u32.to_le_bytes());
+
+        let img = TwoImg::parse(&file).unwrap();
+        let sectors = FloppySectorData::new(&vec![7; 409600], "").unwrap();
+        let mut out = vec![];
+        TwoImg::write(&sectors, img.header, img.trailer, &mut out).unwrap();
+        assert_eq!(le32(&out, COMMENT_OFFSET), 64);
+        assert_eq!(&out[64..69], b"Hello");
+    }
+
+    #[test]
+    fn a_written_image_keeps_its_header_and_comment() {
+        let mut file = image(TwoImg::FORMAT_PRODOS, 0, 819200);
+        // A comment after the data
+        file[0x20..0x24].copy_from_slice(&(64u32 + 819200).to_le_bytes());
+        file[0x24..0x28].copy_from_slice(&5u32.to_le_bytes());
+        file.extend_from_slice(b"Hello");
+
+        // Written as a 400K disk: the data is shorter, the comment follows it
+        let img = TwoImg::parse(&file).unwrap();
+        let sectors = FloppySectorData::new(&vec![7; 409600], "").unwrap();
+        let mut out = vec![];
+        TwoImg::write(&sectors, img.header, img.trailer, &mut out).unwrap();
+        let img = TwoImg::parse(&out).unwrap();
+        assert_eq!(img.format, TwoImg::FORMAT_PRODOS);
+        assert_eq!(img.data, &sectors.data[..]);
+        assert_eq!(le32(&out, BLOCKS), 800);
+        assert_eq!(le32(&out, COMMENT_OFFSET), 64 + 409600);
+        assert_eq!(&out[64 + 409600..], b"Hello");
     }
 
     #[test]

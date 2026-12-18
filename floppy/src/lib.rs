@@ -3,6 +3,7 @@ pub mod files;
 pub mod flux;
 pub mod loaders;
 mod macformat;
+mod mfmformat;
 mod sectors;
 
 pub use bits525::Floppy525BitData;
@@ -10,6 +11,7 @@ pub use sectors::FloppySectorData;
 
 use std::collections::HashMap;
 
+use anyhow::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_big_array::{Array, BigArray};
@@ -290,6 +292,65 @@ impl FloppyBitData {
         self.flux_trackdata
             .iter()
             .any(|s| s.iter().any(|t| !t.is_empty()))
+    }
+
+    /// The bits of a bitstream track, twice around: a sector across the start of the track is
+    /// then read whole
+    pub(crate) fn read_track_cells(&self, side: usize, track: usize) -> Vec<bool> {
+        let TrackLength::Bits(len) = self.get_track_length(side, track) else {
+            panic!("Invalid operation on a flux track")
+        };
+        (0..2 * len)
+            .map(|i| self.get_track_bit(side, track, i % len))
+            .collect()
+    }
+
+    /// The bytes a GCR disk controller reads from a track, twice around: each from a 1 bit to
+    /// the 8th bit, so that the zeroes after the self-sync bytes are skipped
+    pub(crate) fn read_track_bytes(&self, side: usize, track: usize) -> Vec<u8> {
+        let mut bytes = vec![];
+        let mut shift = 0u8;
+        for bit in self.read_track_cells(side, track) {
+            shift = (shift << 1) | u8::from(bit);
+            if shift & 0x80 != 0 {
+                bytes.push(shift);
+                shift = 0;
+            }
+        }
+        bytes
+    }
+
+    /// The type the disk is formatted as, from its track 0, which its sectors are decoded as.
+    /// An 800K disk formatted one-sided is a 400K disk. A disk that isn't formatted stays its
+    /// type.
+    pub fn formatted_type(&self) -> FloppyType {
+        match self.floppy_type {
+            FloppyType::Mac400K | FloppyType::Mac800K => {
+                macformat::MacFormatDecoder::formatted_type(self)
+            }
+            FloppyType::Mfm144M => FloppyType::Mfm144M,
+        }
+    }
+
+    /// Decodes the bits of the tracks into the data of the sectors, as a drive reads them, for a
+    /// disk of the type it is formatted as (see `formatted_type()`). A GCR disk gives the tags
+    /// of its sectors, an MFM disk none. Fails if a sector can't be read, as on a track of copy
+    /// protection: the sectors would lose it.
+    pub fn decode(&self) -> Result<FloppySectorData> {
+        let floppy_type = self.formatted_type();
+        let (data, tags) = match floppy_type {
+            FloppyType::Mac400K | FloppyType::Mac800K => {
+                macformat::MacFormatDecoder::decode(self, floppy_type)?
+            }
+            FloppyType::Mfm144M => (mfmformat::decode(self, floppy_type)?, vec![]),
+        };
+        Ok(FloppySectorData {
+            floppy_type,
+            data,
+            tags,
+            title: self.title.clone(),
+            write_protected: self.get_write_protect(),
+        })
     }
 
     /// Forces floppy to be write-protected

@@ -184,7 +184,7 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
             )
         }
         ImageType::DC42 => (
-            FloppyData::Sectors(Diskcopy42::parse(&bytes, filename)?),
+            FloppyData::Sectors(Diskcopy42::parse(&bytes, filename)?.0),
             Box::new(Dc42File { path }),
         ),
         ImageType::Raw => (
@@ -220,7 +220,7 @@ pub fn load_block_image(path: &Path) -> Result<(FloppySectorData, Box<dyn ImageF
         )
     } else if Diskcopy42::detect(&bytes) {
         (
-            Diskcopy42::parse(&bytes, filename)?,
+            Diskcopy42::parse(&bytes, filename)?.0,
             Box::new(Dc42File { path }),
         )
     } else {

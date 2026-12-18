@@ -23,6 +23,7 @@ menu does with them is in [frontend.md](frontend.md).
   disk. GCR and MFM are the two ways the cells encode the sectors: GCR on 400K and 800K Mac
   disks, MFM on 1.44MB disks.
 - **Encode**: turn sectors into the bit cells of tracks, as a drive would format and write them.
+- **Decode**: read the sectors back from the bit cells of tracks, as a drive reads them.
 - **Writeback**: the guest's writes go back to the image the disk came from, while the guest uses
   the disk. It is off unless the user turns it on.
 
@@ -85,6 +86,11 @@ The `floppy` crate holds what isn't tied to a drive:
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
   (`FloppyType`: 400K, 800K, 1.44MB), its title, its metadata and a write-protect flag.
+  `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
+  (`formatted_type()`, from the format byte of track 0's sectors: an 800K disk formatted
+  one-sided is a 400K disk). It checks each sector as a drive does, and fails if one can't be
+  read, as on a track of copy protection. The decoders are in `macformat.rs` (GCR) and
+  `mfmformat.rs` (MFM).
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
   order, with the tags of a GCR disk, its type, its title, and whether its image says it is
   write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
@@ -95,8 +101,12 @@ The `floppy` crate holds what isn't tied to a drive:
   parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,
   `TwoImgData::to_sectors()`), then encode it. DART images are encoded as they are parsed.
   `Autodetect` finds the format of an image from its bytes and calls its parser.
-- **Savers**: a `FloppyImageSaver` writes a `FloppyBitData` into an image. Only MOOF has one, so
-  a disk can only be saved as MOOF.
+- **Writers**: a `FloppyImageSaver` writes a `FloppyBitData` into an image; only MOOF has one.
+  The sector formats are written from a `FloppySectorData`: `RawImage::write()` writes the data
+  alone, `TwoImg::write()` keeps the header and the comment of the file the sectors came from,
+  and `Diskcopy42::write()` keeps the disk name of the file and the bytes after its tags, and
+  sets its type bytes from the disk's type (`Dc42Header`). A raw or 2IMG image has no tags:
+  they are lost.
 - **Image files** (`files.rs`): `files::load()` reads an image file and gives two things: the
   floppy data, as a `FloppyData` (`Bits` or `Sectors`, the form the image stores), and an
   `ImageFile`, the object that stands for the file from then on. `ImageFile` is a trait with one
