@@ -19,7 +19,9 @@ use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::debuggable::DebuggableProperties;
 #[cfg(feature = "printer")]
 use snow_core::devices::PrinterConfig;
-use snow_core::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+use snow_core::devices::floppy_manager::{
+    FloppyAccessMode, FloppyManager, KeptFloppy, follow_links,
+};
 use snow_core::devices::{
     Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo,
     FloppyStatus, FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
@@ -219,6 +221,8 @@ pub struct EmulatorState {
     buses: Arc<Vec<Bus>>,
     /// The status last received of the device in each slot, by the ids of its bus and slot
     device_status: HashMap<(String, String), FunctionStatus>,
+    /// The disks the emulator keeps for their writes, as it last sent them
+    kept_floppies: Vec<KeptFloppy>,
     /// The Apple IIe Card is in front
     iie_in_front: bool,
     /// Where the guest puts the displays, when the machine has several
@@ -476,6 +480,7 @@ impl EmulatorState {
             self.status = None;
             self.buses = Arc::default();
             self.device_status.clear();
+            self.kept_floppies.clear();
             self.record_input_path = None;
             self.iie_in_front = false;
         }
@@ -599,6 +604,7 @@ impl EmulatorState {
                         format!("{} ejected ({})", self.slot_label(&bus, &slot), title),
                     ));
                 }
+                EmulatorEvent::KeptFloppies(kept) => self.kept_floppies = kept,
                 EmulatorEvent::Buses(buses) => {
                     // The statuses that follow are those of the new list
                     self.buses = buses;
@@ -938,18 +944,59 @@ impl EmulatorState {
             .unwrap();
     }
 
-    /// Saves the disk last ejected from a floppy drive to the specified path
-    pub fn save_last_ejected_floppy(&self, bus: &str, slot: &str, path: &Path) {
-        let Some(ref sender) = self.cmdsender else {
-            return;
-        };
-        sender
-            .send(EmulatorCommand::SaveLastEjectedFloppy(
-                bus.to_string(),
-                slot.to_string(),
-                path.to_path_buf(),
-            ))
-            .unwrap();
+    /// The disks the emulator keeps for their writes
+    pub fn kept_floppies(&self) -> &[KeptFloppy] {
+        &self.kept_floppies
+    }
+
+    /// The kept disk of the image file `path`, if there is one
+    pub fn find_kept_floppy(&self, path: &Path) -> Option<&KeptFloppy> {
+        let path = follow_links(path);
+        self.kept_floppies.iter().find(|kept| {
+            kept.path
+                .as_deref()
+                .is_some_and(|p| follow_links(p) == path)
+        })
+    }
+
+    /// Puts a kept disk in a floppy drive
+    pub fn insert_kept_floppy(&self, bus: &str, slot: &str, id: u32, mode: FloppyAccessMode) {
+        self.send(EmulatorCommand::InsertKeptFloppy(
+            bus.to_string(),
+            slot.to_string(),
+            id,
+            mode,
+        ));
+    }
+
+    /// Writes a kept disk to its image file
+    pub fn write_kept_floppy(&self, id: u32) {
+        self.send(EmulatorCommand::WriteKeptFloppy(id));
+    }
+
+    /// Writes the disk of the floppy drive in a slot to its image file
+    pub fn write_floppy(&self, bus: &str, slot: &str) {
+        self.send(EmulatorCommand::WriteFloppy(
+            bus.to_string(),
+            slot.to_string(),
+        ));
+    }
+
+    /// Drops a kept disk, and its writes
+    pub fn forget_kept_floppy(&self, id: u32) {
+        self.send(EmulatorCommand::ForgetKeptFloppy(id));
+    }
+
+    /// Drops every kept disk, and its writes
+    pub fn forget_all_kept_floppies(&self) {
+        self.send(EmulatorCommand::ForgetAllKeptFloppies);
+    }
+
+    /// Sends a command to the emulator, if it runs
+    fn send(&self, command: EmulatorCommand) {
+        if let Some(ref sender) = self.cmdsender {
+            sender.send(command).unwrap();
+        }
     }
 
     /// Inserts a blank floppy
@@ -967,34 +1014,14 @@ impl EmulatorState {
             .unwrap();
     }
 
-    /// Saves a copy of the disk of a floppy drive to the specified path
-    pub fn save_floppy_copy(&self, bus: &str, slot: &str, path: &Path) {
-        let Some(ref sender) = self.cmdsender else {
-            return;
-        };
-
-        sender
-            .send(EmulatorCommand::SaveFloppyCopy(
-                bus.to_string(),
-                slot.to_string(),
-                path.to_path_buf(),
-            ))
-            .unwrap();
+    /// Saves a copy of a floppy disk, by its number, to the specified path
+    pub fn save_floppy_copy(&self, id: u32, path: &Path) {
+        self.send(EmulatorCommand::SaveFloppyCopy(id, path.to_path_buf()));
     }
 
-    /// Saves the disk of a floppy drive to the specified path, which becomes its file
-    pub fn save_floppy(&self, bus: &str, slot: &str, path: &Path) {
-        let Some(ref sender) = self.cmdsender else {
-            return;
-        };
-
-        sender
-            .send(EmulatorCommand::SaveFloppy(
-                bus.to_string(),
-                slot.to_string(),
-                path.to_path_buf(),
-            ))
-            .unwrap();
+    /// Saves a floppy disk, by its number, to the specified path, which becomes its file
+    pub fn save_floppy(&self, id: u32, path: &Path) {
+        self.send(EmulatorCommand::SaveFloppy(id, path.to_path_buf()));
     }
 
     /// Toggles automatic writeback of a floppy drive's image to its source file.

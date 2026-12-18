@@ -742,13 +742,14 @@ impl FloppyFunction for FloppyDrive {
     fn status(&self) -> FloppyStatus {
         let disk = self.stream.disk();
         FloppyStatus {
+            disk: disk.map(|disk| disk.id),
             title: disk.map_or_else(String::new, |disk| disk.title.clone()),
             image: disk.and_then(|disk| disk.image_path()),
             ejected: disk.is_none(),
             dirty: disk.is_some_and(|disk| disk.dirty),
             writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),
             writeback_enabled: disk.is_some_and(|disk| disk.writeback),
-            last_ejected: false,
+            last_ejected: None,
         }
     }
 
@@ -1143,6 +1144,130 @@ mod tests {
     }
 
     #[test]
+    fn the_kept_disks_are_listed_inserted_written_and_forgotten() {
+        let dir = TestDir::new("keptlist");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        let bit = flip_bit(&mut drv);
+        eject(&mut manager, &mut drv);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        flip_bit(&mut drv);
+        eject(&mut manager, &mut drv);
+        // A third disk pushes the blank disk out
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        eject(&mut manager, &mut drv);
+
+        let kept = manager.kept();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].path.as_deref(), Some(path.as_path()));
+        assert_eq!(kept[1].title, "Blank disk 1");
+        assert_eq!(kept[1].path, None);
+
+        // In a drive, and out again
+        manager
+            .insert_kept_disk(
+                &MAC_FLOPPY,
+                &mut drv,
+                kept[1].id,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(drv.status().title, "Blank disk 1");
+        assert_eq!(manager.kept().len(), 1);
+
+        // Its writes to its file: no longer kept
+        manager.write_kept(kept[0].id).unwrap();
+        assert_eq!(file_bit(&path), bit);
+        assert!(manager.kept().is_empty());
+
+        // A blank disk saved to a file becomes the disk of the file
+        eject(&mut manager, &mut drv);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        eject(&mut manager, &mut drv);
+        let id = manager.kept()[0].id;
+        manager
+            .save_kept(id, &dir.0.join("blank.moof"), false)
+            .unwrap();
+        assert!(manager.kept().is_empty());
+
+        manager.forget_all_kept();
+        assert!(manager.write_kept(id).is_err());
+    }
+
+    #[test]
+    fn a_last_ejected_disk_with_writes_is_listed_with_the_kept_disks() {
+        let dir = TestDir::new("keptlast");
+        let path = dir.moof();
+        let (mut manager, mut one) = loaded(&path, false);
+        let mut two = drive(1, DriveType::GCR800K);
+        let bit = flip_bit(&mut one);
+        eject(&mut manager, &mut one);
+        let kept = manager.kept();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path.as_deref(), Some(path.as_path()));
+
+        // In another drive, and out again
+        manager
+            .insert_kept_disk(
+                &MAC_FLOPPY,
+                &mut two,
+                kept[0].id,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert!(two.status().dirty);
+        assert!(manager.kept().is_empty());
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
+        eject(&mut manager, &mut two);
+
+        // A copy leaves it kept, with its file
+        let id = manager.kept()[0].id;
+        manager
+            .save_kept(id, &dir.0.join("copy.moof"), true)
+            .unwrap();
+        assert_eq!(manager.kept()[0].path.as_deref(), Some(path.as_path()));
+
+        // Written to its file, it stays the last ejected disk of its drive
+        manager.write_kept(id).unwrap();
+        assert_eq!(file_bit(&path), bit);
+        assert!(manager.kept().is_empty());
+        assert!(manager.find_last_ejected("SWIM", "2").is_some());
+
+        // Forgotten with the others
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut one, FloppyType::Mac800K)
+            .unwrap();
+        flip_bit(&mut one);
+        eject(&mut manager, &mut one);
+        assert_eq!(manager.kept()[0].title, "Blank disk 1");
+        assert_eq!(manager.kept()[0].path, None);
+        manager.forget_all_kept();
+        assert!(manager.kept().is_empty());
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
+        assert!(manager.find_last_ejected("SWIM", "2").is_some());
+    }
+
+    #[test]
+    fn a_disk_is_written_to_its_file_on_request() {
+        let dir = TestDir::new("write");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        let bit = flip_bit(&mut drv);
+        assert!(!drv.status().writeback_enabled);
+        manager.write(&mut drv).unwrap();
+        assert_eq!(file_bit(&path), bit);
+        assert!(!drv.status().dirty);
+    }
+
+    #[test]
     fn the_last_ejected_disk_of_a_file_goes_in_another_drive() {
         let dir = TestDir::new("moved");
         let path = dir.moof();
@@ -1161,7 +1286,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(two.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
-        assert!(!manager.has_last_ejected("SWIM", "1"));
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
     }
 
     #[test]
@@ -1182,7 +1307,7 @@ mod tests {
         let e = e.unwrap_err().to_string();
         assert!(e.contains("has writes that aren't saved"), "{e}");
         assert!(drv.status().ejected);
-        assert!(manager.has_last_ejected("SWIM", "1"));
+        assert!(manager.find_last_ejected("SWIM", "1").is_some());
     }
 
     #[test]
@@ -1292,7 +1417,7 @@ mod tests {
         assert!(e.is_err());
         assert!(one.status().ejected);
         // The disk is still the drive's last ejected disk
-        assert!(manager.has_last_ejected("SWIM", "1"));
+        assert!(manager.find_last_ejected("SWIM", "1").is_some());
     }
 
     #[test]
@@ -1783,7 +1908,7 @@ mod tests {
         let mut drv = drive(0, DriveType::GCR800K);
         drv.disk_insert(blank("blank", false));
         let bit = flip_bit(&mut drv);
-        assert!(!manager.has_last_ejected("SWIM", "1"));
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
         assert!(
             manager
                 .reinsert(&MAC_FLOPPY, "SWIM", "1", &mut drv, &[])
@@ -1796,10 +1921,11 @@ mod tests {
             .unwrap()
             .1
             .unwrap();
-        assert!(manager.has_last_ejected("SWIM", "1"));
-        assert!(!manager.has_last_ejected("SWIM", "2"));
+        assert!(manager.find_last_ejected("SWIM", "1").is_some());
+        assert!(manager.find_last_ejected("SWIM", "2").is_none());
         let path = dir.0.join("saved.moof");
-        manager.save_last_ejected("SWIM", "1", &path).unwrap();
+        let id = manager.find_last_ejected("SWIM", "1").unwrap();
+        manager.save_kept(id, &path, true).unwrap();
         assert_eq!(file_bit(&path), bit);
 
         // The disk itself comes back, once, as the disk of the file it was saved to
@@ -1810,7 +1936,7 @@ mod tests {
         assert!(!drv.status().dirty);
         assert!(drv.status().writeback_supported);
         assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
-        assert!(!manager.has_last_ejected("SWIM", "1"));
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
     }
 
     #[test]

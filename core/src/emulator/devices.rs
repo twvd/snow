@@ -302,7 +302,7 @@ impl Emulator {
                 Err(_) => None,
             };
             if let Some(FunctionStatus::Floppy(floppy)) = &mut status {
-                floppy.last_ejected = self.floppies.has_last_ejected(&bus.id, &slot.id);
+                floppy.last_ejected = self.floppies.find_last_ejected(&bus.id, &slot.id);
             }
             if self.device_statuses[index] != status {
                 self.device_statuses[index] = status.clone();
@@ -435,6 +435,29 @@ impl Emulator {
         }
     }
 
+    /// Saves the disk numbered `id` to the image file `path`, wherever the disk is: in a drive,
+    /// or out of it, held by the floppy manager. With `copy`, the disk keeps its own file.
+    pub(super) fn save_floppy(&mut self, id: u32, path: &Path, copy: bool) -> Result<()> {
+        let buses = self.buses.clone();
+        for (bus, slot) in floppy_slots(&buses) {
+            let Ok(floppy) = self.floppy_in(&bus.id, &slot.id) else {
+                continue;
+            };
+            if floppy.disk_mut().is_none_or(|disk| disk.id() != id) {
+                continue;
+            }
+            let in_use = self.list_floppies_in_use(&bus.id, &slot.id);
+            return self.with_floppy(&bus.id, &slot.id, |floppies, _, drive| {
+                if copy {
+                    floppies.save_copy(drive, path)
+                } else {
+                    floppies.save_as(drive, path, &in_use)
+                }
+            })?;
+        }
+        self.floppies.save_kept(id, path, copy)
+    }
+
     /// Tells the user how the save of a floppy disk to the image file `path` went
     pub(super) fn report_floppy_save(&self, result: Result<()>, path: &Path) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -456,11 +479,12 @@ impl Emulator {
 
     /// Writes back the disks of the floppy drives whose save is due; with `force`, every disk
     /// with unsaved writes and writeback on. Then takes each disk that was ejected since the
-    /// last call, written back first if its writeback is on, and tells the frontend. Called
-    /// after each batch of instructions, while the machine is paused, at each status update
-    /// and, with `force`, at quit.
+    /// last call, written back first if its writeback is on, and tells the frontend, with the
+    /// kept disks if they changed. Called after each batch of instructions, while the machine is
+    /// paused, at each status update and, with `force`, at quit.
     pub(super) fn update_floppies(&mut self, force: bool) -> Result<()> {
         let buses = self.buses.clone();
+        let mut ejected = false;
         for (bus, slot) in floppy_slots(&buses) {
             self.floppy_write_back(&bus.id, &slot.id, force);
             let Ok(Some((title, saved))) =
@@ -478,6 +502,24 @@ impl Emulator {
                 slot.id.clone(),
                 title,
             ))?;
+            ejected = true;
+        }
+        // An eject can push a disk into the kept list
+        if ejected {
+            self.send_kept_floppies()?;
+        }
+        Ok(())
+    }
+
+    /// Tells the frontend the kept disks, if they changed since it was last told. Between
+    /// batches, only an eject changes them; a command does too, and the status update that
+    /// follows it calls this.
+    pub(super) fn send_kept_floppies(&mut self) -> Result<()> {
+        let kept = self.floppies.kept();
+        if kept != self.kept_floppies_sent {
+            self.event_sender
+                .send(EmulatorEvent::KeptFloppies(kept.clone()))?;
+            self.kept_floppies_sent = kept;
         }
         Ok(())
     }
@@ -2455,6 +2497,63 @@ mod tests {
         assert_eq!(std::fs::read(copy_a).unwrap(), vec![0xA5; 1024 * 1024]);
     }
 
+    /// A save names a disk, not a drive: it saves that disk, wherever it went since
+    #[test]
+    fn a_save_finds_the_floppy_by_its_number() {
+        use crate::devices::floppy_manager::FloppyDiskMut;
+        use snow_floppy::loaders::{FloppyImageLoader, Moof};
+        use snow_floppy::{Floppy, FloppyType};
+
+        let dir = TestDir::new("floppy_number");
+        let (path, copy_path) = (dir.0.join("a.moof"), dir.0.join("copy.moof"));
+        let mut emu = plus();
+        let buses = emu.buses();
+        let (bus, slot) = floppy_slots(&buses).next().unwrap();
+        let (bus, slot) = (bus.id.as_str(), slot.id.as_str());
+        let insert = |emu: &mut Emulator, floppy_type| {
+            emu.with_floppy(bus, slot, |floppies, info, drive| {
+                floppies.insert_blank(info, drive, floppy_type)
+            })
+            .unwrap()
+            .unwrap();
+            let id = emu.floppy_in(bus, slot).unwrap().status().disk.unwrap();
+            emu.update_floppies(false).unwrap();
+            id
+        };
+        let check = |emu: &mut Emulator, id, copy| {
+            let path = if copy { &copy_path } else { &path };
+            emu.save_floppy(id, path, copy).unwrap();
+            let saved = Moof::load(&std::fs::read(path).unwrap(), None).unwrap();
+            assert_eq!(saved.get_type(), FloppyType::Mac400K);
+            std::fs::remove_file(path).unwrap();
+        };
+
+        // In the drive, with a file from then on
+        let a = insert(&mut emu, FloppyType::Mac400K);
+        check(&mut emu, a, false);
+
+        // Out of it, with another disk in the drive
+        let Some(FloppyDiskMut::Bits(disk)) = emu.floppy_in(bus, slot).unwrap().disk_mut() else {
+            panic!("The drive has a disk of bits");
+        };
+        disk.dirty = true;
+        let b = insert(&mut emu, FloppyType::Mac800K);
+        assert_ne!(a, b);
+        assert_eq!(emu.floppies.find_last_ejected(bus, slot), Some(a));
+        check(&mut emu, a, true);
+
+        // Kept, once another disk is the last ejected one
+        let c = insert(&mut emu, FloppyType::Mac800K);
+        assert_eq!(emu.floppies.find_last_ejected(bus, slot), Some(b));
+        check(&mut emu, a, true);
+
+        // Disk B, with no writes, is dropped: it isn't mistaken for another
+        insert(&mut emu, FloppyType::Mac800K);
+        assert_eq!(emu.floppies.find_last_ejected(bus, slot), Some(c));
+        assert!(emu.save_floppy(b, &copy_path, true).is_err());
+        assert!(!copy_path.exists());
+    }
+
     /// A disk still in a drive goes to the next machine too, if it has writes that aren't saved
     #[test]
     fn a_floppy_with_unsaved_writes_outlives_the_machine() {
@@ -2482,7 +2581,7 @@ mod tests {
 
             let mut next = make(MacModel::Plus, vec![]).unwrap();
             next.set_floppies(emu.take_floppies());
-            assert_eq!(next.floppies.has_last_ejected(bus, slot), dirty);
+            assert_eq!(next.floppies.find_last_ejected(bus, slot).is_some(), dirty);
         }
     }
 }

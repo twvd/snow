@@ -328,13 +328,14 @@ The Status structs:
 
 ```rust
 pub struct FloppyStatus {
+    pub disk: Option<u32>,               // The number of the disk in the drive
     pub title: String,                   // The title of the disk in the drive
     pub image: Option<PathBuf>,          // The image file. None: no file, such as a blank disk
     pub ejected: bool,                   // No disk is in the drive
     pub dirty: bool,                     // The disk has writes that aren't saved to a file
     pub writeback_supported: bool,       // The disk can be written back to the file it came from
     pub writeback_enabled: bool,         // Its writes go to that file
-    pub last_ejected: bool,              // The manager holds the disk last ejected from the drive
+    pub last_ejected: Option<u32>,       // The number of the last ejected disk, if it is held
 }
 
 pub struct HardDiskStatus {

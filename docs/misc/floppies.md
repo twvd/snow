@@ -32,6 +32,8 @@ menu does with them is in [frontend.md](frontend.md).
 Core (`core/src/devices/floppy_manager.rs`) holds a disk as a **`FloppyDisk<D>`**: its floppy
 data `D`, in the form the drive works on, and what goes with it:
 
+- `id`: the number of the disk, by which the frontend names it. It is made with the disk, isn't
+  used twice while Snow runs, and stays with the disk in a drive or out of it;
 - `image`: the `ImageFile` the disk came from, or none for a disk that has no file;
 - `title`: the name of the disk, for the user;
 - `write_protected`: the drive records nothing on the disk;
@@ -74,14 +76,20 @@ for the requests of the frontend that concern a floppy drive. It:
   back if their writeback is on. It keeps the last disk ejected from each drive, moved and not
   copied, with its image file and its writeback setting, and tells the frontend with the
   `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
-  "Save last ejected image..." saves it. The status of a drive (`FloppyStatus`) says
-  whether the manager holds such a disk;
+  "Save last ejected image..." saves it. The status of a drive (`FloppyStatus`) gives
+  the number of that disk, if the manager holds it;
 - **keeps the writes** of a disk that leaves its drive unsaved: with writeback off, or after a
   failed writeback. A disk with writes that a later eject pushes out of its drive's last
   ejected slot goes to the kept list. Loading the file of a disk with writes, kept or the last
   ejected disk of a drive, inserts that disk instead of reading the file, without writeback:
   the file isn't changed. The disk goes in writable only: a write-protected disk is never
-  written back, so its writes would be stuck;
+  written back, so its writes would be stuck.
+  The disks with writes, kept or the last ejected disk of a drive, are listed with their
+  numbers (`KeptFloppy`), by which the frontend asks to insert one, write it to its file, save
+  it to a new file, or forget it. The emulator sends the list (`KeptFloppies` event) when it
+  changes;
+- **writes the disk of a drive to its file** on request (`FloppyManager::write()`), whatever
+  its writeback setting, for "Write changes to the file";
 - **converts a disk** to the form of the drive it goes in (`AnyFloppyDisk::convert_for_drive()`):
   bits are decoded into sectors, sectors encoded into bits. Its image file, title,
   write-protect, writes and writeback setting go with it. A disk on which a sector can't be read
@@ -202,8 +210,16 @@ isn't write-protected into a drive that writes, it decides on writeback for an i
 Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy > Writeback (ask,
 always, never), and asks for it with the load (`LoadFloppy`). A saved image joins the recent
 images. The status of a drive gives the image file of its disk (`FloppyStatus::image`), which
-"Save a copy as..." needs. For an image it can't write back, it can offer to save a MOOF copy
-next to the image and load that instead (Floppy > Convert to MOOF).
+"Save a copy as..." needs. "Load recent image" lists the kept disks first, in the menu of a
+drive that writes, each with a submenu to insert it, write its changes to its file (or to a new
+file, for a disk with no file), save a copy, or forget it; "Forget all writes" ends the list. A
+pencil marks a disk with writes that aren't saved: after the title of the disk of a drive, and
+after each recent image whose disk has some, in a drive or kept. The icon before a drive with
+such a disk is the floppy with a pencil (save_as), unless writeback is on. Loading an image of
+which a disk is kept asks whether to insert that disk, or forget it and load the image as it is,
+and for writeback if it is to be asked. A kept disk goes in with writeback as any load decides
+it (`InsertKeptFloppy`). For an image it can't write back, it can offer to save a MOOF copy next
+to the image and load that instead (Floppy > Convert to MOOF).
 
 Once the image file is picked, one function decides what it can of the load
 (`floppy_load_options()`, which holds the rules of write protection and writeback) into a

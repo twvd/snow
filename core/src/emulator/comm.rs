@@ -10,7 +10,7 @@ use crate::cpu_m68k::bus::InspectView;
 use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use crate::cpu_m68k::regs::{Register, RegisterFile};
 use crate::debuggable::DebuggableProperties;
-use crate::devices::floppy_manager::FloppyAccessMode;
+use crate::devices::floppy_manager::{FloppyAccessMode, KeptFloppy};
 use crate::devices::{Bus, DeviceConfig, EthernetLinkType, FunctionStatus, NatConfig};
 use crate::emulator::MouseMode;
 use crate::keymap::KeyEvent;
@@ -54,14 +54,24 @@ pub enum EmulatorCommand {
     /// the floppy drive in a slot. The last argument asks for the disk to be write-protected.
     #[serde(skip)]
     LoadFloppyBytes(String, String, Vec<u8>, bool),
-    /// Saves the disk of the floppy drive in a slot to this file, which becomes its file
-    SaveFloppy(String, String, PathBuf),
-    /// Saves a copy of the disk of the floppy drive in a slot to this file
-    SaveFloppyCopy(String, String, PathBuf),
+    /// Saves the floppy disk with this number to this file, which becomes its file. The disk is
+    /// in a drive, or out of it: kept, or the last ejected disk of a drive.
+    SaveFloppy(u32, PathBuf),
+    /// Saves a copy of the floppy disk with this number to this file. Out of a drive, a disk
+    /// with no file becomes the disk of this file.
+    SaveFloppyCopy(u32, PathBuf),
     /// Puts the disk last ejected from the floppy drive in a slot back in it
     ReinsertFloppy(String, String),
-    /// Saves the disk last ejected from the floppy drive in a slot to this file
-    SaveLastEjectedFloppy(String, String, PathBuf),
+    /// Puts the kept disk with this number in the floppy drive in a slot, with this access mode
+    InsertKeptFloppy(String, String, u32, FloppyAccessMode),
+    /// Writes the kept disk with this number to its image file
+    WriteKeptFloppy(u32),
+    /// Writes the disk of the floppy drive in a slot to its image file
+    WriteFloppy(String, String),
+    /// Drops the kept disk with this number, and its writes
+    ForgetKeptFloppy(u32),
+    /// Drops every kept disk, and its writes
+    ForgetAllKeptFloppies,
     /// Toggle automatic writeback for a floppy drive.
     /// Parameters: bus id, slot id, enabled
     SetFloppyWriteback(String, String, bool),
@@ -227,6 +237,8 @@ pub enum EmulatorEvent {
     /// The guest or the user ejected the disk of the floppy drive in a slot: its title. The
     /// emulator keeps the disk, which the frontend can put back or save.
     FloppyEjected(String, String, String),
+    /// The disks the floppy manager keeps for their writes, when the list changes
+    KeptFloppies(Vec<KeptFloppy>),
     /// The buses of the machine, their slots and the devices in them. Sent when the machine is
     /// made, and again when a device is added, removed or gets another Config. The statuses
     /// received before it are those of the list before it.

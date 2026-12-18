@@ -22,7 +22,7 @@ use crate::widgets::terminal::TerminalWidget;
 use crate::widgets::watchpoints::WatchpointsWidget;
 use crate::workspace::{FramebufferMode, Workspace};
 use snow_core::cpu_m68k::bus::InspectView;
-use snow_core::devices::floppy_manager::FloppyAccessMode;
+use snow_core::devices::floppy_manager::{FloppyAccessMode, KeptFloppy, follow_links};
 use snow_core::devices::{
     DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo, FunctionConfig, FunctionStatus, bus_id,
 };
@@ -84,17 +84,13 @@ fn truncate(s: &str, max_chars: usize) -> &str {
     }
 }
 
-#[derive(Clone)]
 enum FloppyDialogTarget {
-    /// Insert disk into a drive / save an image from a drive to a file, which becomes the file
-    /// of the disk. The drive is named by the ids of its bus and of its slot.
-    Drive(String, String),
-    /// Save a copy of the disk of a drive to a file (invalid on load). The drive is named by
-    /// the ids of its bus and of its slot.
-    DriveCopy(String, String),
-    /// Save the disk last ejected from a drive to a file (invalid on load). The drive is named
-    /// by the ids of its bus and of its slot.
-    LastEjected(String, String),
+    /// Load a disk into the drive named by the ids of its bus and of its slot
+    Load(String, String),
+    /// Save the disk with this number to a file, which becomes the file of the disk
+    SaveAs(u32),
+    /// Save a copy of the disk with this number to a file
+    SaveCopy(u32),
 }
 
 /// In-flight question awaiting an answer from [`ConfirmDialog`]. Each
@@ -113,9 +109,12 @@ enum PendingConfirm {
         moof: PathBuf,
         wp: bool,
     },
-    /// A floppy load waits for the answer to "Enable floppy writeback?".
-    /// Button indices: 0 = load with writeback, 1 = load without.
-    /// 'Remember' enabled.
+    /// A floppy load waits for the answer to its one question:
+    /// - "Enable floppy writeback?" Button indices: 0 = load with writeback, 1 = load without.
+    ///   'Remember' enabled.
+    /// - For an image of which the emulator keeps a disk with changes, "Insert the floppy with its
+    ///   changes?" Button indices: 0 = insert the kept disk, 1 = forget it and load the image,
+    ///   2 = cancel. If writeback isn't decided, the checkbox asks for it.
     LoadFloppy(LoadFloppyParams),
     /// User picked an image whose format has no writer and no MOOF sibling
     /// exists. Offer to save them as a sibling file.
@@ -150,6 +149,20 @@ struct LoadFloppyParams {
     write_protected: bool,
     /// Writeback, if it is decided. None: the user is asked.
     writeback: Option<bool>,
+    kept: KeptDisk,
+}
+
+/// What becomes of the kept disk of the file of a floppy load, which has changes that aren't saved
+#[derive(Clone, Copy)]
+enum KeptDisk {
+    /// The file has none
+    None,
+    /// The user is asked: insert it, or forget it and load the file
+    Ask(u32),
+    /// It goes in, with its changes
+    Insert(u32),
+    /// It is forgotten, and the file loaded
+    Forget(u32),
 }
 
 /// Bytes of the disassembly listing from the PC on
@@ -522,7 +535,7 @@ impl SnowGui {
                 .opening_mode(egui_file_dialog::OpeningMode::LastVisitedDir)
                 .initial_directory(Self::default_dir())
                 .storage(settings.fd_record),
-            floppy_dialog_target: FloppyDialogTarget::Drive(String::new(), String::new()),
+            floppy_dialog_target: FloppyDialogTarget::Load(String::new(), String::new()),
             floppy_dialog_last: None,
             floppy_dialog_last_image: None,
             floppy_dialog_last_type: None,
@@ -2470,6 +2483,20 @@ impl SnowGui {
 
     fn draw_menu_floppies(&mut self, ui: &mut egui::Ui) {
         let drives = self.emu.floppy_slots();
+        // The image files of which a disk has writes that aren't saved: in a drive, or kept. Their
+        // links are followed, as in the recent images.
+        let unsaved: Vec<PathBuf> = drives
+            .iter()
+            .filter(|drive| drive.status.dirty)
+            .filter_map(|drive| drive.status.image.as_deref())
+            .chain(
+                self.emu
+                    .kept_floppies()
+                    .iter()
+                    .filter_map(|kept| kept.path.as_deref()),
+            )
+            .map(follow_links)
+            .collect();
         for (i, drive) in drives.iter().enumerate() {
             let (bus, slot, d) = (drive.bus.as_str(), drive.slot.as_str(), &drive.status);
             // The drives of another bus, such as those of the Apple IIe Card, are apart
@@ -2478,18 +2505,20 @@ impl SnowGui {
             }
             ui.menu_button(
                 format!(
-                    "{} {}: {}",
+                    "{} {}: {}{}",
                     if d.ejected {
                         egui_material_icons::icons::ICON_EJECT
                     } else if d.writeback_enabled {
                         egui_material_icons::icons::ICON_AUTORENEW
-                    } else if !d.ejected && d.dirty {
+                    } else if d.dirty {
                         egui_material_icons::icons::ICON_SAVE_AS
                     } else {
                         egui_material_icons::icons::ICON_SAVE
                     },
                     drive.label,
-                    if d.ejected { "(ejected)" } else { &d.title }
+                    if d.ejected { "(ejected)" } else { &d.title },
+                    // A pencil marks a disk with writes that aren't saved
+                    Self::format_unsaved_mark(!d.ejected && d.dirty),
                 ),
                 |ui| {
                     ui.set_min_width(Self::SUBMENU_WIDTH);
@@ -2511,11 +2540,28 @@ impl SnowGui {
                     }
                     ui.menu_button("Load recent image", |ui| {
                         ui.set_min_width(Self::SUBMENU_WIDTH);
+                        // The disks kept for their writes come first, in a drive that writes
+                        let kept = if drive.info.writable {
+                            self.emu.kept_floppies().to_vec()
+                        } else {
+                            vec![]
+                        };
+                        for kept in &kept {
+                            self.draw_menu_kept_floppy(ui, bus, slot, drive.info.images, kept);
+                        }
+                        if !kept.is_empty() {
+                            ui.separator();
+                        }
                         let recent = self
                             .settings
                             .get_recent_floppy_images_for_display(drive.info.images);
                         for (idx, path, display_name) in &recent {
-                            if ui.button(format!("{}: {}", idx, display_name)).clicked() {
+                            let mark =
+                                Self::format_unsaved_mark(unsaved.contains(&follow_links(path)));
+                            if ui
+                                .button(format!("{}: {}{}", idx, display_name, mark))
+                                .clicked()
+                            {
                                 // A drive that never writes always mounts write-protected
                                 let wp = self.floppy_wp_default || !drive.info.writable;
                                 self.request_load_floppy(
@@ -2531,12 +2577,18 @@ impl SnowGui {
                         if recent.is_empty() {
                             ui.weak("No recent images");
                         }
+                        if !kept.is_empty() {
+                            ui.separator();
+                            if ui.button("Forget all writes").clicked() {
+                                self.emu.forget_all_kept_floppies();
+                            }
+                        }
                     });
                     // The last ejected disk and write-back are the Mac's
                     if mac_images
                         && ui
                             .add_enabled(
-                                d.last_ejected,
+                                d.last_ejected.is_some(),
                                 egui::Button::new("Re-insert last ejected floppy"),
                             )
                             .clicked()
@@ -2568,38 +2620,46 @@ impl SnowGui {
                         if wb != d.writeback_enabled {
                             self.emu.set_floppy_writeback(bus, slot, wb);
                         }
+                        // With writeback off, the writes go to the file when the user asks
+                        if ui
+                            .add_enabled(
+                                d.dirty && d.writeback_supported,
+                                egui::Button::new("Write changes to the file"),
+                            )
+                            .clicked()
+                        {
+                            self.emu.write_floppy(bus, slot);
+                        }
                     }
                     if mac_images {
                         ui.separator();
-                        // The disk then tracks the new file
+                        // The dialog remembers the disk, which may leave the drive meanwhile.
+                        // The disk then tracks the new file.
                         if ui
-                            .add_enabled(!d.ejected, egui::Button::new("Save as..."))
+                            .add_enabled(d.disk.is_some(), egui::Button::new("Save as..."))
                             .clicked()
+                            && let Some(id) = d.disk
                         {
-                            self.floppy_dialog_target =
-                                FloppyDialogTarget::Drive(bus.to_string(), slot.to_string());
-                            self.save_floppy_image();
+                            self.save_floppy_image(FloppyDialogTarget::SaveAs(id));
                         }
                         // The disk keeps its file. A disk with no file has nothing to copy apart
                         // from: "Save as..." gives it one.
                         if ui
                             .add_enabled(d.image.is_some(), egui::Button::new("Save a copy as..."))
                             .clicked()
+                            && let Some(id) = d.disk
                         {
-                            self.floppy_dialog_target =
-                                FloppyDialogTarget::DriveCopy(bus.to_string(), slot.to_string());
-                            self.save_floppy_image();
+                            self.save_floppy_image(FloppyDialogTarget::SaveCopy(id));
                         }
                         if ui
                             .add_enabled(
-                                d.last_ejected,
+                                d.last_ejected.is_some(),
                                 egui::Button::new("Save last ejected image..."),
                             )
                             .clicked()
+                            && let Some(id) = d.last_ejected
                         {
-                            self.floppy_dialog_target =
-                                FloppyDialogTarget::LastEjected(bus.to_string(), slot.to_string());
-                            self.save_floppy_image();
+                            self.save_floppy_image(FloppyDialogTarget::SaveCopy(id));
                         }
                     }
                     ui.separator();
@@ -2921,7 +2981,7 @@ impl SnowGui {
 
     /// Opens the picker of the images a floppy drive takes, to load one into it
     fn pick_floppy_image(&mut self, bus: &str, slot: &str, info: &FloppyInfo) {
-        self.floppy_dialog_target = FloppyDialogTarget::Drive(bus.to_string(), slot.to_string());
+        self.floppy_dialog_target = FloppyDialogTarget::Load(bus.to_string(), slot.to_string());
         self.floppy_dialog_images = info.images;
         self.floppy_dialog_writable = info.writable;
         // A drive that never writes always mounts write-protected
@@ -2930,8 +2990,64 @@ impl SnowGui {
         self.floppy_dialog(info.images).pick_file(native);
     }
 
-    /// Opens the picker of Mac floppy images to save the image of `floppy_dialog_target`
-    fn save_floppy_image(&mut self) {
+    /// The pencil that marks a disk with writes that aren't saved, after its name, if `unsaved`
+    fn format_unsaved_mark(unsaved: bool) -> String {
+        if unsaved {
+            format!(" {}", egui_material_icons::icons::ICON_EDIT)
+        } else {
+            String::new()
+        }
+    }
+
+    /// The submenu of a disk the emulator keeps for its writes, in the menu of a drive
+    fn draw_menu_kept_floppy(
+        &mut self,
+        ui: &mut egui::Ui,
+        bus: &str,
+        slot: &str,
+        images: FloppyImages,
+        kept: &KeptFloppy,
+    ) {
+        let label = format!("{} {}", egui_material_icons::icons::ICON_EDIT, kept.title);
+        ui.menu_button(label, |ui| {
+            ui.set_min_width(Self::SUBMENU_WIDTH);
+            if ui.button("Insert").clicked() {
+                self.insert_kept_floppy(bus, slot, images, kept);
+            }
+            // A disk with no file, such as a blank disk, has no file to write its changes to
+            if kept.path.is_some() {
+                if ui
+                    .add_enabled(
+                        kept.can_write,
+                        egui::Button::new("Write changes to the file"),
+                    )
+                    .on_disabled_hover_text(
+                        "Writeback only supported for MOOF, DiskCopy 4.2, raw and 2IMG files",
+                    )
+                    .clicked()
+                {
+                    self.emu.write_kept_floppy(kept.id);
+                }
+                if ui.button("Save a copy as...").clicked() {
+                    self.save_floppy_image(FloppyDialogTarget::SaveCopy(kept.id));
+                }
+                if ui.button("Forget changes").clicked() {
+                    self.emu.forget_kept_floppy(kept.id);
+                }
+            } else {
+                if ui.button("Write to file...").clicked() {
+                    self.save_floppy_image(FloppyDialogTarget::SaveAs(kept.id));
+                }
+                if ui.button("Forget disk").clicked() {
+                    self.emu.forget_kept_floppy(kept.id);
+                }
+            }
+        });
+    }
+
+    /// Opens the picker of Mac floppy images to save the disk that `target` names
+    fn save_floppy_image(&mut self, target: FloppyDialogTarget) {
+        self.floppy_dialog_target = target;
         self.floppy_dialog_images = FloppyImages::Mac;
         let native = self.settings.native_file_dialogs;
         self.floppy_dialog(FloppyImages::Mac).save_file(native);
@@ -2975,8 +3091,12 @@ impl SnowGui {
         writeback: WritebackRequest,
     ) {
         // The other kinds of images have no MOOF version. With writeback asked for otherwise
-        // than by the settings, the caller picked the file to load.
-        if images != FloppyImages::Mac || writeback != WritebackRequest::Settings {
+        // than by the settings, or with a disk of the file kept for its changes, the caller
+        // picked the file to load.
+        if images != FloppyImages::Mac
+            || writeback != WritebackRequest::Settings
+            || self.emu.find_kept_floppy(path).is_some()
+        {
             self.load_floppy(bus, slot, path, images, wp, writeback);
         } else if let Some(moof) = Self::moof_sibling(path) {
             self.pending_confirm = PendingConfirm::MoofVariant {
@@ -3105,7 +3225,32 @@ impl SnowGui {
         wp: bool,
         writeback: WritebackRequest,
     ) {
-        let params = self.floppy_load_options(bus, slot, path, images, wp, writeback);
+        let kept = match self.emu.find_kept_floppy(path) {
+            Some(kept) => KeptDisk::Ask(kept.id),
+            None => KeptDisk::None,
+        };
+        let params = self.floppy_load_options(bus, slot, path, images, wp, writeback, kept);
+        self.ask_or_apply_floppy_load(params);
+    }
+
+    /// Inserts a kept disk, with its changes, in the drive in a slot, which takes images of the
+    /// kind `images`, with writeback as the settings say
+    fn insert_kept_floppy(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        images: FloppyImages,
+        kept: &KeptFloppy,
+    ) {
+        let Some(path) = &kept.path else {
+            // A disk with no file, such as a blank disk, has no writeback
+            let mode = FloppyAccessMode::NoWriteback;
+            self.emu.insert_kept_floppy(bus, slot, kept.id, mode);
+            return;
+        };
+        let writeback = WritebackRequest::Settings;
+        let kept = KeptDisk::Insert(kept.id);
+        let params = self.floppy_load_options(bus, slot, path, images, false, writeback, kept);
         self.ask_or_apply_floppy_load(params);
     }
 
@@ -3116,6 +3261,7 @@ impl SnowGui {
 
     /// Decides what a floppy load can, before anything is asked: the rules of write protection
     /// and writeback are here
+    #[allow(clippy::too_many_arguments)]
     fn floppy_load_options(
         &self,
         bus: &str,
@@ -3124,6 +3270,7 @@ impl SnowGui {
         images: FloppyImages,
         wp: bool,
         writeback: WritebackRequest,
+        kept: KeptDisk,
     ) -> LoadFloppyParams {
         // No writeback for a write-protected disk, or a format Snow can't write back. A drive
         // that never writes loads its disks write-protected.
@@ -3144,24 +3291,65 @@ impl SnowGui {
             images,
             write_protected: wp,
             writeback,
+            kept,
         }
     }
 
     /// Asks the question a floppy load still needs, if any, else loads
     fn ask_or_apply_floppy_load(&mut self, params: LoadFloppyParams) {
-        if params.writeback.is_some() {
+        if let KeptDisk::Ask(_) = params.kept {
+            self.ask_insert_kept(&params);
+        } else if params.writeback.is_none() {
+            self.confirm_dialog.ask_with_remember(
+                "Enable floppy writeback?",
+                "This image supports writeback (saving changes back to \
+                 its source file as you make them).\n\n\
+                 Enable writeback for this image?",
+                vec!["Enable".into(), "Don't enable".into()],
+                "Remember my choice",
+            );
+        } else {
             self.apply_floppy_load(params);
             return;
         }
-        self.confirm_dialog.ask_with_remember(
-            "Enable floppy writeback?",
-            "This image supports writeback (saving changes back to \
-             its source file as you make them).\n\n\
-             Enable writeback for this image?",
-            vec!["Enable".into(), "Don't enable".into()],
-            "Remember my choice",
-        );
         self.pending_confirm = PendingConfirm::LoadFloppy(params);
+    }
+
+    /// Asks whether to insert the kept disk of a load with its changes, or to forget them and
+    /// load the image, and for writeback if it isn't decided
+    fn ask_insert_kept(&mut self, params: &LoadFloppyParams) {
+        // A disk with changes isn't inserted write-protected
+        let (question, insert) = if params.write_protected {
+            (
+                "A floppy with changes can't be write-protected. Insert the floppy \
+                 writable, with its changes, or load the image write-protected as it is \
+                 and forget them?",
+                "Insert writable, with changes",
+            )
+        } else {
+            (
+                "Insert the floppy with its changes, or load the image as it is and \
+                 forget them?",
+                "Insert with changes",
+            )
+        };
+        let title = "Insert the floppy with its changes?";
+        let body = format!(
+            "Snow keeps changes to this image that aren't saved:\n\n{}\n\n{}",
+            params.path.display(),
+            question
+        );
+        let buttons = vec![
+            insert.into(),
+            "Load image, forget changes".into(),
+            "Cancel".into(),
+        ];
+        if params.writeback.is_none() {
+            self.confirm_dialog
+                .ask_with_remember(title, body, buttons, "Enable writeback");
+        } else {
+            self.confirm_dialog.ask(title, body, buttons);
+        }
     }
 
     /// Loads a floppy as decided: write-protected, or writable with writeback if it is on, after
@@ -3175,8 +3363,11 @@ impl SnowGui {
             images,
             write_protected,
             writeback,
+            kept,
         } = params;
-        let mode = if write_protected {
+        // A disk with changes isn't inserted write-protected
+        let insert = matches!(kept, KeptDisk::Insert(_));
+        let mode = if write_protected && !insert {
             FloppyAccessMode::WriteProtected
         } else if writeback != Some(true) {
             FloppyAccessMode::NoWriteback
@@ -3188,7 +3379,15 @@ impl SnowGui {
         } else {
             FloppyAccessMode::Writeback
         };
-        self.emu.load_floppy(&bus, &slot, &path, mode);
+        match kept {
+            KeptDisk::None => self.emu.load_floppy(&bus, &slot, &path, mode),
+            KeptDisk::Insert(id) => self.emu.insert_kept_floppy(&bus, &slot, id, mode),
+            KeptDisk::Forget(id) => {
+                self.emu.forget_kept_floppy(id);
+                self.emu.load_floppy(&bus, &slot, &path, mode);
+            }
+            KeptDisk::Ask(_) => unreachable!("The question comes first"),
+        }
         self.settings.add_recent_floppy_image(images, &path);
     }
 
@@ -4575,19 +4774,34 @@ impl eframe::App for SnowGui {
                         self.load_mac_floppy(&bus, &slot, &p, wp);
                     }
                 }
-                PendingConfirm::LoadFloppy(mut params) => {
-                    let enable = answer.button == 0;
-                    params.writeback = Some(enable);
-                    self.apply_floppy_load(params);
-                    if answer.remember {
-                        self.settings.writeback_mode = if enable {
-                            PromptChoice::Always
+                PendingConfirm::LoadFloppy(mut params) => match (params.kept, answer.button) {
+                    // "Insert the floppy with its changes?", whose checkbox asks for writeback if
+                    // it isn't decided
+                    (KeptDisk::Ask(id), 0 | 1) => {
+                        params.kept = if answer.button == 0 {
+                            KeptDisk::Insert(id)
                         } else {
-                            PromptChoice::Never
+                            KeptDisk::Forget(id)
                         };
-                        self.settings.save();
+                        params.writeback = params.writeback.or(Some(answer.remember));
+                        self.apply_floppy_load(params);
                     }
-                }
+                    (KeptDisk::Ask(_), _) => {} // Cancel
+                    // "Enable floppy writeback?"
+                    _ => {
+                        let enable = answer.button == 0;
+                        params.writeback = Some(enable);
+                        self.apply_floppy_load(params);
+                        if answer.remember {
+                            self.settings.writeback_mode = if enable {
+                                PromptChoice::Always
+                            } else {
+                                PromptChoice::Never
+                            };
+                            self.settings.save();
+                        }
+                    }
+                },
                 PendingConfirm::OfferMoofConversion {
                     bus,
                     slot,
@@ -4735,7 +4949,7 @@ impl eframe::App for SnowGui {
         if let Some((path, mode, storage)) = picked {
             match mode {
                 DialogMode::PickFile => {
-                    let FloppyDialogTarget::Drive(bus, slot) = &self.floppy_dialog_target else {
+                    let FloppyDialogTarget::Load(bus, slot) = &self.floppy_dialog_target else {
                         unreachable!()
                     };
                     let wp = self.floppy_dialog_wp;
@@ -4745,16 +4959,10 @@ impl eframe::App for SnowGui {
                 }
                 // The emulator picks the format from the extension, or says why it can't
                 DialogMode::SaveFile => {
-                    match self.floppy_dialog_target.clone() {
-                        FloppyDialogTarget::Drive(bus, slot) => {
-                            self.emu.save_floppy(&bus, &slot, &path);
-                        }
-                        FloppyDialogTarget::DriveCopy(bus, slot) => {
-                            self.emu.save_floppy_copy(&bus, &slot, &path);
-                        }
-                        FloppyDialogTarget::LastEjected(bus, slot) => {
-                            self.emu.save_last_ejected_floppy(&bus, &slot, &path);
-                        }
+                    match self.floppy_dialog_target {
+                        FloppyDialogTarget::Load(..) => unreachable!(),
+                        FloppyDialogTarget::SaveAs(id) => self.emu.save_floppy(id, &path),
+                        FloppyDialogTarget::SaveCopy(id) => self.emu.save_floppy_copy(id, &path),
                     }
                     self.settings.add_recent_floppy_image(images, &path);
                 }

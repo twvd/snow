@@ -67,27 +67,48 @@ If your emulated system ejected your floppy and you want to re-insert it
 including any changes that were made, you can click 'Re-insert last ejected floppy'
 in the menu for that drive.
 
-If the floppy had changes that weren't saved, loading its image again inserts
-the floppy with its changes, not the image as it is on disk, and without
-writeback, so the image isn't changed. Snow keeps such a
-floppy in memory until you load its image again, even after you eject other
-floppies. It can't be loaded write-protected while it has changes. The kept
-floppies stay when another machine starts: another ROM, a workspace or a save
-state. A floppy with changes still in a drive is then ejected, and kept too. The
-kept floppies aren't in save states, and are lost when Snow quits.
+If the floppy had changes that weren't saved, Snow keeps it in memory, even
+after you eject other floppies. 'Load recent image' lists the kept floppies
+first, the last ejected one included, marked with
+<span class="material-symbols-rounded">edit</span>. Each has a submenu:
+ * **Insert** puts the floppy, with its changes, in the drive, with writeback as
+   the 'Writeback' setting says.
+ * **Write changes to the file** saves the floppy to its image, when Snow can
+   write images of its format. For a blank floppy, **Write to file...** saves it
+   to a new image.
+ * **Save a copy as...** saves the floppy to a new image, and keeps it.
+ * **Forget changes** drops the floppy and its changes (**Forget disk** for a
+   blank floppy).
+
+'Forget all writes' drops them all. Loading the image of a kept floppy asks
+whether to insert the floppy with its changes, or to forget them and load the
+image as it is. When Snow would ask whether to enable writeback, the same prompt
+has an 'Enable writeback' checkbox. A floppy with changes can't be loaded
+write-protected. The kept floppies stay when another machine starts: another
+ROM, a workspace or a save state. A floppy with changes still in a drive is then
+ejected, and kept too. The kept floppies aren't in save states, and are lost
+when Snow quits.
 
 To forcibly eject a floppy, use the 'Force eject' menu item. This is equivalent
 to using a paperclip to forcibly eject a floppy on real hardware.
 
 ## Writing to floppies
 
-When a floppy is written to, the icon in the menu bar will change:
+The icon before the name of a drive in the menu shows its state:
  * <span class="material-symbols-rounded">save</span> indicates the floppy has
-   not been written to.
+   no changes that aren't saved.
  * <span class="material-symbols-rounded">save_as</span> indicates the floppy
-   was written to since it was mounted.
+   has changes that aren't saved, and writeback is off.
  * <span class="material-symbols-rounded">autorenew</span> indicates
    [automatic writeback](#automatic-writeback) is enabled for the floppy.
+
+A <span class="material-symbols-rounded">edit</span> after the name of the
+floppy indicates it has changes that aren't saved to its image. With writeback
+on, it shows until the changes are written back. In 'Load recent image', it marks
+each image whose floppy has such changes, in a drive or kept.
+
+'Write changes to the file' writes the changes of the floppy to its image, when
+writeback is off.
 
 To save a floppy including any changes, use 'Save as...'. The floppy then uses the
 new image: its later changes, and writeback, go there, and the image it came from

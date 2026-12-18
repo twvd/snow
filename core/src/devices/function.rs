@@ -277,6 +277,8 @@ pub enum FloppyImages {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloppyStatus {
+    /// The number of the disk in the drive, which names it in the requests to save it
+    pub disk: Option<u32>,
     /// The title of the disk in the drive
     pub title: String,
     /// The image file of the disk, None for a disk with no file, such as a blank disk
@@ -289,9 +291,9 @@ pub struct FloppyStatus {
     pub writeback_supported: bool,
     /// Its writes go to that file
     pub writeback_enabled: bool,
-    /// The floppy manager holds the disk last ejected from the drive, which the user can put
-    /// back or save. Filled in by the emulator: a drive says false.
-    pub last_ejected: bool,
+    /// The number of the disk last ejected from the drive, if the floppy manager holds it: the
+    /// user can put it back or save it. Filled in by the emulator: a drive says None.
+    pub last_ejected: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
