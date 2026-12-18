@@ -71,7 +71,8 @@ for the requests of the frontend that concern a floppy drive. It:
   `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
   "Save last ejected image..." saves it. The status of a drive (`FloppyStatus`) says
   whether the manager holds such a disk;
-- **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists, and
+- **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
+  titled "Blank disk" and its number, from 1, so that two blank disks are told apart; and
   the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
 - **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the
   extension of the file picks its format, MOOF with none (`files::create()`,
