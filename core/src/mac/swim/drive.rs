@@ -741,6 +741,7 @@ impl FloppyFunction for FloppyDrive {
             dirty: disk.is_some_and(|disk| disk.dirty),
             writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),
             writeback_enabled: disk.is_some_and(|disk| disk.writeback),
+            last_ejected: false,
         }
     }
 
@@ -1249,10 +1250,10 @@ mod tests {
 
         drv.eject();
         assert_eq!(file_bit(&path), !bit);
-        let (disk, saved) = manager.take_ejected(&mut drv).unwrap();
+        let (title, saved) = manager.take_ejected("SWIM", "1", &mut drv).unwrap();
         saved.unwrap();
+        assert_eq!(title, "disk");
         assert_eq!(file_bit(&path), bit);
-        assert!(!bits(disk).dirty);
         // The ejected disk took its file and its writeback with it
         assert!(!drv.status().writeback_enabled);
         assert!(!drv.status().writeback_supported);
@@ -1269,10 +1270,40 @@ mod tests {
         let other = AnyFloppyDisk::Bits(Box::new(blank("other", false)));
         manager.insert(&mut drv, other).unwrap();
         assert_eq!(drv.status().title, "other");
-        let (disk, saved) = manager.take_ejected(&mut drv).unwrap();
+        let (title, saved) = manager.take_ejected("SWIM", "1", &mut drv).unwrap();
         saved.unwrap();
         assert_eq!(file_bit(&path), bit);
-        assert_eq!(bits(disk).title, "disk");
+        assert_eq!(title, "disk");
+    }
+
+    #[test]
+    fn the_last_ejected_disk_goes_back_with_its_writes() {
+        let dir = TestDir::new("reinsert");
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        drv.disk_insert(blank("blank", false));
+        let bit = flip_bit(&mut drv);
+        assert!(!manager.has_last_ejected("SWIM", "1"));
+        assert!(manager.reinsert("SWIM", "1", &mut drv).is_err());
+
+        drv.eject();
+        manager
+            .take_ejected("SWIM", "1", &mut drv)
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(manager.has_last_ejected("SWIM", "1"));
+        assert!(!manager.has_last_ejected("SWIM", "2"));
+        let path = dir.0.join("saved.moof");
+        manager.save_last_ejected("SWIM", "1", &path).unwrap();
+        assert_eq!(file_bit(&path), bit);
+
+        // The disk itself comes back, once
+        manager.reinsert("SWIM", "1", &mut drv).unwrap();
+        assert_eq!(drv.status().title, "blank");
+        assert!(drv.status().dirty);
+        assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
+        assert!(!manager.has_last_ejected("SWIM", "1"));
     }
 
     #[test]
