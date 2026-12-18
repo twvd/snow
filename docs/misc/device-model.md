@@ -683,6 +683,8 @@ code path and names no device model. What a drive takes and can do beyond loadin
 as which blank disks it takes and whether it ever writes to its image (`writable`), is in the
 `FloppyInfo` of its `ModelInfo`, and what it can't do, it refuses.
 
+How a disk gets from an image file into a drive, and back, is in [floppies.md](floppies.md).
+
 **The emulator calls two methods of `FloppyFunction` by itself**, and not for a command of the
 frontend:
 
