@@ -78,6 +78,8 @@ impl TryFrom<FloppyType> for MoofDiskType {
             FloppyType::Mfm144M => Ok(Self::DSHDMFM144Mb),
             // The MOOF reference has no disk type for it
             FloppyType::Mfm720K => bail!("MOOF has no {} disk type", value),
+            // It has one for it, but Snow can't decode the tracks to load the file again
+            FloppyType::Twiggy => bail!("Snow can't load a {} disk back from a MOOF file", value),
         }
     }
 }

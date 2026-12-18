@@ -759,6 +759,29 @@ mod tests {
     }
 
     #[test]
+    fn a_twiggy_disk_is_saved_but_not_as_moof() {
+        let dir = TestDir::new("twiggy");
+        let (sectors, _) = numbered(FloppyType::Twiggy);
+        let path = dir.0.join("disk.dc42");
+        create(&path)
+            .unwrap()
+            .save(FloppyDataRef::Sectors(&sectors))
+            .unwrap();
+        let (FloppyData::Sectors(saved), _) = load(&path).unwrap() else {
+            panic!("Not sectors");
+        };
+        assert_eq!(saved.floppy_type, FloppyType::Twiggy);
+        assert_eq!(saved.data, sectors.data);
+        // Snow couldn't load the file again
+        let path = dir.0.join("disk.moof");
+        let e = create(&path)
+            .unwrap()
+            .save(FloppyDataRef::Sectors(&sectors));
+        assert!(format!("{:#}", e.unwrap_err()).contains("Twiggy"));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn a_moof_file_with_no_extension_is_a_format_snow_saves() {
         let dir = TestDir::new("noextension");
         let (_, bits) = numbered(FloppyType::Mac800K);

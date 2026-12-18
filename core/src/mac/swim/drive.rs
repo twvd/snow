@@ -781,6 +781,13 @@ impl FloppyFunction for FloppyDrive {
 
     fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)> {
         match disk {
+            AnyFloppyDisk::Bits(disk) if disk.data.get_type() == FloppyType::Twiggy => {
+                let e = anyhow!(
+                    "'{}' is a Twiggy disk: a Mac drive can't take it",
+                    disk.title
+                );
+                Err((AnyFloppyDisk::Bits(disk), e))
+            }
             AnyFloppyDisk::Bits(disk) => {
                 self.disk_insert(*disk);
                 Ok(())
@@ -1348,6 +1355,29 @@ mod tests {
         assert!(status.dirty && !status.writeback_enabled);
         assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
         assert_eq!(file_bit(&path), !bit);
+    }
+
+    #[test]
+    fn a_mac_drive_refuses_a_twiggy_disk() {
+        let data = vec![0x5A; FloppyType::Twiggy.get_logical_size()];
+        let sectors = snow_floppy::FloppySectorData::new(&data, "Disk").unwrap();
+        let bits = sectors.encode().unwrap();
+
+        // A kept disk stays sectors, which can be saved
+        let disk = AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(sectors, None, false)));
+        let Err((AnyFloppyDisk::Sectors(disk), e)) = disk.convert_for_drive(FloppyForm::Bits)
+        else {
+            panic!("Converted");
+        };
+        assert!(e.to_string().contains("Twiggy"));
+        assert_eq!(disk.data.data, data);
+
+        // An image is loaded as bits
+        let mut drv = FloppyDrive::new(DriveType::GCR800K);
+        let disk = AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(bits, None, false)));
+        let (_, e) = FloppyFunction::insert(&mut drv, disk).err().unwrap();
+        assert!(e.to_string().contains("Twiggy"));
+        assert!(drv.disk_mut().is_none());
     }
 
     #[test]

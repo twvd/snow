@@ -3080,6 +3080,7 @@ impl SnowGui {
             FloppyType::Mac800K => "400K/800K",
             FloppyType::Mfm144M => "1.44MB",
             FloppyType::Mfm720K => "720K",
+            FloppyType::Twiggy => "Twiggy",
         }
     }
 

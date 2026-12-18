@@ -99,7 +99,8 @@ for the requests of the frontend that concern a floppy drive. It:
 - **converts a disk** to the form of the drive it goes in (`AnyFloppyDisk::convert_for_drive()`):
   bits are decoded into sectors, sectors encoded into bits. Its image file, title,
   write-protect, writes and writeback setting go with it. A disk on which a sector can't be read
-  stays bits, and a disk of a size the drive doesn't take is refused. A blank disk stays blank;
+  stays bits, and a disk of a size the drive doesn't take is refused, as is a Twiggy disk in a
+  Mac drive. A blank disk stays blank;
 - **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
   unformatted, titled "Blank disk" and its number, from 1, so that two blank disks are told
   apart; and the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
@@ -127,7 +128,8 @@ The `floppy` crate holds what isn't tied to a drive:
 
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
-  (`FloppyType`: 400K, 800K, 720K, 1.44MB), its title and its metadata.
+  (`FloppyType`: 400K, 800K, 720K, 1.44MB, or the Lisa 1's Twiggy), its title and
+  its metadata.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
   (`formatted_type()`, from track 0). A double-density disk is formatted as GCR on one side
   (400K) or both (800K), as the format byte of its sectors says, or as 720K MFM, whatever type
@@ -138,7 +140,8 @@ The `floppy` crate holds what isn't tied to a drive:
   on side 1, as a real one does: the format byte says not to read them. `decode()` checks each
   sector as a drive does, and fails if one can't be read, as on a track of copy protection. A
   disk with no sector at all is a blank one.
-  The decoders are in `macformat.rs` (GCR) and `mfmformat.rs` (MFM).
+  The decoders are in `macformat.rs` (GCR) and `mfmformat.rs` (MFM). There is no decoder for a
+  Twiggy disk, so Snow doesn't save one as MOOF.
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
   order, with the tags of a GCR disk, its type and its title. It holds no bit cells, so what
   only the tracks hold, such as copy protection, isn't there. It knows which tracks are
@@ -146,9 +149,10 @@ The `floppy` crate holds what isn't tied to a drive:
   report an error for a sector of an unformatted track (`is_sector_formatted()`), as a real one
   finds no sector there. Images of the sector formats are always formatted, and a disk with an
   unformatted track can't be saved in them (`check_formatted()`). `encode()` turns it into a
-  `FloppyBitData`: GCR for 400K and 800K disks, MFM (through the optional fluxfox library) for
-  720K and 1.44MB disks. A 720K disk can't be saved as MOOF, whose reference has no 720K disk
-  type.
+  `FloppyBitData`: GCR for 400K, 800K and Twiggy disks, MFM (through the optional fluxfox
+  library) for 720K and 1.44MB disks. A 720K disk can't be saved as MOOF, whose reference has no
+  720K disk type. A Twiggy disk has 46 tracks a side, in zones of 22 down to 15 sectors
+  (`twiggy.rs`), side 0 first.
 - **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
   the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
   parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,

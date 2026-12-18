@@ -25,11 +25,17 @@ enum Dc42Encoding {
     /// 03 = MFM CAV dshd (1440k)
     #[brw(magic = 3u8)]
     MfmCavDsHd,
+    /// $54 = Twiggy, as in the images of the Lisa 1 and the Twiggy Mac in circulation
+    #[brw(magic = 0x54u8)]
+    Twiggy,
 }
 
 #[binrw]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dc42Format {
+    /// $01 = Lisa, as in the Twiggy images in circulation
+    #[brw(magic = 0x01u8)]
+    Lisa,
     /// $02 = Mac 400k
     #[brw(magic = 0x02u8)]
     Mac400K,
@@ -81,6 +87,7 @@ impl Dc42Raw {
             (Dc42Encoding::GcrClvDsDd, Dc42Format::Prodos800K) => Ok(FloppyType::Mac800K),
             (Dc42Encoding::MfmCavDsHd, _) => Ok(FloppyType::Mfm144M),
             (Dc42Encoding::MfmCavDsDd, _) => Ok(FloppyType::Mfm720K),
+            (Dc42Encoding::Twiggy, _) => Ok(FloppyType::Twiggy),
             _ => bail!(
                 "Unknown type, encoding: {:?} format: {:?}",
                 self.encoding,
@@ -112,6 +119,8 @@ impl Dc42Header {
     /// - the format byte of an 800K disk is $22 for an HFS or MFS volume, $24 for a ProDOS
     ///   volume, or else the one the file had ($22 for a new file);
     /// - the format byte of an MFM disk is $22;
+    /// - the encoding byte of a Twiggy disk is $54, and its format byte the one the file had, or
+    ///   $01 for a new file, as in the Twiggy images in circulation;
     /// - the bytes after the tags are those the file had, none for a new file.
     pub fn new(sectors: &FloppySectorData, kept: Option<&Self>) -> Self {
         let encoding = match sectors.floppy_type {
@@ -119,6 +128,7 @@ impl Dc42Header {
             FloppyType::Mac800K => Dc42Encoding::GcrClvDsDd,
             FloppyType::Mfm144M => Dc42Encoding::MfmCavDsHd,
             FloppyType::Mfm720K => Dc42Encoding::MfmCavDsDd,
+            FloppyType::Twiggy => Dc42Encoding::Twiggy,
         };
         // The format byte the file had, for a disk of the same encoding
         let kept_format = kept
@@ -134,6 +144,7 @@ impl Dc42Header {
                 None => kept_format.unwrap_or(Dc42Format::Mac800K),
             },
             FloppyType::Mfm144M | FloppyType::Mfm720K => Dc42Format::Mac800K,
+            FloppyType::Twiggy => kept_format.unwrap_or(Dc42Format::Lisa),
         };
         let name = match kept {
             Some(kept) => kept.name.clone(),
@@ -269,7 +280,7 @@ impl Diskcopy42 {
     ) -> Result<()> {
         let mut tags = sectors.tags.clone();
         let tag_size = match sectors.floppy_type {
-            FloppyType::Mac400K | FloppyType::Mac800K => {
+            FloppyType::Mac400K | FloppyType::Mac800K | FloppyType::Twiggy => {
                 sectors.floppy_type.get_sector_count() * TAG_SIZE
             }
             FloppyType::Mfm144M | FloppyType::Mfm720K => 0,
@@ -388,6 +399,17 @@ mod tests {
         assert_eq!(file[0], 63);
         assert_eq!(file[1], b'?');
         assert_eq!(file[2..64], [0x8E; 62]);
+    }
+
+    #[test]
+    fn a_twiggy_disk_has_its_own_type_bytes() {
+        let data = vec![0; FloppyType::Twiggy.get_logical_size()];
+        let sectors = FloppySectorData::new(&data, "").unwrap();
+        let file = image(&sectors);
+        assert_eq!(type_bytes(&file), [0x54, 0x01]);
+        let (read, _) = Diskcopy42::parse(&file, None).unwrap();
+        assert_eq!(read.floppy_type, FloppyType::Twiggy);
+        assert_eq!(read.tags.len(), 2 * 851 * 12);
     }
 
     #[test]

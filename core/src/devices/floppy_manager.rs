@@ -243,6 +243,16 @@ impl AnyFloppyDisk {
                 Ok(sectors) => Ok(Self::Sectors(Box::new(disk.with_data(sectors)))),
                 Err(e) => Err((Self::Bits(disk), e)),
             },
+            // Its bits can't be decoded again, and only Mac drives take bits
+            (Self::Sectors(disk), FloppyForm::Bits)
+                if disk.data.floppy_type == FloppyType::Twiggy =>
+            {
+                let e = anyhow!(
+                    "'{}' is a Twiggy disk: a Mac drive can't take it",
+                    disk.title
+                );
+                Err((Self::Sectors(disk), e))
+            }
             (Self::Sectors(disk), FloppyForm::Bits) => match disk.data.encode() {
                 Ok(bits) => Ok(Self::Bits(Box::new(disk.with_data(bits)))),
                 Err(e) => Err((Self::Sectors(disk), e)),
