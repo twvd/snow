@@ -1,36 +1,23 @@
 //! Raw, sector-based image format
 
 use super::FloppyImageLoader;
-use crate::FloppyType;
-#[cfg(feature = "fluxfox")]
-use crate::loaders::fluxfox::Fluxfox;
-use crate::{FloppyBitData, macformat::MacFormatEncoder};
+use crate::{FloppyBitData, FloppySectorData};
 
-use anyhow::{Result, bail};
-use strum::IntoEnumIterator;
+use anyhow::{Result, anyhow};
 
 /// Raw image loader
 pub struct RawImage {}
 
+impl RawImage {
+    /// Parses a raw image: the data of its sectors, a disk of the type of its size
+    pub fn parse(data: &[u8], filename: Option<&str>) -> Result<FloppySectorData> {
+        FloppySectorData::new(data, filename.unwrap_or_default())
+            .map_err(|_| anyhow!("Invalid raw image length: {}", data.len()))
+    }
+}
+
 impl FloppyImageLoader for RawImage {
     fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
-        let Some(floppytype) = FloppyType::iter().find(|t| t.get_logical_size() == data.len())
-        else {
-            bail!("Invalid raw image length: {}", data.len())
-        };
-
-        if floppytype == FloppyType::Mfm144M {
-            #[cfg(feature = "fluxfox")]
-            {
-                // Hand-off to Fluxfox
-                Fluxfox::load(data, filename)
-            }
-            #[cfg(not(feature = "fluxfox"))]
-            {
-                bail!("Requires fluxfox feature");
-            }
-        } else {
-            MacFormatEncoder::encode(floppytype, data, None, filename.unwrap_or_default())
-        }
+        Self::parse(data, filename)?.encode()
     }
 }

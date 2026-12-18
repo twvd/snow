@@ -1,6 +1,9 @@
 pub mod flux;
 pub mod loaders;
 mod macformat;
+mod sectors;
+
+pub use sectors::FloppySectorData;
 
 use std::collections::HashMap;
 
