@@ -230,10 +230,10 @@ enum DriveWriteReg {
     UNKNOWN,
 }
 
-/// What the Mac's floppy drives accept and can do
+/// What the Mac's floppy drives accept and can do: here, what an 800K drive does
 const MAC_FLOPPY: FloppyInfo = FloppyInfo {
     images: FloppyImages::Mac,
-    blank_formats: &[FloppyType::Mac800K],
+    blank_formats: &[FloppyType::Mac400K, FloppyType::Mac800K],
     guest_ejects: true,
     rpm_control: false,
     writable: true,
@@ -295,6 +295,8 @@ pub const INFO_400K: ModelInfo = ModelInfo {
         "400K drive",
         BusKind::Swim,
         FunctionInfo::Floppy(FloppyInfo {
+            // One side, one head
+            blank_formats: &[FloppyType::Mac400K],
             rpm_control: true,
             ..MAC_FLOPPY
         }),
@@ -337,7 +339,11 @@ pub const INFO_SUPERDRIVE: ModelInfo = ModelInfo {
         "SuperDrive",
         BusKind::Swim,
         FunctionInfo::Floppy(FloppyInfo {
-            blank_formats: &[FloppyType::Mac800K, FloppyType::Mfm144M],
+            blank_formats: &[
+                FloppyType::Mac400K,
+                FloppyType::Mac800K,
+                FloppyType::Mfm144M,
+            ],
             ..MAC_FLOPPY
         }),
     )
@@ -1170,6 +1176,15 @@ mod tests {
         assert!(!drv.status().writeback_supported);
         // Only the types the drive's model takes
         let e = manager.insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mfm144M);
+        assert!(e.is_err());
+        let FunctionInfo::Floppy(info_400k) = INFO_400K.function else {
+            unreachable!()
+        };
+        manager
+            .insert_blank(&info_400k, &mut drv, FloppyType::Mac400K)
+            .unwrap();
+        assert_eq!(drv.stream.floppy().unwrap().get_type(), FloppyType::Mac400K);
+        let e = manager.insert_blank(&info_400k, &mut drv, FloppyType::Mac800K);
         assert!(e.is_err());
 
         let mut bytes = vec![];

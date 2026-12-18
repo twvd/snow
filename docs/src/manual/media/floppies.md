@@ -48,8 +48,10 @@ side. To mount an image as write-protected, check the 'Mount write-protected' bo
 For writable mounts, see [Automatic writeback](#automatic-writeback) below for
 how and when changes are written to the disk image.
 
-You can also mount an empty (400K/800K only currently) floppy which you can
-format and write to by selecting 'Insert blank 400K/800K floppy'.
+You can also insert an empty floppy, which you can format and write to, with
+'Insert blank floppy'. Its submenu lists the sizes the drive takes: 400K for
+the 400K drive of the Macintosh 128K and 512K, 400K and 800K for the 800K
+drives, and 1.44MB as well for the SuperDrive.
 
 ## Ejecting floppies
 
