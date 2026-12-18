@@ -587,6 +587,8 @@ unsaved writes.
 pub trait FloppyFunction {
     fn status(&self) -> FloppyStatus;
     fn eject(&mut self);
+    // Takes the disk out without the guest, when the machine ends. Ejects it by default.
+    fn take_out(&mut self);
 
     // What only some drives can do, which the FloppyInfo of their ModelInfo says.
     // Refused by default.

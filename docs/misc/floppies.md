@@ -244,14 +244,16 @@ for the 68000 through a shared RAM. Snow simulates the controller at that level
 
 - The Lisa 2's drive takes 400K disks, of 800 sectors. The 800K drive, an option of the
   2/10, takes 400K and 800K disks, and gives the controller the sides of the disk. A format
-  there sets the size of the disk, as on a Mac: two sides make it an 800K one.
+  there sets the size of the disk, as on a Mac: two sides make it an 800K one. The Lisa 1's two
+  Twiggy drives take Twiggy disks only.
 - Each sector has 12 bytes of tags, which the Lisa's file system uses. A raw image has none:
   the drive gives such a disk tags of zeroes.
 - On an unformatted track, a read is error `$17`, a write `$18` and a verify `$15`: the guest then
   offers to format the disk. The controller formats a track or the whole disk, with zeros.
 - Each write sets the disk's `dirty` and `written`. A writeback is due a second after the last
   write, or when the disk leaves the drive.
-- The guest ejects the disk; the manager then keeps it as any ejected disk.
+- The guest ejects the disk; the manager then keeps it as any ejected disk. A Twiggy drive
+  has an eject button: the menu's eject presses it, and the guest then ejects the disk.
 
 ## The frontend
 

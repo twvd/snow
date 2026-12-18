@@ -24,6 +24,11 @@ pub trait FloppyFunction {
     fn status(&self) -> FloppyStatus;
     /// Ejects the disk. Called when the user ejects it from the menu.
     fn eject(&mut self);
+    /// Takes the disk out at once, without the guest. Called when the machine ends, for a disk
+    /// with writes that aren't saved. A drive whose guest ejects the disk must have its own.
+    fn take_out(&mut self) {
+        self.eject();
+    }
     /// Puts a disk in the drive, of the form its `FloppyInfo` gives. A disk already there is
     /// ejected first. Called by the floppy manager. A disk the drive refuses comes back, with
     /// the reason. Refused by default.
