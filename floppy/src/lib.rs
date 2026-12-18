@@ -5,13 +5,14 @@ pub mod loaders;
 mod macformat;
 mod mfmformat;
 mod sectors;
+pub mod twiggy;
 
 pub use bits525::Floppy525BitData;
 pub use sectors::FloppySectorData;
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_big_array::{Array, BigArray};
 use strum::EnumIter;
@@ -37,6 +38,9 @@ pub enum FloppyType {
     Mfm144M,
     /// MFM CAV 3.5", double sided, double density: a PC disk, on the medium of an 800K disk
     Mfm720K,
+    /// Apple FileWare ("Twiggy") 5.25", double sided, of the Lisa 1 and the Twiggy Mac:
+    /// GCR, 46 tracks a side in zones of 22 down to 15 sectors
+    Twiggy,
 }
 
 /// Type of the original track when loaded from the image
@@ -93,6 +97,7 @@ impl FloppyType {
             // As many cells as 1.44MB at half the turn: the SuperDrive spins a 720K disk at
             // 600 rpm, twice as fast (TIL04677)
             Self::Mfm720K => 100000,
+            Self::Twiggy => twiggy::track_bits(track),
         }
     }
 
@@ -110,7 +115,15 @@ impl FloppyType {
     pub fn get_formatted_sides(self) -> usize {
         match self {
             Self::Mac400K => 1,
-            Self::Mac800K | Self::Mfm144M | Self::Mfm720K => 2,
+            Self::Mac800K | Self::Mfm144M | Self::Mfm720K | Self::Twiggy => 2,
+        }
+    }
+
+    /// Gets the amount of tracks on a side for this format
+    pub fn get_track_count(self) -> usize {
+        match self {
+            Self::Twiggy => twiggy::TRACKS,
+            _ => FLOPPY_MAX_TRACKS,
         }
     }
 
@@ -121,6 +134,7 @@ impl FloppyType {
             Self::Mac400K | Self::Mac800K => 12 - track / 16,
             Self::Mfm144M => 18,
             Self::Mfm720K => 9,
+            Self::Twiggy => twiggy::sectors_on_track(track),
         }
     }
 
@@ -131,6 +145,7 @@ impl FloppyType {
             Self::Mac800K => 800 * 1024,
             Self::Mfm144M => 1440 * 1024,
             Self::Mfm720K => 720 * 1024,
+            Self::Twiggy => twiggy::SECTORS * 512,
         }
     }
 }
@@ -145,6 +160,7 @@ impl std::fmt::Display for FloppyType {
                 Self::Mac800K => "Macintosh GCR 800KB",
                 Self::Mfm144M => "MFM 1.44MB",
                 Self::Mfm720K => "MFM 720KB",
+                Self::Twiggy => "Twiggy GCR 851KB",
             }
         )
     }
@@ -355,10 +371,10 @@ impl FloppyBitData {
 
     /// The type the disk is formatted as, from its track 0, which its sectors are decoded as. A
     /// double-density disk is formatted as GCR on one side (400K) or both (800K), or as MFM
-    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, and a disk that
-    /// isn't formatted stays its type.
+    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, a Twiggy disk only
+    /// ever a Twiggy disk, and a disk that isn't formatted stays its type.
     pub fn formatted_type(&self) -> FloppyType {
-        if self.floppy_type == FloppyType::Mfm144M
+        if matches!(self.floppy_type, FloppyType::Mfm144M | FloppyType::Twiggy)
             || self.get_track_type(0, 0) != TrackType::Bitstream
         {
             return self.floppy_type;
@@ -384,6 +400,7 @@ impl FloppyBitData {
             FloppyType::Mfm144M | FloppyType::Mfm720K => {
                 (mfmformat::decode(self, floppy_type)?, vec![])
             }
+            FloppyType::Twiggy => bail!("The tracks of a Twiggy disk can't be decoded"),
         };
         let mut sectors = FloppySectorData::new(&data, &self.title)?;
         sectors.tags = tags;
@@ -434,7 +451,7 @@ impl Floppy for FloppyBitData {
     }
 
     fn get_track_count(&self) -> usize {
-        80
+        self.floppy_type.get_track_count()
     }
 
     fn get_track_bit(&self, side: usize, track: usize, position: usize) -> bool {

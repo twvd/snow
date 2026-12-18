@@ -5,7 +5,7 @@ use crate::loaders::FloppyImageLoader;
 #[cfg(feature = "fluxfox")]
 use crate::loaders::fluxfox::Fluxfox;
 use crate::macformat::MacFormatEncoder;
-use crate::{FLOPPY_MAX_TRACKS, FloppyBitData, FloppyType};
+use crate::{FLOPPY_MAX_TRACKS, FloppyBitData, FloppyType, twiggy};
 
 use std::ops::Range;
 
@@ -27,15 +27,17 @@ pub struct FloppySectorData {
     /// The type of the disk, which says how many sectors it has
     pub floppy_type: FloppyType,
     /// The data of every sector, in logical order: track, then side, then sector. On a Mac
-    /// disk this is also the order of the blocks of a ProDOS disk.
+    /// disk this is also the order of the blocks of a ProDOS disk. On a Twiggy disk, side 0 of
+    /// every track comes before side 1.
     pub data: Vec<u8>,
     /// The 12-byte tags of every sector of a GCR disk, in the same order. Empty for an MFM
     /// disk, or a GCR disk whose image has no tags.
     pub tags: Vec<u8>,
     /// The name of the disk
     pub title: String,
-    /// Which tracks are formatted: side 0 of track 0, then side 1 if the type has two sides,
-    /// then track 1, and so on. The data of an unformatted track is zeros, and means nothing.
+    /// Which tracks are formatted, in the order of their data: side 0 of track 0, then side 1 if
+    /// the type has two sides, then track 1, and so on. On a Twiggy disk, side 0 of every track,
+    /// then side 1. The data of an unformatted track is zeros, and means nothing.
     formatted: Vec<bool>,
 }
 
@@ -51,7 +53,10 @@ impl FloppySectorData {
             data: data.to_vec(),
             tags: vec![],
             title: title.to_owned(),
-            formatted: vec![true; FLOPPY_MAX_TRACKS * floppy_type.get_formatted_sides()],
+            formatted: vec![
+                true;
+                floppy_type.get_track_count() * floppy_type.get_formatted_sides()
+            ],
         })
     }
 
@@ -62,7 +67,10 @@ impl FloppySectorData {
             data: vec![0; floppy_type.get_logical_size()],
             tags: vec![],
             title: title.to_owned(),
-            formatted: vec![false; FLOPPY_MAX_TRACKS * floppy_type.get_formatted_sides()],
+            formatted: vec![
+                false;
+                floppy_type.get_track_count() * floppy_type.get_formatted_sides()
+            ],
         }
     }
 
@@ -79,6 +87,9 @@ impl FloppySectorData {
 
     /// The side and the track of the entry `i` of `formatted`
     fn track_at(&self, i: usize) -> (usize, usize) {
+        if self.floppy_type == FloppyType::Twiggy {
+            return (i / twiggy::TRACKS, i % twiggy::TRACKS);
+        }
         let sides = self.floppy_type.get_formatted_sides();
         (i % sides, i / sides)
     }
@@ -86,8 +97,13 @@ impl FloppySectorData {
     /// The entry of a side of a track in `formatted`, None past the sides or tracks of the type
     fn track_index(&self, side: usize, track: usize) -> Option<usize> {
         let sides = self.floppy_type.get_formatted_sides();
-        let i = track * sides + side;
-        (side < sides && i < self.formatted.len()).then_some(i)
+        if side >= sides || track >= self.floppy_type.get_track_count() {
+            return None;
+        }
+        Some(match self.floppy_type {
+            FloppyType::Twiggy => side * twiggy::TRACKS + track,
+            _ => track * sides + side,
+        })
     }
 
     /// The sectors of a side of a track, counted in logical order from the start of the disk
@@ -174,8 +190,8 @@ impl FloppySectorData {
     }
 
     /// Encodes the sectors into the bit cells of tracks, as a drive formats and writes them:
-    /// GCR for a 400K or 800K disk, MFM for a 1.44MB or 720K disk (which needs the fluxfox
-    /// feature). An unformatted track is empty.
+    /// GCR for a 400K, 800K or Twiggy disk, MFM for a 1.44MB or 720K disk (which needs the
+    /// fluxfox feature). An unformatted track is empty.
     pub fn encode(&self) -> Result<FloppyBitData> {
         let mut bits = self.encode_formatted()?;
         for (i, &formatted) in self.formatted.iter().enumerate() {
@@ -270,17 +286,20 @@ mod tests {
 
     #[test]
     fn a_track_is_formatted_alone() {
-        for (floppy_type, side, first) in
-            [(FloppyType::Mac400K, 0, 192), (FloppyType::Mac800K, 1, 395)]
-        {
+        for (floppy_type, side, first, count) in [
+            (FloppyType::Mac400K, 0, 192, 11),
+            (FloppyType::Mac800K, 1, 395, 11),
+            // 4 tracks of 22 sectors, 7 of 21 and 5 of 20 before it, after side 0
+            (FloppyType::Twiggy, 1, 851 + 335, 20),
+        ] {
             let mut sectors = FloppySectorData::new_blank(floppy_type, "");
-            assert_eq!(sectors.track_sectors(side, 16), Some(first..first + 11));
+            assert_eq!(sectors.track_sectors(side, 16), Some(first..first + count));
             sectors.format_track(side, 16);
             assert!(sectors.is_track_formatted(side, 16));
             assert!(!sectors.is_track_formatted(side, 15));
             assert!(sectors.is_sector_formatted(first));
             assert!(!sectors.is_sector_formatted(first - 1));
-            assert!(!sectors.is_sector_formatted(first + 11));
+            assert!(!sectors.is_sector_formatted(first + count));
         }
         let mut sectors = FloppySectorData::new_blank(FloppyType::Mac400K, "");
         assert!(!sectors.is_track_formatted(1, 0));
