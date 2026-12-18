@@ -238,7 +238,9 @@ for the 68000 through a shared RAM. Snow simulates the controller at that level
 (`core/src/lisa/fdc_sim.rs`), so its drives work on sectors: a drive holds a
 `FloppyDisk<FloppySectorData>`, from the same images as a Mac drive.
 
-- The Lisa 2's drive takes 400K disks, of 800 sectors.
+- The Lisa 2's drive takes 400K disks, of 800 sectors. The 800K drive, an option of the
+  2/10, takes 400K and 800K disks, and gives the controller the sides of the disk. A format
+  there sets the size of the disk, as on a Mac: two sides make it an 800K one.
 - Each sector has 12 bytes of tags, which the Lisa's file system uses. A raw image has none:
   the drive gives such a disk tags of zeroes.
 - On an unformatted track, a read is error `$17`, a write `$18` and a verify `$15`: the guest then
