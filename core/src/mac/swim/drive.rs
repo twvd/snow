@@ -237,7 +237,7 @@ const MAC_FLOPPY: FloppyInfo = FloppyInfo {
     guest_ejects: true,
     rpm_control: false,
     writable: true,
-    form: Some(FloppyForm::Bits),
+    form: FloppyForm::Bits,
 };
 
 /// The drive the Mac model has on its first connector

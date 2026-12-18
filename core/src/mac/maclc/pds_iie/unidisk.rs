@@ -611,7 +611,7 @@ pub const INFO: ModelInfo = ModelInfo {
             guest_ejects: false,
             rpm_control: false,
             writable: true,
-            form: Some(FloppyForm::Sectors),
+            form: FloppyForm::Sectors,
         }),
     )
 };
