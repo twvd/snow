@@ -816,6 +816,17 @@ impl Emulator {
         Ok((emu, displays))
     }
 
+    /// Takes the floppy manager out of the emulator, with the disks it holds. Once the emulator
+    /// quits, the frontend gives them to the next one with `set_floppies()`.
+    pub fn take_floppies(&mut self) -> FloppyManager {
+        std::mem::take(&mut self.floppies)
+    }
+
+    /// Gives the emulator the floppy manager of the one before it, before it runs
+    pub fn set_floppies(&mut self, floppies: FloppyManager) {
+        self.floppies = floppies;
+    }
+
     /// Sets a path to persist the PRAM in. If the file exists, it is loaded. Otherwise, an empty
     /// file is created. The PRAM file is continuously updated.
     pub fn persist_pram(&mut self, pram_path: &Path) {
@@ -1569,22 +1580,25 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::ReinsertFloppy(bus, slot) => {
+                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
+                            floppies.reinsert(&bus, &slot, drive)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
                     EmulatorCommand::SaveFloppy(bus, slot, filename) => {
                         let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
                             floppies.save(drive, &filename)
                         });
-                        if let Err(e) = result {
-                            self.user_error(&format!(
-                                "Cannot save file '{}': {}",
-                                filename.file_name().unwrap_or_default().to_string_lossy(),
-                                e
-                            ));
-                        } else {
-                            self.user_success(&format!(
-                                "Saved floppy image as '{}'",
-                                filename.file_name().unwrap_or_default().to_string_lossy()
-                            ));
-                        }
+                        self.report_floppy_save(result.and_then(|r| r), &filename);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::SaveLastEjectedFloppy(bus, slot, filename) => {
+                        let result = self.floppies.save_last_ejected(&bus, &slot, &filename);
+                        self.report_floppy_save(result, &filename);
                         self.status_update()?;
                     }
                     EmulatorCommand::Run => {

@@ -53,9 +53,17 @@ for the requests of the frontend that concern a floppy drive. It:
 - **writes back** a disk, after each batch of instructions: when its writeback is on, it has
   writes, and its drive's motor stopped (`FloppyFunction::take_activity()`); at once at
   quit;
-- **takes the ejected disks** of the drives (`FloppyFunction::take_ejected()`), writes them back
-  if their writeback is on, and hands their floppy data to the frontend;
+- **takes the ejected disks** of the drives (`FloppyFunction::take_ejected()`), and writes them
+  back if their writeback is on. It keeps the last disk ejected from each drive, moved and not
+  copied, with its image file and its writeback setting, and tells the frontend with the
+  `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
+  "Save last ejected image..." saves it as MOOF. The status of a drive (`FloppyStatus`) says
+  whether the manager holds such a disk;
 - **saves** the disk in a drive to a new MOOF image.
+
+The disks the manager holds outlive the machine. When an emulator quits, the frontend takes its
+manager (`Emulator::take_floppies()`), and gives it to the next emulator (`set_floppies()`): for
+another ROM, a workspace or a save state. They are lost when Snow quits.
 
 A drive whose `FloppyInfo` has no `form` loads its own files, with `FloppyFunction::load()`: the
 manager passes the request on.
@@ -117,9 +125,7 @@ A Mac drive knows nothing of files:
   the disk. Each write it records sets the disk's `dirty`.
 - **Writeback**: only when the disk's `ImageFile` can save, and only when the user turns it on.
   The drive tells the manager when its motor stops.
-- **Eject**: the drive keeps the ejected disk until the manager takes it. The manager hands its
-  floppy data to the frontend in the `FloppyEjected` event. The frontend keeps the last ejected
-  disk of each drive, for "Re-insert last ejected floppy" and "Save last ejected image...".
+- **Eject**: the drive keeps the ejected disk until the manager takes it.
 
 ### The drives of the Apple IIe Card
 

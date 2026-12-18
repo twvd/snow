@@ -691,9 +691,10 @@ How a disk gets from an image file into a drive, and back, is in [floppies.md](f
 **The floppy manager works on every floppy drive by itself**, and not for a command of the frontend.
 After each batch of instructions and at each status update, it writes back the disk of a drive whose
 motor stopped, if the user turned writeback on for that disk. It takes the disks ejected since the
-last time, by the guest or the user, writes each one back at once if its writeback is on, and sends
-their floppy data to the frontend in the `FloppyEjected` event. When the emulator quits, it writes
-the disks back even while they turn. The emulator shows a failed save to the user.
+last time, by the guest or the user, and writes each one back at once if its writeback is on. It
+keeps the last one of each drive, and tells the frontend with the `FloppyEjected` event. When the
+emulator quits, it writes the disks back even while they turn. The emulator shows a failed save to
+the user.
 
 **Status isn't state.** A device owns its state, such as a floppy drive's head position, and
 `status()` only reads it. Save states store the state with serde, the serialization library.

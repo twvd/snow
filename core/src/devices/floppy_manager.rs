@@ -5,8 +5,10 @@
 //! at a time: the drive it is in, or the [`FloppyManager`] while it moves.
 //!
 //! The [`FloppyManager`] does the file work for the drives: it loads image files into disks,
-//! puts disks in drives, and saves their writes to their files.
+//! puts disks in drives, and saves their writes to their files. It keeps the disk last ejected
+//! from each drive.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Error, Result, anyhow, bail};
@@ -84,6 +86,12 @@ pub enum AnyFloppyDisk {
 }
 
 impl AnyFloppyDisk {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Bits(disk) => &disk.title,
+        }
+    }
+
     /// The disk, to look at or change what goes with it
     pub fn as_mut(&mut self) -> FloppyDiskMut<'_> {
         match self {
@@ -214,7 +222,10 @@ impl FloppyAccessMode {
 /// Does the file work for the floppy drives: loads image files into disks, puts disks in
 /// drives, and writes their writes back to their files
 #[derive(Default)]
-pub struct FloppyManager {}
+pub struct FloppyManager {
+    /// The disk last ejected from each drive, by the ids of its bus and of its slot
+    last_ejected: HashMap<(String, String), AnyFloppyDisk>,
+}
 
 impl FloppyManager {
     /// Puts the disk of the image file `path` in a drive, with the access `mode`. A refused
@@ -279,13 +290,16 @@ impl FloppyManager {
         Self::write_back_disk(&mut disk)
     }
 
-    /// Takes the disk the guest or the user ejected from a drive since the last call. Its
-    /// writes go to its image file first, if its writeback is on. A failed save is in the
-    /// result: the disk is given all the same.
+    /// Takes the disk the guest or the user ejected from the drive in a slot since the last
+    /// call, and keeps it as the drive's last ejected disk. Its writes go to its image file
+    /// first, if its writeback is on. Gives the title of the disk, and the result of the save:
+    /// the disk is kept all the same.
     pub fn take_ejected(
         &mut self,
+        bus: &str,
+        slot: &str,
         drive: &mut dyn FloppyFunction,
-    ) -> Option<(AnyFloppyDisk, Result<()>)> {
+    ) -> Option<(String, Result<()>)> {
         let mut disk = drive.take_ejected()?;
         let mut disk_mut = disk.as_mut();
         let saved = if disk_mut.writeback() && disk_mut.dirty() {
@@ -293,7 +307,43 @@ impl FloppyManager {
         } else {
             Ok(())
         };
-        Some((disk, saved))
+        let title = disk.title().to_owned();
+        self.last_ejected
+            .insert((bus.to_owned(), slot.to_owned()), disk);
+        Some((title, saved))
+    }
+
+    /// The manager holds a disk ejected from the drive in a slot
+    pub fn has_last_ejected(&self, bus: &str, slot: &str) -> bool {
+        self.last_ejected
+            .contains_key(&(bus.to_owned(), slot.to_owned()))
+    }
+
+    /// Puts the disk last ejected from the drive in a slot back in it
+    pub fn reinsert(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        drive: &mut dyn FloppyFunction,
+    ) -> Result<()> {
+        let key = (bus.to_owned(), slot.to_owned());
+        let disk = self
+            .last_ejected
+            .remove(&key)
+            .context("No disk was ejected from this drive")?;
+        drive.insert(disk).map_err(|(disk, e)| {
+            self.last_ejected.insert(key, disk);
+            e
+        })
+    }
+
+    /// Saves the disk last ejected from the drive in a slot to a new MOOF image file, `path`
+    pub fn save_last_ejected(&mut self, bus: &str, slot: &str, path: &Path) -> Result<()> {
+        let disk = self
+            .last_ejected
+            .get_mut(&(bus.to_owned(), slot.to_owned()))
+            .context("No disk was ejected from this drive")?;
+        Moof::save_file(disk.as_mut().bit_data(), &path.to_string_lossy())
     }
 
     fn write_back_disk(disk: &mut FloppyDiskMut) -> Result<()> {

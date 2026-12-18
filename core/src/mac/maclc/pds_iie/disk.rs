@@ -526,6 +526,7 @@ impl FloppyFunction for Drive5 {
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
+            last_ejected: false,
         }
     }
 

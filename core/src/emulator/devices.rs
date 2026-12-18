@@ -15,7 +15,7 @@ use super::comm::EmulatorEvent;
 use crate::debuggable::{DebuggableProperties, DebuggableProperty};
 #[cfg(feature = "printer")]
 use crate::devices::PrinterConfig;
-use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyAccessMode, FloppyManager};
+use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
 use crate::devices::{
     Bus, BusKind, BusOps, CdromConfig, Device, DeviceConfig, DeviceModel, DisplayHandle,
     EthernetFunction, FloppyFunction, FloppyInfo, FunctionConfig, FunctionInfo, FunctionMut,
@@ -296,10 +296,13 @@ impl Emulator {
             .iter()
             .flat_map(|bus| bus.slots.iter().map(move |slot| (bus, slot)));
         for (index, (bus, slot)) in slots.enumerate() {
-            let status = match self.device_function(&bus.id, &slot.id) {
+            let mut status = match self.device_function(&bus.id, &slot.id) {
                 Ok(function) => Some(function.status()),
                 Err(_) => None,
             };
+            if let Some(FunctionStatus::Floppy(floppy)) = &mut status {
+                floppy.last_ejected = self.floppies.has_last_ejected(&bus.id, &slot.id);
+            }
             if self.device_statuses[index] != status {
                 self.device_statuses[index] = status.clone();
                 self.event_sender.send(EmulatorEvent::DeviceStatus(
@@ -409,6 +412,15 @@ impl Emulator {
         }
     }
 
+    /// Tells the user how the save of a floppy disk to the image file `path` went
+    pub(super) fn report_floppy_save(&self, result: Result<()>, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match result {
+            Err(e) => self.user_error(&format!("Cannot save file '{}': {}", name, e)),
+            Ok(()) => self.user_success(&format!("Saved floppy image as '{}'", name)),
+        }
+    }
+
     /// Writes the disk of a floppy drive back to the file it came from, if a save is due or
     /// `force` is set, and reports a failed save to the user
     pub(super) fn floppy_write_back(&mut self, bus: &str, slot: &str, force: bool) {
@@ -420,16 +432,16 @@ impl Emulator {
     }
 
     /// Writes back the disks of the floppy drives whose save is due; with `force`, every disk
-    /// with unsaved writes and writeback on. Then hands the frontend each disk that was ejected
-    /// since the last call, written back first if its writeback is on. Called after each batch
-    /// of instructions, at each status update and, with `force`, at quit.
+    /// with unsaved writes and writeback on. Then takes each disk that was ejected since the
+    /// last call, written back first if its writeback is on, and tells the frontend. Called
+    /// after each batch of instructions, at each status update and, with `force`, at quit.
     pub(super) fn update_floppies(&mut self, force: bool) -> Result<()> {
         let buses = self.buses.clone();
         for (bus, slot) in floppy_slots(&buses) {
             self.floppy_write_back(&bus.id, &slot.id, force);
-            let Ok(Some((disk, saved))) =
+            let Ok(Some((title, saved))) =
                 self.with_floppy(&bus.id, &slot.id, |floppies, _, drive| {
-                    floppies.take_ejected(drive)
+                    floppies.take_ejected(&bus.id, &slot.id, drive)
                 })
             else {
                 continue;
@@ -437,11 +449,10 @@ impl Emulator {
             if let Err(e) = saved {
                 self.user_error(&format!("{}: {:#}", self.slot_label(&bus.id, &slot.id), e));
             }
-            let AnyFloppyDisk::Bits(disk) = disk;
             self.event_sender.send(EmulatorEvent::FloppyEjected(
                 bus.id.clone(),
                 slot.id.clone(),
-                Box::new(disk.data),
+                title,
             ))?;
         }
         Ok(())
@@ -1594,7 +1605,7 @@ mod tests {
     #[test]
     fn a_floppy_is_loaded_and_ejected_by_slot() {
         use snow_floppy::loaders::{FloppyImageSaver, Moof};
-        use snow_floppy::{Floppy, FloppyBitData, FloppyType};
+        use snow_floppy::{FloppyBitData, FloppyType};
 
         let dir = TestDir::new("floppy");
         let path = dir.0.join("disk.moof");
@@ -1619,8 +1630,8 @@ mod tests {
         emu.status_update().unwrap();
         let mut ejected = vec![];
         for event in emu.event_recv.try_iter() {
-            if let EmulatorEvent::FloppyEjected(bus, slot, image) = event {
-                ejected.push((bus, slot, image.get_title().to_string()));
+            if let EmulatorEvent::FloppyEjected(bus, slot, title) = event {
+                ejected.push((bus, slot, title));
             }
         }
         assert_eq!(

@@ -333,6 +333,7 @@ pub struct FloppyStatus {
     pub dirty: bool,                     // The disk has writes that aren't saved to a file
     pub writeback_supported: bool,       // The disk can be written back to the file it came from
     pub writeback_enabled: bool,         // Its writes go to that file
+    pub last_ejected: bool,              // The manager holds the disk last ejected from the drive
 }
 
 pub struct HardDiskStatus {

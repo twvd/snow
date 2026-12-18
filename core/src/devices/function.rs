@@ -293,6 +293,9 @@ pub struct FloppyStatus {
     pub writeback_supported: bool,
     /// Its writes go to that file
     pub writeback_enabled: bool,
+    /// The floppy manager holds the disk last ejected from the drive, which the user can put
+    /// back or save. Filled in by the emulator: a drive says false.
+    pub last_ejected: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

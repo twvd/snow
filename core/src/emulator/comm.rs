@@ -54,6 +54,10 @@ pub enum EmulatorCommand {
     InsertFloppyImage(String, String, Box<FloppyBitData>, bool),
     /// Saves the disk of the floppy drive in a slot to this file
     SaveFloppy(String, String, PathBuf),
+    /// Puts the disk last ejected from the floppy drive in a slot back in it
+    ReinsertFloppy(String, String),
+    /// Saves the disk last ejected from the floppy drive in a slot to this file
+    SaveLastEjectedFloppy(String, String, PathBuf),
     /// Toggle automatic writeback for a floppy drive.
     /// Parameters: bus id, slot id, enabled
     SetFloppyWriteback(String, String, bool),
@@ -216,8 +220,9 @@ pub struct MemoryNotifierRange {
 pub enum EmulatorEvent {
     Status(Box<EmulatorStatus>),
     UserMessage(UserMessageType, String),
-    /// The guest or the user ejected the disk of the floppy drive in a slot: its image
-    FloppyEjected(String, String, Box<FloppyBitData>),
+    /// The guest or the user ejected the disk of the floppy drive in a slot: its title. The
+    /// emulator keeps the disk, which the frontend can put back or save.
+    FloppyEjected(String, String, String),
     /// The buses of the machine, their slots and the devices in them. Sent when the machine is
     /// made, and again when a device is added, removed or gets another Config. The statuses
     /// received before it are those of the list before it.

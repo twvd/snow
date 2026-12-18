@@ -19,7 +19,7 @@ use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::debuggable::DebuggableProperties;
 #[cfg(feature = "printer")]
 use snow_core::devices::PrinterConfig;
-use snow_core::devices::floppy_manager::FloppyAccessMode;
+use snow_core::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
 use snow_core::devices::{
     Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo,
     FloppyStatus, FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
@@ -42,8 +42,7 @@ use snow_core::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
 use snow_core::tickable::{Tickable, Ticks};
 use snow_core::types::LatchingEvent;
 use snow_floppy::loaders::FloppyImageLoader;
-use snow_floppy::{Floppy, FloppyBitData, FloppyType};
-use std::cell::RefCell;
+use snow_floppy::{FloppyBitData, FloppyType};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -189,7 +188,10 @@ pub const NOTIFIER_WATCHPOINTS: u32 = 2;
 #[derive(Default)]
 pub struct EmulatorState {
     last_rom: Vec<u8>,
-    emuthread: Option<JoinHandle<()>>,
+    /// The thread gives back the floppy manager when it ends
+    emuthread: Option<JoinHandle<FloppyManager>>,
+    /// The floppy manager of the last machine, with the disks it holds, for the next machine
+    floppies: FloppyManager,
     cmdsender: Option<EmulatorCommandSender>,
     eventrecv: Option<EmulatorEventReceiver>,
     status: Option<EmulatorStatus>,
@@ -200,9 +202,6 @@ pub struct EmulatorState {
     disasm_address: Address,
     disasm_code: DisassemblyListing,
     messages: VecDeque<(UserMessageType, String)>,
-    /// The image of the last disk ejected from each floppy drive, by the ids of its bus and of
-    /// its slot
-    pub last_images: RefCell<HashMap<(String, String), Box<FloppyBitData>>>,
     /// Memory notifiers as the emulator has them, or will when there is one
     memory_notifiers: HashMap<u32, MemoryNotifierRange>,
     /// Received memory notifications: id, address, contents
@@ -430,6 +429,7 @@ impl EmulatorState {
         }
 
         self.eventrecv = Some(emulator.create_event_recv());
+        emulator.set_floppies(std::mem::take(&mut self.floppies));
 
         // Spin up emulator thread
         let emuthread = thread::spawn(move || {
@@ -440,6 +440,7 @@ impl EmulatorState {
                     Err(e) => panic!("Emulator error: {}", e),
                 }
             }
+            emulator.take_floppies()
         });
 
         for (&id, &range) in &self.memory_notifiers {
@@ -470,7 +471,7 @@ impl EmulatorState {
                 .unwrap()
                 .send(EmulatorCommand::Quit)
                 .unwrap();
-            emu_thread.join().unwrap();
+            self.floppies = emu_thread.join().unwrap();
             self.cmdsender = None;
             self.eventrecv = None;
             self.status = None;
@@ -593,16 +594,11 @@ impl EmulatorState {
                 EmulatorEvent::Status(s) => {
                     self.status = Some(*s);
                 }
-                EmulatorEvent::FloppyEjected(bus, slot, img) => {
+                EmulatorEvent::FloppyEjected(bus, slot, title) => {
                     self.messages.push_back((
                         UserMessageType::Notice,
-                        format!(
-                            "{} ejected ({})",
-                            self.slot_label(&bus, &slot),
-                            img.get_title()
-                        ),
+                        format!("{} ejected ({})", self.slot_label(&bus, &slot), title),
                     ));
-                    self.last_images.borrow_mut().insert((bus, slot), img);
                 }
                 EmulatorEvent::Buses(buses) => {
                     // The statuses that follow are those of the new list
@@ -936,27 +932,31 @@ impl EmulatorState {
         false
     }
 
-    /// Reloads last ejected floppy
+    /// Puts the disk last ejected from a floppy drive back in it
     pub fn reload_floppy(&self, bus: &str, slot: &str) {
         let Some(ref sender) = self.cmdsender else {
             return;
         };
-        let key = (bus.to_string(), slot.to_string());
-        let Some(image) = self.last_images.borrow_mut().remove(&key) else {
-            return;
-        };
-
         sender
-            .send(EmulatorCommand::InsertFloppyImage(
-                key.0, key.1, image, false,
+            .send(EmulatorCommand::ReinsertFloppy(
+                bus.to_string(),
+                slot.to_string(),
             ))
             .unwrap();
     }
 
-    /// The image of the last disk ejected from a floppy drive
-    pub fn last_image(&self, bus: &str, slot: &str) -> Option<Box<FloppyBitData>> {
-        let key = (bus.to_string(), slot.to_string());
-        self.last_images.borrow().get(&key).cloned()
+    /// Saves the disk last ejected from a floppy drive to the specified path
+    pub fn save_last_ejected_floppy(&self, bus: &str, slot: &str, path: &Path) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+        sender
+            .send(EmulatorCommand::SaveLastEjectedFloppy(
+                bus.to_string(),
+                slot.to_string(),
+                path.to_path_buf(),
+            ))
+            .unwrap();
     }
 
     /// Inserts a blank floppy

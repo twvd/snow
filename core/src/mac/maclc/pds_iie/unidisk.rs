@@ -669,6 +669,7 @@ impl FloppyFunction for UniDisk {
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
+            last_ejected: false,
         }
     }
 

@@ -88,8 +88,9 @@ enum FloppyDialogTarget {
     /// Insert disk into a drive / save an image from a drive to a file. The drive is named
     /// by the ids of its bus and of its slot.
     Drive(String, String),
-    /// Save this image to a file (invalid on load)
-    Image(Box<FloppyBitData>),
+    /// Save the disk last ejected from a drive to a file (invalid on load). The drive is named
+    /// by the ids of its bus and of its slot.
+    LastEjected(String, String),
 }
 
 /// In-flight question awaiting an answer from [`ConfirmDialog`]. Each
@@ -2467,7 +2468,6 @@ impl SnowGui {
         let drives = self.emu.floppy_slots();
         for (i, drive) in drives.iter().enumerate() {
             let (bus, slot, d) = (drive.bus.as_str(), drive.slot.as_str(), &drive.status);
-            let last_image = self.emu.last_image(bus, slot);
             // The drives of another bus, such as those of the Apple IIe Card, are apart
             if i > 0 && drives[i - 1].bus != drive.bus {
                 ui.separator();
@@ -2542,7 +2542,7 @@ impl SnowGui {
                     if mac_images
                         && ui
                             .add_enabled(
-                                last_image.is_some(),
+                                d.last_ejected,
                                 egui::Button::new("Re-insert last ejected floppy"),
                             )
                             .clicked()
@@ -2583,13 +2583,13 @@ impl SnowGui {
                         }
                         if ui
                             .add_enabled(
-                                last_image.is_some(),
+                                d.last_ejected,
                                 egui::Button::new("Save last ejected image..."),
                             )
                             .clicked()
-                            && let Some(img) = last_image
                         {
-                            self.floppy_dialog_target = FloppyDialogTarget::Image(img);
+                            self.floppy_dialog_target =
+                                FloppyDialogTarget::LastEjected(bus.to_string(), slot.to_string());
                             self.save_floppy_image();
                         }
                     }
@@ -4733,13 +4733,8 @@ impl eframe::App for SnowGui {
                             FloppyDialogTarget::Drive(bus, slot) => {
                                 self.emu.save_floppy(bus, slot, &path);
                             }
-                            FloppyDialogTarget::Image(img) => {
-                                if let Err(e) = snow_floppy::loaders::Moof::save_file(
-                                    img,
-                                    &path.to_string_lossy(),
-                                ) {
-                                    self.show_error(&format!("Failed to save image: {}", e));
-                                }
+                            FloppyDialogTarget::LastEjected(bus, slot) => {
+                                self.emu.save_last_ejected_floppy(bus, slot, &path);
                             }
                         }
                     }
