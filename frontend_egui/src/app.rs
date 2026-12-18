@@ -3170,6 +3170,7 @@ impl SnowGui {
             FloppyType::Mfm144M => "1.44MB",
             FloppyType::Mfm720K => "720K",
             FloppyType::Twiggy => "Twiggy",
+            FloppyType::Mfm288M => "2.88MB",
         }
     }
 

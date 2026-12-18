@@ -128,7 +128,7 @@ The `floppy` crate holds what isn't tied to a drive:
 
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
-  (`FloppyType`: 400K, 800K, 720K, 1.44MB, or the Lisa 1's Twiggy), its title and
+  (`FloppyType`: 400K, 800K, 720K, 1.44MB, 2.88MB, or the Lisa 1's Twiggy), its title and
   its metadata.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
   (`formatted_type()`, from track 0). A double-density disk is formatted as GCR on one side
@@ -150,9 +150,10 @@ The `floppy` crate holds what isn't tied to a drive:
   finds no sector there. Images of the sector formats are always formatted, and a disk with an
   unformatted track can't be saved in them (`check_formatted()`). `encode()` turns it into a
   `FloppyBitData`: GCR for 400K, 800K and Twiggy disks, MFM (through the optional fluxfox
-  library) for 720K and 1.44MB disks. A 720K disk can't be saved as MOOF, whose reference has no
-  720K disk type. A Twiggy disk has 46 tracks a side, in zones of 22 down to 15 sectors
-  (`twiggy.rs`), side 0 first.
+  library) for 720K, 1.44MB and 2.88MB disks. A 720K or 2.88MB disk can't be saved as MOOF, whose
+  reference has no disk type for them, and a 2.88MB disk can't be saved as DiskCopy 4.2, which has
+  no encoding for it. A Mac drive refuses a 2.88MB disk: not even a SuperDrive reads one. A
+  Twiggy disk has 46 tracks a side, in zones of 22 down to 15 sectors (`twiggy.rs`), side 0 first.
 - **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
   the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
   parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,

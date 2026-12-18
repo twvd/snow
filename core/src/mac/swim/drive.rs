@@ -788,6 +788,14 @@ impl FloppyFunction for FloppyDrive {
                 );
                 Err((AnyFloppyDisk::Bits(disk), e))
             }
+            // Not even a SuperDrive reads one
+            AnyFloppyDisk::Bits(disk) if disk.data.get_type() == FloppyType::Mfm288M => {
+                let e = anyhow!(
+                    "'{}' is a 2.88MB disk: a Mac drive can't read it",
+                    disk.title
+                );
+                Err((AnyFloppyDisk::Bits(disk), e))
+            }
             AnyFloppyDisk::Bits(disk) => {
                 self.disk_insert(*disk);
                 Ok(())
@@ -2320,5 +2328,42 @@ mod tests {
 
         let mut drv = drive(0, DriveType::GCR800K);
         assert!(drv.set_rpm_adjustment(10).is_err());
+    }
+
+    #[test]
+    fn a_2_88mb_disk_is_refused_and_stays_kept() {
+        let dir = TestDir::new("ed");
+        let path = dir.0.join("ed.img");
+        std::fs::write(&path, vec![0x5A; FloppyType::Mfm288M.get_logical_size()]).unwrap();
+        let mut manager = FloppyManager::default();
+        for info in [&INFO_400K, &INFO_800K, &INFO_SUPERDRIVE] {
+            let FunctionInfo::Floppy(info) = &info.function else {
+                unreachable!()
+            };
+            let mut drv = drive(0, DriveType::SuperDrive);
+            let e = manager.load(info, &mut drv, &path, FloppyAccessMode::Writeback, &[]);
+            assert!(e.unwrap_err().to_string().contains("2.88MB"));
+            assert!(drv.status().ejected);
+        }
+
+        // A disk another machine wrote to, as sectors
+        let data = vec![0xA5; FloppyType::Mfm288M.get_logical_size()];
+        let sectors = snow_floppy::FloppySectorData::new(&data, "ED").unwrap();
+        let mut disk = FloppyDisk::sectors(sectors, None, false);
+        disk.dirty = true;
+        let id = disk.id;
+        manager.restore_kept_disks(vec![AnyFloppyDisk::Sectors(Box::new(disk))]);
+        let mut drv = drive(0, DriveType::SuperDrive);
+        let mode = FloppyAccessMode::NoWriteback;
+        assert!(
+            manager
+                .insert_kept_disk(&MAC_FLOPPY, &mut drv, id, mode, &[])
+                .is_err()
+        );
+        assert_eq!(manager.kept().len(), 1);
+        // It can still be saved, with all its sectors
+        let saved = dir.0.join("saved.img");
+        manager.save_kept(id, &saved, false, &[]).unwrap();
+        assert!(std::fs::read(&saved).unwrap() == data);
     }
 }

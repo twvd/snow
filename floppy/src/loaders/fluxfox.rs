@@ -37,6 +37,7 @@ impl FloppyImageLoader for Fluxfox {
         let floppytype = match (t0info.encoding, image.heads()) {
             (TrackDataEncoding::Mfm, _) => match TrackDensity::from(t0info.data_rate) {
                 TrackDensity::Double => FloppyType::Mfm720K,
+                TrackDensity::Extended => FloppyType::Mfm288M,
                 _ => FloppyType::Mfm144M,
             },
             (TrackDataEncoding::Gcr, 1) => FloppyType::Mac400K,

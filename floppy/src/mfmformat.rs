@@ -1,6 +1,7 @@
-//! Reads the sectors back from an MFM bitstream of a 720K or 1.44MB disk, in the IBM format: on
-//! each track, 9 (720K) or 18 (1.44MB) sectors of 512 bytes, each an ID field (C, H, R, N) and a
-//! data field, both behind three A1 sync marks with a missing clock bit and checked by a CRC.
+//! Reads the sectors back from an MFM bitstream of a 720K, 1.44MB or 2.88MB disk, in the IBM
+//! format: on each track, 9 (720K), 18 (1.44MB) or 36 (2.88MB) sectors of 512 bytes, each an ID
+//! field (C, H, R, N) and a data field, both behind three A1 sync marks with a missing clock bit
+//! and checked by a CRC.
 
 use anyhow::{Result, bail};
 
@@ -165,7 +166,11 @@ mod tests {
     #[test]
     fn sectors_read_back_as_written() {
         let mut rng = rand::rng();
-        for format in [FloppyType::Mfm144M, FloppyType::Mfm720K] {
+        for format in [
+            FloppyType::Mfm144M,
+            FloppyType::Mfm720K,
+            FloppyType::Mfm288M,
+        ] {
             let data: Vec<u8> = (0..format.get_logical_size())
                 .map(|_| rand::Rng::random(&mut rng))
                 .collect();
