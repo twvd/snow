@@ -211,7 +211,7 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
   takes a disk from a .dsk, .do, .po, 2IMG or WOZ image. It never writes: its disks are
   write-protected.
 
-The disk of neither is in save states: the user inserts it again after loading a state.
+The 5.25" disk isn't in save states: the user inserts it again after loading a state.
 
 ## The frontend
 
@@ -242,8 +242,12 @@ is loaded without questions, with writeback only if the setting is always.
 
 ## Save states
 
-A Mac drive is in a save state with its disk: every track of its floppy data, its title, and
-whether it is write-protected and has unsaved writes. The disk's image and its writeback
-setting are not: after a restore, the disk is the same, but writeback is off
-and nothing ties it to its image. So a restored state never writes to an image. The disks the
-floppy manager keeps aren't in save states either.
+A Mac drive and a UniDisk 3.5 are in a save state with their disks: the floppy data, the
+title, and whether the disk is write-protected and has unsaved writes. The image file isn't: the
+state may be loaded on another machine, or after the file has changed. So a restored disk has no
+file, as a blank disk, and no writeback: a restored state never writes to an image the user
+didn't name. "Save as..." gives the disk a new file. A DiskCopy 4.2 or 2IMG file is then written
+with a new header.
+
+The floppy manager numbers the next blank disk past the blank disks of the restored drives.
+The disks it keeps, and the disk last ejected from each drive, aren't in save states.

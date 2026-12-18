@@ -1628,6 +1628,20 @@ mod tests {
     }
 
     #[test]
+    fn blank_disks_are_numbered_past_those_of_a_restored_state() {
+        let mut manager = FloppyManager::default();
+        manager.count_restored_blank("Blank disk 3");
+        manager.count_restored_blank("Blank disk 2");
+        manager.count_restored_blank("Blank disk x");
+        manager.count_restored_blank("disk");
+        let mut drv = drive(0, DriveType::GCR800K);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+        assert_eq!(drv.status().title, "Blank disk 4");
+    }
+
+    #[test]
     fn the_manager_makes_blank_and_built_in_disks() {
         let mut manager = FloppyManager::default();
         let mut drv = drive(0, DriveType::GCR800K);
@@ -1763,6 +1777,43 @@ mod tests {
         }
         let e = manager.save_as(&mut drv, &dir.0.join("saved.woz"), &[]);
         assert!(e.unwrap_err().to_string().contains(".moof, .dc42"));
+    }
+
+    #[cfg(feature = "savestates")]
+    #[test]
+    fn a_restored_disk_has_its_writes_but_no_image_file() {
+        let dir = TestDir::new("state");
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data = vec![0; 819200];
+        let sectors = snow_floppy::FloppySectorData::new(&data, "Disk").unwrap();
+        drv.disk_insert(FloppyDisk::bits(sectors.encode().unwrap(), None, false));
+        manager
+            .save_as(&mut drv, &dir.0.join("state.dc42"), &[])
+            .unwrap();
+        drv.disk_mut().unwrap().set_writeback(true).unwrap();
+        let Some(FloppyDiskMut::Bits(disk)) = drv.disk_mut() else {
+            panic!("The drive has a disk of bits");
+        };
+        disk.dirty = true;
+
+        let bytes = postcard::to_allocvec(&drv).unwrap();
+        let mut restored: FloppyDrive = postcard::from_bytes(&bytes).unwrap();
+        let status = restored.status();
+        assert!(status.dirty);
+        assert!(status.image.is_none());
+        assert!(!status.writeback_supported);
+        assert!(!status.writeback_enabled);
+
+        // Saved to a new file, it is the disk of that file
+        let path = dir.0.join("new.dc42");
+        manager.save_as(&mut restored, &path, &[]).unwrap();
+        assert!(restored.status().writeback_supported);
+        let (saved, _) = snow_floppy::files::load(&path).unwrap();
+        let snow_floppy::files::FloppyData::Sectors(saved) = saved else {
+            panic!("Not sectors");
+        };
+        assert_eq!(saved.data, data);
     }
 
     #[test]
