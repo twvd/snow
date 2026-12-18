@@ -216,7 +216,7 @@ pub enum FloppyImages {
 | Field | What the Devices menu does with it | Where the drives differ |
 | --- | --- | --- |
 | `images` | Sets which files the file dialog offers, and the list of recent images: one per kind of file | The Mac's drives accept Mac floppy images. The 5.25" drive of an Apple IIe Card accepts `dsk`, `do`, `po`, `2mg` and `woz` files. |
-| `blank_formats` | Lists the sizes in the "Insert blank floppy" submenu | A Mac drive takes one blank disk for 400K and 800K, which the guest formats on one side or both. A SuperDrive also takes 1.44MB ones. |
+| `blank_formats` | Lists the sizes in the "Insert blank floppy" submenu | A Mac drive takes one blank disk for 400K and 800K, and for 720K in a SuperDrive: the guest formats it as any of them. A SuperDrive also takes a 1.44MB one. |
 | `guest_ejects` | Shows "Force eject" when the guest ejects the disks, "Eject" when the user does | The Mac's drives eject on the guest's order. The Apple IIe Card's drives are ejected by hand. |
 | `rpm_control` | Shows the speed adjustment | Only the 400K drive and the 800K (PWM) drive have it. |
 | `writable` | Offers "Mount write-protected" as a choice, in the menu and in the file dialog; a drive that never writes always mounts so | The 5.25" drive of an Apple IIe Card never writes to its image. |
