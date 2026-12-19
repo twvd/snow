@@ -604,16 +604,9 @@ struct Iwm {
     status: u8,
     /// The handshake register (bit 7 = ready, bit 6 = underrun).
     handshake: u8,
-    /// The self-synced byte framing.
+    /// The bits read since the last complete byte.  The zeros before the
+    /// first 1 leave it at 0, so a byte is complete when bit 7 is set.
     shift: u8,
-    /// The bits shifted into `shift` since the last byte.
-    bits: u8,
-    /// The sync-mode data visibility in cells: 3 is stored when a
-    /// byte completes and decremented in the same call and on each
-    /// following cell, so the byte is visible for about two cells
-    /// (~7 CPU cycles) — enough for the boot ROM's 7-cycle poll and
-    /// gone before its 12-cycle re-read.
-    hold: u8,
     /// The pending write byte (a Q6+Q7 write with the motor on), for
     /// the async write shifter.
     write_pending: Option<u8>,
@@ -636,8 +629,6 @@ impl Default for Iwm {
             // MAME starts the handshake at $BF (ready + no underrun).
             handshake: 0xBF,
             shift: 0,
-            bits: 0,
-            hold: 0,
             write_pending: None,
             write_cells: 0,
             write_shift: None,
@@ -662,29 +653,15 @@ impl Iwm {
     /// the write shifter finished sending in this cell, if any.
     fn cell(&mut self, bit: bool) -> Option<u8> {
         self.shift = (self.shift << 1) | bit as u8;
-        self.bits += 1;
-        if self.bits == 8 {
-            if self.shift & 0x80 != 0 {
-                self.data = self.shift;
-                if self.mode & 0x02 == 0 {
-                    // The sync mode: the byte is visible for about
-                    // two cells (3 minus the same-call decrement
-                    // below).
-                    self.hold = 3;
-                }
-                self.shift = 0;
-                self.bits = 0;
-            } else {
-                // The window's top bit is still 0: not a nibble start.
-                // Keep the last 7 bits and shift on.
-                self.bits = 7;
-            }
-        }
-        if self.hold > 0 {
-            self.hold -= 1;
-            if self.hold == 0 {
-                self.data = 0;
-            }
+        if self.shift & 0x80 != 0 {
+            self.data = self.shift;
+            self.shift = 0;
+        } else if self.mode & 0x02 == 0 && (self.shift >= 2 || self.data & 0x80 == 0) {
+            // In the sync mode the register shows the bits as they come in.
+            // A complete byte stays until two bits of the next one are
+            // there (measured on a real card): long enough for the boot
+            // ROM's 7-cycle poll, and gone before its 12-cycle re-read.
+            self.data = self.shift;
         }
 
         // The async write shifter (MAME `sync()` MODE_WRITE): it runs
@@ -1354,14 +1331,14 @@ pub(super) mod tests {
             disk.iwm_access(0xC0EC, false, 0, true);
             disk.iwm_access(0xC0EE, false, 0, true);
             let v = disk.iwm_read(true);
-            if v != 0 {
+            if v & 0x80 != 0 {
                 match runs.last_mut() {
                     Some((b, n)) if *b == v => *n += 1,
                     _ => runs.push((v, 1)),
                 }
             }
         }
-        // Zero reads are skipped, so repeated nibbles merge into one
+        // Incomplete bytes are skipped, so repeated nibbles merge into one
         // run; the sector-0 address field is the run sequence: prologue, the
         // 4-and-4 volume FE, the track and position fields (four AA
         // nibbles — hence a 4x-long run), the checksum and epilogue.
@@ -1386,6 +1363,30 @@ pub(super) mod tests {
             values.windows(3).skip(pos).any(|w| w == want2),
             "the data prologue never appeared"
         );
+    }
+
+    /// The data register of the sync mode, after each bit
+    #[test]
+    fn the_data_register_shows_the_bits_as_they_come() {
+        let mut iwm = Iwm::default();
+        let mut read = |bits: &str| -> Vec<u8> {
+            bits.bytes()
+                .map(|bit| {
+                    iwm.cell(bit == b'1');
+                    iwm.data
+                })
+                .collect()
+        };
+        assert_eq!(
+            read("11010101"),
+            [0x01, 0x03, 0x06, 0x0D, 0x1A, 0x35, 0x6A, 0xD5]
+        );
+        assert_eq!(
+            read("10101010"),
+            [0xD5, 0x02, 0x05, 0x0A, 0x15, 0x2A, 0x55, 0xAA]
+        );
+        // The zeros of a self-sync byte before the next byte
+        assert_eq!(read("00101")[..4], [0xAA, 0xAA, 0xAA, 0x02]);
     }
 
     /// The write shifter runs with no drive connected: the SmartPort
