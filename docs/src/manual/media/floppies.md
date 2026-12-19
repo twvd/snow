@@ -47,8 +47,10 @@ In the image browser you can view the metadata for the selected image on the rig
 side. To mount an image as write-protected, check the 'Mount write-protected' box.
 
 An image can be in only one drive at a time: otherwise, what one drive writes,
-the other wouldn't see. For the same reason, 'Save as...' refuses the image of
-the floppy in another drive.
+the other wouldn't see. For the same reason, Snow doesn't save a floppy to the
+image of a floppy in a drive. Loading the image of the floppy in a drive again
+writes its changes first, with writeback on; a floppy with changes that aren't
+saved stays in the drive.
 For writable mounts, see [Automatic writeback](#automatic-writeback) below for
 how and when changes are written to the disk image.
 
@@ -84,10 +86,11 @@ first, the last ejected one included, marked with
 whether to insert the floppy with its changes, or to forget them and load the
 image as it is. When Snow would ask whether to enable writeback, the same prompt
 has an 'Enable writeback' checkbox. A floppy with changes can't be loaded
-write-protected. The kept floppies stay when another machine starts: another
-ROM, a workspace or a save state. A floppy with changes still in a drive is then
-ejected, and kept too. The kept floppies aren't in save states, and are lost
-when Snow quits.
+write-protected. Saving another floppy to the image of a kept floppy leaves the
+kept floppy with no image, and its changes: you can save it to another. The kept
+floppies stay when another machine starts: another ROM, a workspace or a save
+state. A floppy with changes still in a drive is then ejected, and kept too. The
+kept floppies aren't in save states, and are lost when Snow quits.
 
 To forcibly eject a floppy, use the 'Force eject' menu item. This is equivalent
 to using a paperclip to forcibly eject a floppy on real hardware.

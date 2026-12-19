@@ -1598,7 +1598,7 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::ReinsertFloppy(bus, slot) => {
-                        let in_use = self.list_floppies_in_use(&bus, &slot);
+                        let in_use = self.list_floppies_in_use(Some((&bus, &slot)));
                         let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
                             floppies.reinsert(info, &bus, &slot, drive, &in_use)
                         });
@@ -1618,7 +1618,7 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::InsertKeptFloppy(bus, slot, id, mode) => {
-                        let in_use = self.list_floppies_in_use(&bus, &slot);
+                        let in_use = self.list_floppies_in_use(Some((&bus, &slot)));
                         let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
                             floppies.insert_kept_disk(info, drive, id, mode, &in_use)
                         });
@@ -1628,7 +1628,8 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::WriteKeptFloppy(id) => {
-                        if let Err(e) = self.floppies.write_kept(id) {
+                        let in_use = self.list_floppies_in_use(None);
+                        if let Err(e) = self.floppies.write_kept(id, &in_use) {
                             self.user_error(&format!("Cannot write the floppy: {:#}", e));
                         }
                         self.status_update()?;

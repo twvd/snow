@@ -1181,7 +1181,7 @@ mod tests {
         assert_eq!(manager.kept().len(), 1);
 
         // Its writes to its file: no longer kept
-        manager.write_kept(kept[0].id).unwrap();
+        manager.write_kept(kept[0].id, &[]).unwrap();
         assert_eq!(file_bit(&path), bit);
         assert!(manager.kept().is_empty());
 
@@ -1193,12 +1193,12 @@ mod tests {
         eject(&mut manager, &mut drv);
         let id = manager.kept()[0].id;
         manager
-            .save_kept(id, &dir.0.join("blank.moof"), false)
+            .save_kept(id, &dir.0.join("blank.moof"), false, &[])
             .unwrap();
         assert!(manager.kept().is_empty());
 
         manager.forget_all_kept();
-        assert!(manager.write_kept(id).is_err());
+        assert!(manager.write_kept(id, &[]).is_err());
     }
 
     #[test]
@@ -1231,12 +1231,12 @@ mod tests {
         // A copy leaves it kept, with its file
         let id = manager.kept()[0].id;
         manager
-            .save_kept(id, &dir.0.join("copy.moof"), true)
+            .save_kept(id, &dir.0.join("copy.moof"), true, &[])
             .unwrap();
         assert_eq!(manager.kept()[0].path.as_deref(), Some(path.as_path()));
 
         // Written to its file, it stays the last ejected disk of its drive
-        manager.write_kept(id).unwrap();
+        manager.write_kept(id, &[]).unwrap();
         assert_eq!(file_bit(&path), bit);
         assert!(manager.kept().is_empty());
         assert!(manager.find_last_ejected("SWIM", "2").is_some());
@@ -1382,27 +1382,14 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_back_in_another_drive_isnt_reinserted() {
+    fn a_load_drops_the_last_ejected_disk_of_its_file() {
         let dir = TestDir::new("backagain");
         let path = dir.moof();
-        let mut manager = FloppyManager::default();
-        let mut one = drive(0, DriveType::GCR800K);
+        let (mut manager, mut one) = loaded(&path, false);
         let mut two = drive(1, DriveType::GCR800K);
-        manager
-            .load(
-                &MAC_FLOPPY,
-                &mut one,
-                &path,
-                FloppyAccessMode::NoWriteback,
-                &[],
-            )
-            .unwrap();
-        one.eject();
-        manager
-            .take_ejected("SWIM", "1", &mut one)
-            .unwrap()
-            .1
-            .unwrap();
+        one.disk_mut().unwrap().set_writeback(true).unwrap();
+        flip_bit(&mut one);
+        eject(&mut manager, &mut one);
         manager
             .load(
                 &MAC_FLOPPY,
@@ -1413,11 +1400,88 @@ mod tests {
             )
             .unwrap();
 
+        // Its writes are in the file: it would bring back an old copy of the disk of two
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
         let e = manager.reinsert(&MAC_FLOPPY, "SWIM", "1", &mut one, &in_use(&mut two));
         assert!(e.is_err());
         assert!(one.status().ejected);
-        // The disk is still the drive's last ejected disk
-        assert!(manager.find_last_ejected("SWIM", "1").is_some());
+    }
+
+    #[test]
+    fn a_reload_writes_the_disk_back_first() {
+        let dir = TestDir::new("reload");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        drv.disk_mut().unwrap().set_writeback(true).unwrap();
+        let bit = flip_bit(&mut drv);
+        manager
+            .load(
+                &MAC_FLOPPY,
+                &mut drv,
+                &path,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(file_bit(&path), bit);
+        assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
+        // The disk it replaced isn't kept: the file holds all of it
+        assert!(manager.take_ejected("SWIM", "1", &mut drv).is_none());
+        assert!(manager.find_last_ejected("SWIM", "1").is_none());
+
+        // With writes that aren't saved, the disk stays as it was: the writeback asked for with
+        // the load isn't for it
+        flip_bit(&mut drv);
+        let e = manager.load(
+            &MAC_FLOPPY,
+            &mut drv,
+            &path,
+            FloppyAccessMode::Writeback,
+            &[],
+        );
+        assert_eq!(
+            e.unwrap_err().to_string(),
+            "'disk' is in the drive, with writes that aren't saved"
+        );
+        assert!(drv.status().dirty);
+        assert!(!drv.status().writeback_enabled);
+        assert_eq!(file_bit(&path), bit);
+    }
+
+    #[test]
+    fn a_save_over_a_kept_disk_takes_its_file() {
+        let dir = TestDir::new("saveover");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        flip_bit(&mut drv);
+        eject(&mut manager, &mut drv);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut drv, FloppyType::Mac800K)
+            .unwrap();
+
+        // Not written while its file is in a drive
+        let drives = [path.clone()];
+        let id = manager.kept()[0].id;
+        let e = manager.write_kept(id, &drives).unwrap_err();
+        assert_eq!(e.to_string(), "This image is already in a drive");
+
+        // It keeps its writes, with no file
+        manager.save_as(&mut drv, &path, &[]).unwrap();
+        let kept = manager.kept();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "disk");
+        assert_eq!(kept[0].path, None);
+    }
+
+    #[test]
+    fn a_copy_of_a_disk_isnt_saved_to_its_own_file() {
+        let dir = TestDir::new("copyself");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        let bit = flip_bit(&mut drv);
+        let e = manager.save_copy(&mut drv, &path, &[]).unwrap_err();
+        assert_eq!(e.to_string(), "This is the image of the disk");
+        assert_eq!(file_bit(&path), !bit);
     }
 
     #[test]
@@ -1704,7 +1768,7 @@ mod tests {
 
         // A copy leaves the disk as it was
         let copy = dir.0.join("copy.moof");
-        manager.save_copy(&mut drv, &copy).unwrap();
+        manager.save_copy(&mut drv, &copy, &[]).unwrap();
         assert_eq!(file_bit(&copy), bit);
         let status = drv.status();
         assert!(status.dirty);
@@ -1925,7 +1989,7 @@ mod tests {
         assert!(manager.find_last_ejected("SWIM", "2").is_none());
         let path = dir.0.join("saved.moof");
         let id = manager.find_last_ejected("SWIM", "1").unwrap();
-        manager.save_kept(id, &path, true).unwrap();
+        manager.save_kept(id, &path, true, &[]).unwrap();
         assert_eq!(file_bit(&path), bit);
 
         // The disk itself comes back, once, as the disk of the file it was saved to

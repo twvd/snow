@@ -350,7 +350,7 @@ impl Emulator {
         path: &Path,
         mode: FloppyAccessMode,
     ) -> Result<()> {
-        let in_use = self.list_floppies_in_use(bus, slot);
+        let in_use = self.list_floppies_in_use(Some((bus, slot)));
         self.with_floppy(bus, slot, |floppies, info, drive| {
             floppies.load(info, drive, path, mode, &in_use)
         })?
@@ -394,12 +394,13 @@ impl Emulator {
         result
     }
 
-    /// Lists the image files of the disks in the floppy drives, but for the drive in a slot
-    pub(super) fn list_floppies_in_use(&mut self, bus: &str, slot: &str) -> Vec<PathBuf> {
+    /// Lists the image files of the disks in the floppy drives, but for the drive in the bus and
+    /// slot `except`, if any
+    pub(super) fn list_floppies_in_use(&mut self, except: Option<(&str, &str)>) -> Vec<PathBuf> {
         let buses = self.buses.clone();
         let mut in_use = vec![];
         for (other_bus, other_slot) in floppy_slots(&buses) {
-            if other_bus.id == bus && other_slot.id == slot {
+            if except == Some((other_bus.id.as_str(), other_slot.id.as_str())) {
                 continue;
             }
             let Ok((_, drive)) = self.get_floppy_with_info(&other_bus.id, &other_slot.id) else {
@@ -446,16 +447,17 @@ impl Emulator {
             if floppy.disk_mut().is_none_or(|disk| disk.id() != id) {
                 continue;
             }
-            let in_use = self.list_floppies_in_use(&bus.id, &slot.id);
+            let in_use = self.list_floppies_in_use(Some((&bus.id, &slot.id)));
             return self.with_floppy(&bus.id, &slot.id, |floppies, _, drive| {
                 if copy {
-                    floppies.save_copy(drive, path)
+                    floppies.save_copy(drive, path, &in_use)
                 } else {
                     floppies.save_as(drive, path, &in_use)
                 }
             })?;
         }
-        self.floppies.save_kept(id, path, copy)
+        let in_use = self.list_floppies_in_use(None);
+        self.floppies.save_kept(id, path, copy, &in_use)
     }
 
     /// Tells the user how the save of a floppy disk to the image file `path` went
