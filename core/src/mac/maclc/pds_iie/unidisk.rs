@@ -732,7 +732,7 @@ mod tests {
 
         fn tick(&mut self, cycles: u64) {
             for _ in 0..cycles {
-                self.disk.tick(1, self.motor);
+                self.disk.tick(7, self.motor);
             }
             self.cycles += cycles;
         }
@@ -1168,9 +1168,8 @@ mod tests {
         assert!(iie.ack());
     }
 
-    /// Every access of a few SmartPort calls returns what it did, at the same cycle, as
-    /// before the UniDisk exchanged whole bytes with the controller: the sum was recorded
-    /// then.
+    /// The length of a few SmartPort calls in cycles, and a sum of what every access
+    /// returned at which cycle: a change of either shows a change of the timing.
     #[test]
     fn a_smartport_exchange_cycle_for_cycle() {
         let mut iie = Iie::new(1, true);
@@ -1192,7 +1191,7 @@ mod tests {
             .unwrap();
         assert_eq!(back, block);
 
-        assert_eq!((iie.cycles, iie.sum), (69120, 3_710_185_258_641_107_088));
+        assert_eq!((iie.cycles, iie.sum), (69126, 12_992_628_861_886_005_136));
     }
 
     #[test]

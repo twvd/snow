@@ -346,23 +346,24 @@ pub struct Drive5 {
     connector: usize,
 }
 
-/// The IWM bit-cell clock per 65C02 cycle in 16.16 fixed point: one
-/// bit cell every 4 CPU cycles, so a byte takes 32 cycles as on the Apple
-/// II.  The slow-mode IWM cell is 28 FCLK, 4 cycles of a 7 FCLK CPU;
-/// the card is assumed to keep that ratio [INF].  The slot 5 SmartPort
-/// send depends on it: it writes most packet bytes without polling
-/// the handshake, 32 cycles apart.  In fast mode (÷8) the disk spins
-/// twice as fast in real time.
-const CELL_ADVANCE: Ticks = 0x4000;
+/// The IWM's clock, in Hz: half the 14.318 MHz of the card's crystal (measured
+/// on a real card)
+const IWM_HZ: Ticks = 14_318_180 / 2;
 
-/// The 65C02 cycles of a bit cell on the SmartPort bus.
-const CELL_CYCLES: Ticks = 0x10000 / CELL_ADVANCE;
+/// The IWM clocks of a bit of a standard disk: 4 cycles of the 65C02 at normal
+/// speed, so a byte takes 32 cycles as on the Apple II.  The slot 5 SmartPort
+/// send depends on it: it writes most packet bytes without polling the
+/// handshake, 32 cycles apart.
+const STANDARD_BIT_CLOCKS: Ticks = 28;
 
-/// The motor-off delay in 65C02 cycles: the IWM timer (mode bit 2
-/// clear) runs 2^23 FCLK periods (MAME `iwm.cpp`), about 1.2 s, which
-/// at 7 FCLK per CPU cycle is 2^23 / 7 cycles.  Loaders rely on it:
-/// Lode Runner's switches the motor off and keeps reading the disk.
-const MOTOR_OFF_DELAY: u32 = (1 << 23) / 7;
+/// The fractions of a clock that the bit clock counts in, for disks whose bits
+/// come at another rate
+const BIT_CLOCK_FRACTION: Ticks = STANDARD_BIT_TIMING as Ticks;
+
+/// The motor-off delay (mode bit 2 clear), in IWM clocks: about 1.2 s (MAME
+/// `iwm.cpp`).  Loaders rely on it: Lode Runner's switches the motor off and
+/// keeps reading the disk.
+const MOTOR_OFF_DELAY: Ticks = 1 << 23;
 
 impl Drive5 {
     pub fn new() -> Self {
@@ -645,6 +646,18 @@ impl Default for Iwm {
 }
 
 impl Iwm {
+    /// The length of a bit in clocks: mode bit 4 is for an IWM clocked at
+    /// 8 MHz, and bit 3 selects bits of half the length (measured on a real
+    /// card).
+    fn bit_clocks(&self) -> Ticks {
+        let clocks = if self.mode & 0x10 != 0 { 32 } else { 28 };
+        if self.mode & 0x08 != 0 {
+            clocks / 2
+        } else {
+            clocks
+        }
+    }
+
     /// One bit cell: `bit` is the read data line.  Returns the byte
     /// the write shifter finished sending in this cell, if any.
     fn cell(&mut self, bit: bool) -> Option<u8> {
@@ -685,11 +698,8 @@ impl Iwm {
         // never clears bit 7 there).
         let mut sent = None;
         if self.rw == Rw::Write && self.mode & 0x02 != 0 && self.handshake & 0x40 != 0 {
-            // Mode bit 3 (fast) halves the cell: a byte is 4 of our
-            // 4-cycle cells.
-            let cells = if self.mode & 0x08 != 0 { 4 } else { 8 };
             self.write_cells += 1;
-            if self.write_cells >= cells {
+            if self.write_cells >= 8 {
                 self.write_cells = 0;
                 sent = self.write_shift.take();
                 if self.mode & 0x01 != 0 && self.write_pending.is_some() {
@@ -735,8 +745,8 @@ impl Iwm {
                 // clear.
                 self.rw = Rw::Write;
                 self.handshake |= 0x40;
-                // The first byte loads on the next cell (MAME: 7 FCLK
-                // after the start), then one byte per byte time.
+                // The first byte loads at the end of the first cell, then
+                // one byte per byte time.
                 self.write_cells = 7;
                 self.write_shift = None;
             }
@@ -838,9 +848,10 @@ pub struct DiskII {
     pub selected: bool,
     /// The phase latch (4 bits), shared by both drives.
     phase: u8,
-    /// Cycles the drive keeps spinning after the motor switch is off.
-    spin_down: u32,
-    /// The bit-cell clock accumulator (16.16).
+    /// IWM clocks for which the drive keeps spinning after the motor switch
+    /// is off.
+    spin_down: Ticks,
+    /// The time since the last bit cell, in `BIT_CLOCK_FRACTION`ths of a clock
     acc: Ticks,
     /// The IWM controller.
     iwm: Iwm,
@@ -857,7 +868,7 @@ impl DiskII {
 
     /// Puts a device at a place on the chain.
     fn put(&mut self, place: usize, mut device: Box<dyn SwimBusDevice>) {
-        device.connected(place, super::NORMAL_HZ as Ticks);
+        device.connected(place, IWM_HZ);
         self.devices[place] = Some(device);
         self.chain_changed();
     }
@@ -903,12 +914,13 @@ impl DiskII {
         }
     }
 
-    /// The bus tick: run the IWM's bit cells while it is enabled.
+    /// Gives the controller `clocks` clocks of the IWM: runs its bit cells
+    /// while it is enabled.
     /// The selected drive's spindle turns with them.  The cells run
     /// with no drive too: the SmartPort send waits on the write
     /// shifter's ready and underrun flags with no time limit, even
     /// when nothing is connected (docs/misc/apple-iie-card.md, section 11.2).
-    pub fn tick(&mut self, cycles: Ticks, motor: bool) {
+    pub fn tick(&mut self, clocks: Ticks, motor: bool) {
         if motor {
             // Mode bit 2 set: the motor stops immediately.
             self.spin_down = if self.iwm.mode & 0x04 == 0 {
@@ -917,15 +929,18 @@ impl DiskII {
                 0
             };
         } else {
-            self.spin_down = self.spin_down.saturating_sub(cycles as u32);
+            self.spin_down = self.spin_down.saturating_sub(clocks);
         }
         if !self.active(motor) {
             return;
         }
-        self.acc += cycles * self.cell_advance();
-        let n = self.acc >> 16;
-        self.acc &= 0xFFFF;
-        for _ in 0..n {
+        self.acc += clocks * BIT_CLOCK_FRACTION;
+        loop {
+            let cell = self.cell_length();
+            if self.acc < cell {
+                break;
+            }
+            self.acc -= cell;
             self.cell();
         }
     }
@@ -935,24 +950,19 @@ impl DiskII {
         self.smart.is_some() && bus_enabled(self.phase)
     }
 
-    /// The bit-cell clock per 65C02 cycle: a 5.25" disk delivers its bits
-    /// at its own rate (a WOZ image's optimal bit timing), the UniDisk at
-    /// the IWM's.
-    fn cell_advance(&mut self) -> Ticks {
-        if self.smart_bus() {
-            return CELL_ADVANCE;
+    /// The length of a bit cell in `BIT_CLOCK_FRACTION`ths of an IWM clock: a
+    /// 5.25" disk that is read delivers its bits at its own rate (a WOZ image's
+    /// optimal bit timing), all others come at the IWM's.
+    fn cell_length(&mut self) -> Ticks {
+        let iwm = self.iwm.bit_clocks() * BIT_CLOCK_FRACTION;
+        if self.smart_bus() || self.iwm.rw == Rw::Write {
+            return iwm;
         }
         let drive = self.drives[self.selected as usize];
-        let bit_timing = self
-            .drive_at(drive)
+        self.drive_at(drive)
             .and_then(|drive| drive.stream())
-            .and_then(|stream| stream.bit_timing_525());
-        match bit_timing {
-            Some(bit_timing) => {
-                CELL_ADVANCE * Ticks::from(STANDARD_BIT_TIMING) / Ticks::from(bit_timing)
-            }
-            None => CELL_ADVANCE,
-        }
+            .and_then(|stream| stream.bit_timing_525())
+            .map_or(iwm, |t| STANDARD_BIT_CLOCKS * Ticks::from(t))
     }
 
     /// One bit cell: the read data line goes to the IWM, and a byte
@@ -984,7 +994,7 @@ impl DiskII {
     /// sent its last.
     fn smart_bit(&mut self) -> bool {
         if self.rx_bits == 0 {
-            self.smart_byte(CELL_CYCLES);
+            self.smart_byte(self.iwm.bit_clocks());
         }
         if self.rx_bits == 0 {
             return false;
@@ -993,17 +1003,17 @@ impl DiskII {
         self.rx_byte <<= 1;
         self.rx_bits -= 1;
         if self.rx_bits == 0 {
-            self.smart_byte(8 * CELL_CYCLES);
+            self.smart_byte(8 * self.iwm.bit_clocks());
         }
         bit
     }
 
-    /// Asks the device on the SmartPort bus for its next byte, `cycles`
+    /// Asks the device on the SmartPort bus for its next byte, `clocks`
     /// after it was last asked.
-    fn smart_byte(&mut self, cycles: Ticks) {
+    fn smart_byte(&mut self, clocks: Ticks) {
         if let Some(byte) = self
             .drive_at(self.smart)
-            .and_then(|unidisk| unidisk.read_byte(cycles))
+            .and_then(|unidisk| unidisk.read_byte(clocks))
         {
             self.rx_byte = byte;
             self.rx_bits = 8;
@@ -1037,7 +1047,12 @@ impl DiskII {
 
     /// An IWM register access (`$C0EC`–`$C0EF`).
     pub fn iwm_access(&mut self, addr: u16, write: bool, val: u8, motor: bool) {
+        let writing = self.iwm.rw == Rw::Write;
         self.iwm.access(addr, write, val, motor);
+        if !writing && self.iwm.rw == Rw::Write {
+            // The write clock starts with the write mode (MAME)
+            self.acc = 0;
+        }
     }
 
     /// An even-address IWM read (`$C0EC`/`$C0EE`), selected by Q6/Q7.
@@ -1173,16 +1188,16 @@ pub(super) mod tests {
         disk.drive(0)
             .stream
             .set_disk_525(DskImage::load(&img, DskOrder::Dos));
-        disk.tick(100, true);
-        disk.tick(500_000, false);
+        disk.tick(700, true);
+        disk.tick(3_500_000, false);
         assert!(disk.active(false));
         let cell = disk.drive(0).stream.track_position;
-        disk.tick(100, false);
+        disk.tick(700, false);
         assert_ne!(disk.drive(0).stream.track_position, cell, "still spinning");
-        disk.tick(800_000, false);
+        disk.tick(5_600_000, false);
         assert!(!disk.active(false));
         let cell = disk.drive(0).stream.track_position;
-        disk.tick(100, false);
+        disk.tick(700, false);
         assert_eq!(disk.drive(0).stream.track_position, cell, "stopped");
     }
 
@@ -1274,11 +1289,40 @@ pub(super) mod tests {
     fn a_woz_disk_sets_the_bit_rate() {
         let bits = [0xFF; 3];
         let mut disk = DiskII::new(1, false);
-        assert_eq!(disk.cell_advance(), CELL_ADVANCE);
+        assert_eq!(disk.cell_length(), 28 * 32);
         disk.drive(0)
             .stream
             .set_disk_525(Some(DskImage::from_woz(&woz(&bits, 31)).unwrap()));
-        assert_eq!(disk.cell_advance(), CELL_ADVANCE * 32 / 31);
+        assert_eq!(disk.cell_length(), 28 * 31);
+    }
+
+    /// `STA $C08F,X` reads `$C0EF` one cycle before it writes the byte there.
+    /// The read starts the write mode, and the byte is still in time.
+    #[test]
+    fn the_first_byte_may_come_a_cycle_after_the_write_mode() {
+        for phase in 0..STANDARD_BIT_CLOCKS {
+            let mut disk = DiskII::new(0, false);
+            disk.iwm_access(0xC0ED, false, 0, false);
+            disk.iwm_access(0xC0EF, true, 0x07, false);
+            disk.tick(phase, true);
+            disk.iwm_access(0xC0EF, false, 0, true);
+            disk.tick(7, true);
+            disk.iwm_access(0xC0EF, true, 0xFF, true);
+            disk.tick(7 * STANDARD_BIT_CLOCKS, true);
+            disk.iwm_access(0xC0EC, false, 0, true);
+            assert_eq!(disk.iwm_read(true) & 0xC0, 0xC0, "phase {phase}");
+        }
+    }
+
+    /// The bits of a byte written with no drive, for each clock mode
+    #[test]
+    fn the_mode_sets_the_length_of_a_bit() {
+        for (mode, clocks) in [(0x07, 28), (0x0F, 14), (0x17, 32), (0x1F, 16)] {
+            let mut disk = DiskII::new(0, false);
+            disk.iwm_access(0xC0ED, false, 0, false);
+            disk.iwm_access(0xC0EF, true, mode, false);
+            assert_eq!(disk.cell_length(), clocks * BIT_CLOCK_FRACTION);
+        }
     }
 
     #[test]
@@ -1304,7 +1348,7 @@ pub(super) mod tests {
             .set_disk_525(DskImage::load(&img, DskOrder::Dos));
         let mut runs: Vec<(u8, usize)> = Vec::new();
         for _ in 0..(CELLS * 9) / 8 + 16 {
-            disk.tick(1, true);
+            disk.tick(7, true);
             // The data register is selected with Q6=Q7=0: clear both
             // (the even accesses) before the read.
             disk.iwm_access(0xC0EC, false, 0, true);
@@ -1353,14 +1397,14 @@ pub(super) mod tests {
         disk.iwm_access(0xC0ED, false, 0, false);
         disk.iwm_access(0xC0EF, true, 0x07, false);
         // A byte written with the motor on starts the write mode.
-        disk.tick(1, true);
+        disk.tick(7, true);
         disk.iwm_access(0xC0EF, true, 0xFF, true);
         // Q6 clear, Q7 set: the handshake register.
         disk.iwm_access(0xC0EC, false, 0, true);
         assert_eq!(disk.iwm_read(true) & 0xC0, 0x40, "the byte is pending");
-        disk.tick(8, true);
+        disk.tick(56, true);
         assert_eq!(disk.iwm_read(true) & 0xC0, 0xC0, "the byte loaded");
-        disk.tick(64, true);
+        disk.tick(448, true);
         assert_eq!(disk.iwm_read(true) & 0x40, 0, "the shifter underran");
     }
 
