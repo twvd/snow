@@ -74,9 +74,8 @@
 //! |        | upper-128K, 2 aux disable) | disable)                       |
 //! | `$10`  | Slinky main lane            | Slinky main lane               |
 //! | `$11`  | Slinky aux lane             | Slinky aux lane                |
-//! | `$14`  | —                           | —                              |
-//! | `$18`  | keyboard / data-out         | keyboard (bit 7 = strobe)      |
-//! | `$19`  | —                           | read-trap answer (resumes)     |
+//! | `$18`  | as written                  | key code (a new key)           |
+//! | `$19`  | as written                  | read-trap answer (resumes)     |
 //! | `$1C`  | Slinky address              | same                           |
 //! | `$20`  | control reg 2 / 3           | same (bit 7 = run, 5 = IRQ,    |
 //! |        |                             | 4 = motor, 3 = run/hold)       |
@@ -1566,6 +1565,8 @@ pub struct PdsIIeCard {
     /// The 65C02, which owns the card's bus.
     pub(crate) cpu: Cpu<PdsIIeBus>,
 
+    /// The last key code written to `$18`, all 8 bits: the host reads it back
+    key_code: u8,
     /// Data-out (`$19`): the value returned for a trapped read.
     data_out: u8,
     /// Slinky address (`$1C`).
@@ -1709,6 +1710,7 @@ impl PdsIIeCard {
         let mut card = Self {
             settings: *settings,
             cpu,
+            key_code: 0,
             data_out: 0,
             mem_addr: 0,
             clock_acc: 0,
@@ -1835,8 +1837,7 @@ impl PdsIIeCard {
                     s.host.ctrl as u16
                 }
             }
-            0x14 => 0,
-            0x18 => (self.kbd_byte(&s) as u16) << 8 | self.data_out as u16,
+            0x18 => (self.key_code as u16) << 8 | self.data_out as u16,
             0x1C => self.mem_addr,
             0x20 => (s.host.ctrl2 as u16) << 8 | s.host.ctrl3 as u16,
             _ => return None,
@@ -1846,6 +1847,8 @@ impl PdsIIeCard {
 
     /// Writes one bus cycle of `len` bytes to the host register block.
     /// The Slinky transfers once per cycle (see [`Self::host_read`]).
+    /// Returns `None` where the card doesn't answer: the read-only registers,
+    /// and the low byte of the Slinky address alone (measured on a real card).
     pub fn host_write(&mut self, offset: u16, len: u32, val: u32) -> Option<()> {
         if offset & !1 == 0x10 {
             let (bm, ba) = self.slinky_bases();
@@ -1865,6 +1868,10 @@ impl PdsIIeCard {
             return Some(());
         }
 
+        if offset == 0x1D {
+            return None;
+        }
+
         for i in 0..len {
             let off = offset.wrapping_add(i as u16);
             let b = (val >> (8 * (len - 1 - i))) as u8;
@@ -1878,7 +1885,6 @@ impl PdsIIeCard {
         let reg = offset & !1;
         let hi = offset & 1 == 0;
         match reg {
-            0x00 | 0x04 | 0x08 | 0x14 => {}
             0x0C => {
                 if hi {
                     // $0C high byte: the trap ack/resume.  Release the
@@ -1929,6 +1935,7 @@ impl PdsIIeCard {
             }
             0x18 => {
                 if hi {
+                    self.key_code = val;
                     let mut s = self.cpu.bus.state.borrow_mut();
                     s.kbd = val & 0x7F;
                     s.kbd_strobe = true;
@@ -2044,11 +2051,6 @@ impl PdsIIeCard {
         }
     }
 
-    /// The keyboard byte as the host would read it from register `$18`.
-    fn kbd_byte(&self, s: &BusState) -> u8 {
-        s.kbd | if s.kbd_strobe { 0x80 } else { 0 }
-    }
-
     /// Whether the 65C02 is currently suspended in a trap.
     pub fn suspended(&self) -> bool {
         self.cpu.bus.state.borrow().trap.is_some()
@@ -2128,6 +2130,7 @@ impl PdsIIeCard {
             s.host.ctrl3 = 0;
             s.pending_boot = false;
         }
+        self.key_code = 0;
         self.data_out = 0;
         self.mem_addr = 0;
         self.clock_acc = 0;
@@ -2422,6 +2425,20 @@ mod tests {
     }
 
     #[test]
+    fn read_only_registers_dont_take_writes() {
+        let mut card = PdsIIeCard::new();
+        for reg in [0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x1D] {
+            assert_eq!(card.host_write(reg, 1, 0), None, "byte at ${reg:02X}");
+        }
+        for reg in [0x00, 0x04, 0x08] {
+            assert_eq!(card.host_write(reg, 2, 0), None, "word at ${reg:02X}");
+        }
+        assert_eq!(card.host_write(0x1C, 2, 0x1234), Some(()));
+        assert_eq!(card.host_write(0x1C, 1, 0x56), Some(()));
+        assert_eq!(hr16(&mut card, 0x1C), 0x5634);
+    }
+
+    #[test]
     fn host_register_block() {
         let mut card = PdsIIeCard::new();
 
@@ -2454,7 +2471,7 @@ mod tests {
 
         // Keyboard through $18 high byte.
         card.host_write(0x18, 1, 0x41).unwrap();
-        assert_eq!(card.host_read(0x18, 1).unwrap(), 0xC1); // key | strobe
+        assert_eq!(card.host_read(0x18, 1).unwrap(), 0x41); // as written
         // Control registers round-trip.
         hw16(&mut card, 0x20, 0x1234);
         assert_eq!(hr16(&mut card, 0x20), 0x1234);
