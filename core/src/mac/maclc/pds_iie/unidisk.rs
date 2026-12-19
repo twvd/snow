@@ -412,6 +412,8 @@ impl UniDisk {
         let n = data.len().min(BLOCK_SIZE);
         image[start..start + n].copy_from_slice(&data[..n]);
         image[start + n..start + BLOCK_SIZE].fill(0);
+        disk.dirty = true;
+        disk.written = true;
         0
     }
 
@@ -427,6 +429,8 @@ impl UniDisk {
         }
         if let Some(disk) = &mut self.disk {
             disk.data.data.fill(0);
+            disk.dirty = true;
+            disk.written = true;
         }
         (0, Vec::new())
     }
@@ -681,15 +685,13 @@ impl SwimBusDevice for UniDisk {
 
 impl FloppyFunction for UniDisk {
     fn status(&self) -> FloppyStatus {
+        let disk = self.disk.as_deref();
         FloppyStatus {
-            title: self
-                .disk
-                .as_ref()
-                .map_or_else(String::new, |disk| disk.title.clone()),
-            ejected: self.disk.is_none(),
-            dirty: false,
-            writeback_supported: false,
-            writeback_enabled: false,
+            title: disk.map_or_else(String::new, |disk| disk.title.clone()),
+            ejected: disk.is_none(),
+            dirty: disk.is_some_and(|disk| disk.dirty),
+            writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),
+            writeback_enabled: disk.is_some_and(|disk| disk.writeback),
             last_ejected: false,
         }
     }
@@ -1260,5 +1262,38 @@ mod tests {
         let e = e.unwrap_err().to_string();
         assert!(e.starts_with("Cannot insert UniDisk 3.5 image"), "{e}");
         assert!(status(&unidisk).ejected);
+    }
+
+    #[test]
+    fn a_unidisk_writes_its_disk_back() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager, WRITEBACK_DELAY};
+        use std::time::Instant;
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let status = |unidisk: &UniDisk| FloppyFunction::status(unidisk);
+        let mut manager = FloppyManager::default();
+        let mut unidisk = UniDisk::new();
+        let file = TestFile::new("writeback.po", &vec![0; 1600 * 512]);
+        manager
+            .load(&info, &mut unidisk, &file.0, FloppyAccessMode::NoWriteback)
+            .unwrap();
+        assert!(status(&unidisk).writeback_supported);
+        unidisk.disk_mut().unwrap().set_writeback(true).unwrap();
+        assert!(status(&unidisk).writeback_enabled);
+
+        assert_eq!(unidisk.put_block(2, &[0xA5; BLOCK_SIZE]), 0);
+        assert!(status(&unidisk).dirty);
+        // A second after the write, the disk goes back to its file
+        manager.write_back(&mut unidisk, false).unwrap();
+        assert!(status(&unidisk).dirty);
+        let disk = unidisk.disk.as_mut().unwrap();
+        disk.last_write = Instant::now().checked_sub(WRITEBACK_DELAY);
+        manager.write_back(&mut unidisk, false).unwrap();
+        assert!(!status(&unidisk).dirty);
+        let saved = std::fs::read(&file.0).unwrap();
+        assert_eq!(&saved[2 * BLOCK_SIZE..3 * BLOCK_SIZE], &[0xA5; BLOCK_SIZE]);
     }
 }

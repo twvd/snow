@@ -23,7 +23,7 @@ pub use auto::Autodetect;
 pub use auto::ImageType;
 pub use bitfile::Bitfile;
 pub use dart::Dart;
-pub use diskcopy42::Diskcopy42;
+pub use diskcopy42::{Dc42Header, Diskcopy42};
 pub use moof::Moof;
 pub use pfi::PFI;
 pub use pri::PRI;
@@ -36,13 +36,16 @@ use crate::FloppyBitData;
 use anyhow::Result;
 use strum::IntoEnumIterator;
 
-/// True if a FloppyImageSaver is implemented for an `ImageType`
+/// True if Snow can write an image of the format `fmt` back to its file
 pub fn format_has_saver(fmt: ImageType) -> bool {
-    matches!(fmt, ImageType::MOOF)
+    matches!(
+        fmt,
+        ImageType::MOOF | ImageType::DC42 | ImageType::Raw | ImageType::TwoImg
+    )
 }
 
 /// True if `ext` matches an extension associated with at least one format
-/// that has a FloppyImageSaver.
+/// that Snow can write back.
 pub fn extension_has_saver(ext: &std::ffi::OsStr) -> bool {
     ImageType::iter()
         .filter(|t| format_has_saver(*t))
