@@ -301,7 +301,7 @@ access go to the same register. [HW]
 |---|---|---|
 | `$00` | a leftover byte, see below. It isn't always 0, so a 16-bit read of `$00` isn't the same as a read of the code in `$01`. | bus error |
 | `$01` | **trap code**, 0 = no trap ([8](#8-traps)) | bus error |
-| `$04`, `$05` | **trap address**, high byte first | bus error |
+| `$04`, `$05` | **trap address**, high byte first. A read of either also lets go of a recorded store ([8.5](#85-while-the-motor-is-on)). | bus error |
 | `$08` | **display switches** (below) | bus error |
 | `$09` | bit 7 = 1: the 65C02 has not yet cleared the last key with `$C010` | bus error |
 | `$0C` | **trap data**: the byte of a trapped write. At a trapped read: the byte that the 65C02 gets if the Mac doesn't give another one ([8.3](#83-answering)). | any value: **ack**, the 65C02 goes on |
@@ -695,9 +695,17 @@ enough: [HW]
 - `$20` bit 4, which the Mac sets
 
 **With `$20` bit 4 set, the card records one store at a time.** `$01` shows its code with bit 0 set,
-`$04` its address and `$0C` its byte, until the Mac reads `$04`. An ack doesn't clear them. The card
-doesn't record the stores that the 65C02 does in the meantime. If the 65C02 stops at another trap in
-the meantime, such as a slot access, `$01` shows that trap after the read of `$04`.
+`$04` its address and `$0C` its byte, until the Mac reads `$04`, `$05` or both. An ack doesn't clear
+them. The card doesn't record the stores that the 65C02 does in the meantime. If the 65C02 stops at
+another trap in the meantime, such as a slot access, `$01` shows that trap after the read of `$04`.
+[HW]
+
+- A recorded store stays through a reset. After the next start, `$01` shows it before the first trap
+  of the reset sequence. [HW]
+- While a recorded store hides the trap where the 65C02 is stopped, an ack or a write to `$19`
+  releases the 65C02 all the same. `$01` goes on showing the store, so the Mac never sees that trap.
+  IIe Startup relies on this when it stops the card: it clears `$20` bit 7 and acks, and doesn't read
+  `$04` first. [HW][SW]
 
 With the motor switch on and `$20` bit 4 clear, the card doesn't record stores to the screen at all.
 [HW] With IIe Startup this doesn't happen: the access to `$C0E9` traps, and IIe Startup sets bit 4
