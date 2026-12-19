@@ -112,8 +112,8 @@ When loading a floppy, Snow may prompt you before the image is inserted:
    writeback but the image can be converted to MOOF (sector or bitstream
    images, but not flux-only images), Snow offers to write a sibling `.moof`
    and load that. The original file is left untouched.
- * **Enable writeback?** Once the loaded image supports writeback, Snow asks
-   whether to enable writeback for this image.
+ * **Enable writeback?** If the image supports writeback and isn't loaded
+   write-protected, Snow asks whether to load it with writeback on.
 
 The default behavior for each prompt is configurable under 'Options > Floppy':
 
@@ -124,6 +124,9 @@ The default behavior for each prompt is configurable under 'Options > Floppy':
 
 Each prompt has a 'Remember my choice' option that updates the corresponding
 setting.
+
+An image given on the command line is loaded without prompts, with writeback
+only if 'Writeback' is set to 'Always enable'.
 
 ### Backups
 

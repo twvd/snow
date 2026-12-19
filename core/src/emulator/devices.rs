@@ -15,7 +15,7 @@ use super::comm::EmulatorEvent;
 use crate::debuggable::{DebuggableProperties, DebuggableProperty};
 #[cfg(feature = "printer")]
 use crate::devices::PrinterConfig;
-use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyManager};
+use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyAccessMode, FloppyManager};
 use crate::devices::{
     Bus, BusKind, BusOps, CdromConfig, Device, DeviceConfig, DeviceModel, DisplayHandle,
     EthernetFunction, FloppyFunction, FloppyInfo, FunctionConfig, FunctionInfo, FunctionMut,
@@ -327,16 +327,28 @@ impl Emulator {
         path: &Path,
         read_only: bool,
     ) -> Result<()> {
-        if let Ok(result) = self.with_floppy(bus, slot, |floppies, info, drive| {
-            floppies.load(info, drive, path, read_only)
-        }) {
-            return result;
+        if self.floppy_in(bus, slot).is_ok() {
+            let mode = FloppyAccessMode::from_read_only(read_only);
+            return self.load_floppy(bus, slot, path, mode);
         }
         match self.device_function(bus, slot)? {
             FunctionMut::Cdrom(cdrom) => cdrom.load(path),
             FunctionMut::HardDisk(disk) => disk.load(path),
             _ => bail!("This device takes no media"),
         }
+    }
+
+    /// Loads the image file `path` in the floppy drive in a slot, with the access `mode`
+    pub(super) fn load_floppy(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        path: &Path,
+        mode: FloppyAccessMode,
+    ) -> Result<()> {
+        self.with_floppy(bus, slot, |floppies, info, drive| {
+            floppies.load(info, drive, path, mode)
+        })?
     }
 
     pub(super) fn cdrom_set_folder(&mut self, bus: &str, slot: &str, folder: &Path) -> Result<()> {

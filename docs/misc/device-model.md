@@ -1060,10 +1060,9 @@ pub(super) fn load_media(
     read_only: bool,
 ) -> Result<()> {
     // A floppy drive takes its disks from the floppy manager (see floppies.md)
-    if let Ok(result) = self.with_floppy(bus, slot, |floppies, info, drive| {
-        floppies.load(info, drive, path, read_only)
-    }) {
-        return result;
+    if self.floppy_in(bus, slot).is_ok() {
+        let mode = FloppyAccessMode::from_read_only(read_only);
+        return self.load_floppy(bus, slot, path, mode);
     }
     match self.device_function(bus, slot)? {
         FunctionMut::Cdrom(cdrom) => cdrom.load(path),

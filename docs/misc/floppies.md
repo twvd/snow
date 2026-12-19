@@ -47,7 +47,9 @@ The **`FloppyManager`** does the file work for the drives. The emulator holds on
 for the requests of the frontend that concern a floppy drive. It:
 
 - **loads** an image file with `files::load()`, turns the floppy data into the form the drive
-  works on, and puts the disk in the drive (`FloppyFunction::insert()`);
+  works on, and puts the disk in the drive (`FloppyFunction::insert()`). A
+  `FloppyAccessMode` says how: write-protected, without writeback, or with writeback. A
+  refused load leaves the drive as it was;
 - **writes back** a disk, after each batch of instructions: when its writeback is on, it has
   writes, and its drive's motor stopped (`FloppyFunction::take_activity()`); at once at
   quit;
@@ -137,9 +139,16 @@ Neither is in save states: the user inserts the disk again after loading a state
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, eject its disk, save it, or turn
-its writeback on or off. After a load it offers writeback for a MOOF image, as the user chose in
-Floppy > Writeback (ask, always, never). For an image it can't write back, it can offer to save a
-MOOF copy next to the image and load that instead (Floppy > Convert to MOOF).
+its writeback on or off. Before it loads a MOOF image that isn't write-protected, it decides on
+writeback, as the user chose in Floppy > Writeback (ask, always, never), and asks for it with the
+load (`LoadFloppy`). For an image it can't write back, it can offer to save a MOOF copy next to
+the image and load that instead (Floppy > Convert to MOOF).
+
+Once the image file is picked, one function decides what it can of the load
+(`floppy_load_options()`, which holds the rules of write protection and writeback) into a
+`LoadFloppyParams`. The frontend asks what is left in one question, then sends the load. The
+caller says how writeback is asked for (`WritebackRequest`): an image given on the command line
+is loaded without questions, with writeback only if the setting is always.
 
 ## Save states
 

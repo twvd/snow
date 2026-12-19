@@ -22,6 +22,7 @@ use crate::widgets::terminal::TerminalWidget;
 use crate::widgets::watchpoints::WatchpointsWidget;
 use crate::workspace::{FramebufferMode, Workspace};
 use snow_core::cpu_m68k::bus::InspectView;
+use snow_core::devices::floppy_manager::FloppyAccessMode;
 use snow_core::devices::{
     DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo, FunctionConfig, FunctionStatus, bus_id,
 };
@@ -107,14 +108,10 @@ enum PendingConfirm {
         moof: PathBuf,
         wp: bool,
     },
-    /// A writeback-capable image was just loaded into a drive.
-    /// Button indices: 0 = enable writeback, 1 = leave disabled.
+    /// A floppy load waits for the answer to "Enable floppy writeback?".
+    /// Button indices: 0 = load with writeback, 1 = load without.
     /// 'Remember' enabled.
-    Writeback {
-        bus: String,
-        slot: String,
-        path: PathBuf,
-    },
+    LoadFloppy(LoadFloppyParams),
     /// User picked an image whose format has no writer and no MOOF sibling
     /// exists. Offer to save them as a sibling file.
     /// Button indices: 0 = save MOOF and load it, 1 = load original, 2 = cancel.
@@ -126,6 +123,28 @@ enum PendingConfirm {
         moof_bytes: Vec<u8>,
         wp: bool,
     },
+}
+
+/// How the caller of a floppy load asks for writeback
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WritebackRequest {
+    /// As the settings say, asking the user if they say so
+    Settings,
+    /// As the settings say, without asking: "Ask each time" is off. For the images given on the
+    /// command line.
+    SettingsNoQuestion,
+}
+
+/// A floppy load once its image file is picked: what is decided before anything is asked
+struct LoadFloppyParams {
+    bus: String,
+    slot: String,
+    path: PathBuf,
+    images: FloppyImages,
+    /// "Mount write-protected"
+    write_protected: bool,
+    /// Writeback, if it is decided. None: the user is asked.
+    writeback: Option<bool>,
 }
 
 /// Bytes of the disassembly listing from the PC on
@@ -619,11 +638,13 @@ impl SnowGui {
                 app.enter_zen_mode();
             }
 
-            // Load floppy images from CLI args (only if emulator was initialized)
+            // Load floppy images from CLI args (only if emulator was initialized). They are
+            // loaded as given, without questions: the machine is already running.
             if app.emu.is_initialized() {
+                let writeback = WritebackRequest::SettingsNoQuestion;
                 for (floppy_path, wp) in floppies {
                     let path = Path::new(floppy_path);
-                    if !app.request_load_floppy_firstfree(path, *wp) {
+                    if !app.request_load_floppy_firstfree(path, *wp, writeback) {
                         log::warn!(
                             "Failed to load floppy '{}': no available drives",
                             path.display()
@@ -2503,7 +2524,14 @@ impl SnowGui {
                             if ui.button(format!("{}: {}", idx, display_name)).clicked() {
                                 // A drive that never writes always mounts write-protected
                                 let wp = self.floppy_wp_default || !drive.info.writable;
-                                self.request_load_floppy(bus, slot, path, drive.info.images, wp);
+                                self.request_load_floppy(
+                                    bus,
+                                    slot,
+                                    path,
+                                    drive.info.images,
+                                    wp,
+                                    WritebackRequest::Settings,
+                                );
                             }
                         }
                         if recent.is_empty() {
@@ -2908,9 +2936,10 @@ impl SnowGui {
     }
 
     /// Loads `path`, an image of the kind `images`, into the drive in a slot, and makes it the
-    /// first of the recent images of its kind. For a Mac floppy image: if a sibling `.moof` is
-    /// found alongside a non-MOOF image, prompts the user to choose. If the format has no
-    /// writer but converting to MOOF would succeed, offers to save a sibling MOOF.
+    /// first of the recent images of its kind, with writeback as `writeback` asks. For a Mac
+    /// floppy image loaded as the settings say: if a sibling `.moof` is found alongside a
+    /// non-MOOF image, prompts the user to choose. If the format has no writer but converting to
+    /// MOOF would succeed, offers to save a sibling MOOF.
     pub fn request_load_floppy(
         &mut self,
         bus: &str,
@@ -2918,11 +2947,12 @@ impl SnowGui {
         path: &Path,
         images: FloppyImages,
         wp: bool,
+        writeback: WritebackRequest,
     ) {
-        // The other kinds of images have no MOOF version and no write-back
-        if images != FloppyImages::Mac {
-            self.emu.load_floppy(bus, slot, path, wp);
-            self.settings.add_recent_floppy_image(images, path);
+        // The other kinds of images have no MOOF version. With writeback asked for otherwise
+        // than by the settings, the caller picked the file to load.
+        if images != FloppyImages::Mac || writeback != WritebackRequest::Settings {
+            self.load_floppy(bus, slot, path, images, wp, writeback);
         } else if let Some(moof) = Self::moof_sibling(path) {
             self.pending_confirm = PendingConfirm::MoofVariant {
                 bus: bus.to_string(),
@@ -2944,7 +2974,7 @@ impl SnowGui {
         } else if self.maybe_offer_moof_conversion(bus, slot, path, wp) {
             // Dialog opened; wait for answer.
         } else {
-            self.do_load_floppy(bus, slot, path, wp);
+            self.load_floppy(bus, slot, path, images, wp, writeback);
         }
     }
 
@@ -2958,10 +2988,7 @@ impl SnowGui {
         if wp || self.settings.convert_to_moof_mode == PromptChoice::Never {
             return false;
         }
-        if path
-            .extension()
-            .is_some_and(snow_floppy::loaders::extension_has_saver)
-        {
+        if Self::floppy_writeback_possible(path) {
             // Format has a saver, no conversion needed.
             return false;
         }
@@ -2991,7 +3018,7 @@ impl SnowGui {
         match self.settings.convert_to_moof_mode {
             PromptChoice::Always => {
                 match std::fs::write(&moof_path, &moof_bytes) {
-                    Ok(()) => self.do_load_floppy(bus, slot, &moof_path, wp),
+                    Ok(()) => self.load_mac_floppy(bus, slot, &moof_path, wp),
                     Err(e) => {
                         self.show_error(&format!(
                             "Could not save '{}': {}",
@@ -2999,7 +3026,7 @@ impl SnowGui {
                             e
                         ));
                         // Fall back to loading the original.
-                        self.do_load_floppy(bus, slot, path, wp);
+                        self.load_mac_floppy(bus, slot, path, wp);
                     }
                 }
                 true
@@ -3035,53 +3062,111 @@ impl SnowGui {
         }
     }
 
-    fn do_load_floppy(&mut self, bus: &str, slot: &str, path: &Path, wp: bool) {
-        self.emu.load_floppy(bus, slot, path, wp);
-        self.settings
-            .add_recent_floppy_image(FloppyImages::Mac, path);
-        self.apply_writeback_policy(bus, slot, path);
+    /// Loads a Mac floppy image picked by the MOOF questions into the drive in a slot:
+    /// write-protected if `wp`, else with writeback as the settings say
+    fn load_mac_floppy(&mut self, bus: &str, slot: &str, path: &Path, wp: bool) {
+        let writeback = WritebackRequest::Settings;
+        self.load_floppy(bus, slot, path, FloppyImages::Mac, wp, writeback);
     }
 
-    /// Decides what to do about writeback for an image that was just
-    /// loaded into the drive in a slot. Honours [`AppSettings::writeback_mode`].
-    fn apply_writeback_policy(&mut self, bus: &str, slot: &str, path: &Path) {
-        let writeback_capable = path
-            .extension()
-            .is_some_and(snow_floppy::loaders::extension_has_saver);
-        if !writeback_capable {
+    /// Loads the image file `path`, once it is picked, into the drive in a slot: decides what
+    /// can be decided, asks what is left in one question, and loads
+    fn load_floppy(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        path: &Path,
+        images: FloppyImages,
+        wp: bool,
+        writeback: WritebackRequest,
+    ) {
+        let params = self.floppy_load_options(bus, slot, path, images, wp, writeback);
+        self.ask_or_apply_floppy_load(params);
+    }
+
+    /// The image file `path` can be loaded with writeback: Snow writes its format back
+    fn floppy_writeback_possible(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(snow_floppy::loaders::extension_has_saver)
+    }
+
+    /// Decides what a floppy load can, before anything is asked: the rules of write protection
+    /// and writeback are here
+    fn floppy_load_options(
+        &self,
+        bus: &str,
+        slot: &str,
+        path: &Path,
+        images: FloppyImages,
+        wp: bool,
+        writeback: WritebackRequest,
+    ) -> LoadFloppyParams {
+        // No writeback for a write-protected disk, or a format Snow can't write back. Only a
+        // Mac drive writes back.
+        let writeback =
+            if wp || images != FloppyImages::Mac || !Self::floppy_writeback_possible(path) {
+                Some(false)
+            } else {
+                match (writeback, self.settings.writeback_mode) {
+                    (_, PromptChoice::Always) => Some(true),
+                    (_, PromptChoice::Never) => Some(false),
+                    (WritebackRequest::Settings, PromptChoice::Ask) => None,
+                    (WritebackRequest::SettingsNoQuestion, PromptChoice::Ask) => Some(false),
+                }
+            };
+        LoadFloppyParams {
+            bus: bus.to_string(),
+            slot: slot.to_string(),
+            path: path.to_path_buf(),
+            images,
+            write_protected: wp,
+            writeback,
+        }
+    }
+
+    /// Asks the question a floppy load still needs, if any, else loads
+    fn ask_or_apply_floppy_load(&mut self, params: LoadFloppyParams) {
+        if params.writeback.is_some() {
+            self.apply_floppy_load(params);
             return;
         }
-        match self.settings.writeback_mode {
-            PromptChoice::Always => {
-                self.floppy_enable_writeback(bus, slot, path);
-            }
-            PromptChoice::Never => {}
-            PromptChoice::Ask => {
-                self.pending_confirm = PendingConfirm::Writeback {
-                    bus: bus.to_string(),
-                    slot: slot.to_string(),
-                    path: path.to_path_buf(),
-                };
-                self.confirm_dialog.ask_with_remember(
-                    "Enable floppy writeback?",
-                    "This image supports writeback (saving changes back to \
-                     its source file as you make them).\n\n\
-                     Enable writeback for this image?",
-                    vec!["Enable".into(), "Don't enable".into()],
-                    "Remember my choice",
-                );
-            }
-        }
+        self.confirm_dialog.ask_with_remember(
+            "Enable floppy writeback?",
+            "This image supports writeback (saving changes back to \
+             its source file as you make them).\n\n\
+             Enable writeback for this image?",
+            vec!["Enable".into(), "Don't enable".into()],
+            "Remember my choice",
+        );
+        self.pending_confirm = PendingConfirm::LoadFloppy(params);
     }
 
-    fn floppy_enable_writeback(&mut self, bus: &str, slot: &str, path: &Path) {
-        if self.settings.backup_on_writeback
-            && let Err(e) = Self::floppy_backup_image(path)
+    /// Loads a floppy as decided: write-protected, or writable with writeback if it is on, after
+    /// a backup of the file if the settings ask for one. A failed backup loads it without
+    /// writeback.
+    fn apply_floppy_load(&mut self, params: LoadFloppyParams) {
+        let LoadFloppyParams {
+            bus,
+            slot,
+            path,
+            images,
+            write_protected,
+            writeback,
+        } = params;
+        let mode = if write_protected {
+            FloppyAccessMode::WriteProtected
+        } else if writeback != Some(true) {
+            FloppyAccessMode::NoWriteback
+        } else if self.settings.backup_on_writeback
+            && let Err(e) = Self::floppy_backup_image(&path)
         {
             self.show_error(&format!("Could not back up '{}': {}", path.display(), e));
-            return;
-        }
-        self.emu.set_floppy_writeback(bus, slot, true);
+            FloppyAccessMode::NoWriteback
+        } else {
+            FloppyAccessMode::Writeback
+        };
+        self.emu.load_floppy(&bus, &slot, &path, mode);
+        self.settings.add_recent_floppy_image(images, &path);
     }
 
     fn floppy_backup_image(path: &Path) -> std::io::Result<()> {
@@ -3110,10 +3195,22 @@ impl SnowGui {
     /// Like [`Self::request_load_floppy`] but picks the first free drive.
     /// Returns `false` if no drive is available; otherwise the load may be
     /// gated on a confirmation dialog.
-    pub fn request_load_floppy_firstfree(&mut self, path: &Path, wp: bool) -> bool {
+    pub fn request_load_floppy_firstfree(
+        &mut self,
+        path: &Path,
+        wp: bool,
+        writeback: WritebackRequest,
+    ) -> bool {
         for drive in self.emu.floppy_slots() {
             if drive.takes_mac_images() && drive.status.ejected {
-                self.request_load_floppy(&drive.bus, &drive.slot, path, FloppyImages::Mac, wp);
+                self.request_load_floppy(
+                    &drive.bus,
+                    &drive.slot,
+                    path,
+                    FloppyImages::Mac,
+                    wp,
+                    writeback,
+                );
                 return true;
             }
         }
@@ -3526,7 +3623,11 @@ impl SnowGui {
 
             if let Some(floppy_path) = self.workspace.get_floppy_images().first().cloned()
                 && floppy_path.exists()
-                && !self.request_load_floppy_firstfree(&floppy_path, self.floppy_wp_default)
+                && !self.request_load_floppy_firstfree(
+                    &floppy_path,
+                    self.floppy_wp_default,
+                    WritebackRequest::Settings,
+                )
             {
                 self.show_error(&format!(
                     "Cannot load floppy image: no free drive for {:?}",
@@ -4085,7 +4186,11 @@ impl SnowGui {
                     return;
                 };
                 if snow_floppy::loaders::Autodetect::detect(&image).is_ok() {
-                    if !self.request_load_floppy_firstfree(path, self.floppy_wp_default) {
+                    if !self.request_load_floppy_firstfree(
+                        path,
+                        self.floppy_wp_default,
+                        WritebackRequest::Settings,
+                    ) {
                         self.toasts.add(
                             Toast::new()
                                 .text("Cannot load floppy image: no free drive")
@@ -4444,14 +4549,13 @@ impl eframe::App for SnowGui {
                         _ => None,           // Cancel
                     };
                     if let Some(p) = target {
-                        self.do_load_floppy(&bus, &slot, &p, wp);
+                        self.load_mac_floppy(&bus, &slot, &p, wp);
                     }
                 }
-                PendingConfirm::Writeback { bus, slot, path } => {
+                PendingConfirm::LoadFloppy(mut params) => {
                     let enable = answer.button == 0;
-                    if enable {
-                        self.floppy_enable_writeback(&bus, &slot, &path);
-                    }
+                    params.writeback = Some(enable);
+                    self.apply_floppy_load(params);
                     if answer.remember {
                         self.settings.writeback_mode = if enable {
                             PromptChoice::Always
@@ -4471,14 +4575,14 @@ impl eframe::App for SnowGui {
                 } => {
                     match answer.button {
                         0 => match std::fs::write(&moof_path, &moof_bytes) {
-                            Ok(()) => self.do_load_floppy(&bus, &slot, &moof_path, wp),
+                            Ok(()) => self.load_mac_floppy(&bus, &slot, &moof_path, wp),
                             Err(e) => self.show_error(&format!(
                                 "Could not save '{}': {}",
                                 moof_path.display(),
                                 e
                             )),
                         },
-                        1 => self.do_load_floppy(&bus, &slot, &original, wp),
+                        1 => self.load_mac_floppy(&bus, &slot, &original, wp),
                         _ => {} // Cancel
                     }
                     // Cancel never persists a remembered choice.
@@ -4613,7 +4717,8 @@ impl eframe::App for SnowGui {
                     };
                     let wp = self.floppy_dialog_wp;
                     let (bus, slot) = (bus.clone(), slot.clone());
-                    self.request_load_floppy(&bus, &slot, &path, images, wp);
+                    let writeback = WritebackRequest::Settings;
+                    self.request_load_floppy(&bus, &slot, &path, images, wp, writeback);
                 }
                 DialogMode::SaveFile => {
                     if !path

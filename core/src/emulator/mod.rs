@@ -1534,6 +1534,21 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::LoadFloppy(bus, slot, filename, mode) => {
+                        match self.load_floppy(&bus, &slot, &filename, mode) {
+                            Ok(_) => {
+                                info!("{} #{}: image '{}' loaded", bus, slot, filename.display());
+                            }
+                            Err(e) => {
+                                self.user_error(&format!(
+                                    "{}: {:#}",
+                                    self.slot_label(&bus, &slot),
+                                    e
+                                ));
+                            }
+                        }
+                        self.status_update()?;
+                    }
                     EmulatorCommand::BranchDisk(bus, slot, filename) => {
                         match self.branch_disk(&bus, &slot, &filename) {
                             Ok(_) => {

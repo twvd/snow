@@ -637,7 +637,9 @@ a device that is there has a command of its own, as every method of a function h
 The media commands are `LoadMedia`, `EjectMedia`, `InsertFloppyImage` (a floppy image already in
 memory) and `BranchDisk` (a hard disk carries on from a copy of its image). `LoadMedia` on a hard
 disk replaces its image, on a drive that offers it (`HardDiskFunction::load()`, such as an HD20 on
-its chain); a SCSI hard disk refuses it, and is removed and added instead.
+its chain); a SCSI hard disk refuses it, and is removed and added instead. A floppy drive also
+takes `LoadFloppy`, which loads an image with its write protection and writeback (see
+floppies.md).
 
 **The Devices menu** of Snow's frontend draws the list of buses in three parts:
 
