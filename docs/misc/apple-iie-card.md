@@ -1069,6 +1069,9 @@ card fails there: the program expects `$C02B` bit 4 to show a second zero page, 
 - Control-Open-Apple-Reset restarts the Apple IIe, and the Mac when the user quits. [MG]
 - An access to I/O address `$xD` of the AppleTalk card's slot crashes the card and IIe Startup. [MG]
 
+IIe Startup can freeze or crash when the A/ROSE extension is installed on the Mac, even without a
+card that uses it. Apple's advice is to remove the extension. [TIL 11362]
+
 ## 17. What isn't known
 
 - What `$C02B` bits 7-4 are for, `$0D` bit 5, and `$21` bit 0. No effect was found.
@@ -1087,6 +1090,8 @@ card fails there: the program expects `$C02B` bit 4 to show a second zero page, 
 - [DN] Apple, *Macintosh LC*, *Macintosh LC II* and *Macintosh LC III Developer Notes*.
 - [TIL] Apple Tech Info Library 6571, *Apple IIe Card: Hardware Specifications*, 1993, and the
   *Apple IIe Card* data sheet, 1991.
+- [TIL 11362] Apple Tech Info Library 11362, *Apple IIe Card: A/ROSE Causing Error Running IIe
+  Startup*, 1995.
 - [TRM] Apple, *Apple IIe Technical Reference Manual*.
 - [TN], [ATN] [Apple II Technical
   Notes](https://downloads.reactivemicro.com/Apple%20II%20Items/Documentation/Manuals/Apple%20II%20Technical%20Notes/Apple%20II%20Technical%20Notes%20Index.htm).
