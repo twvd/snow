@@ -10,8 +10,8 @@
 //! registers, rendering the screen in the V8's 560×384 Apple II mode and
 //! emulating the slot devices.
 //!
-//! `SPEC.md` in this directory describes the card, its host protocol and
-//! the evidence behind each fact.
+//! `docs/misc/apple-iie-card.md` describes the card, its host protocol and
+//! the evidence behind each fact.  "The spec" below is that document.
 //!
 //! # Card RAM layout (256 KB)
 //!
@@ -562,7 +562,7 @@ struct HostRegs {
     /// bit 3 "normal run" (allows the reset vector fetch to complete).
     ctrl2: u8,
     /// The `$21` control register (host register `$20` low byte): the
-    /// **display-trap enable mask** (§6.3 of the spec) — bit 7 hi-res
+    /// **display-trap enable mask** (§4.3 of the spec) — bit 7 hi-res
     /// page 1, 6 hi-res page 2, 5 text page 1, 4 text page 2, 3 aux
     /// text, 2 aux hi-res; bits 1:0 preserved but unused.
     ctrl3: u8,
@@ -613,7 +613,7 @@ struct BusState {
     /// The IRQ line to the 65C02 (`$20` bit 5).
     irq: bool,
     /// The NMI line to the 65C02: the Gemini asserts it when the 65C02
-    /// fetches a `$02` opcode (a `$02 nn` host call, spec §7), until
+    /// fetches a `$02` opcode (a `$02 nn` host call, spec §9), until
     /// the 65C02 takes the NMI.
     nmi: bool,
 
@@ -666,7 +666,7 @@ impl BusState {
             // 4 text p2, 3 aux text, 2 aux hi-res — where "aux" is
             // the bank the store actually lands in (the Technical
             // Note's "only what's on screen" rules come from the host
-            // programming this mask, spec §6.3).  The code carries
+            // programming this mask, spec §13).  The code carries
             // the aux bank, the page and the mode, and `$20` bit 4
             // (motor) as bit 0 — the host's driver only marks those
             // cells dirty and redraws them at motor-off.  Only the screen holes
@@ -733,7 +733,7 @@ impl BusState {
             0x0000..=0x01FF => self.sw.altzp,
             0x0200..=0xBFFF => {
                 if self.sw.store80 {
-                    // 80STORE on (spec §4.4): PAGE2 selects the bank
+                    // 80STORE on (spec §5.3): PAGE2 selects the bank
                     // for the display page-1 ranges — `$0400`–`$07FF`
                     // always, `$2000`–`$3FFF` only with HIRES — and no
                     // longer selects the displayed page.  RAMRD/RAMWRT
@@ -773,7 +773,7 @@ impl BusState {
     /// The language-card window's physical index in the ALTZP-selected
     /// bank.  Two layouts behind `LC_BANK2_AT_C000`: the model's
     /// original guess (bank 1 = 12K at `$C000`, bank 2 = 4K at
-    /// `$F000`) and the MAME / IIgs Mega II layout (spec §14: bank 2
+    /// `$F000`) and the MAME / IIgs Mega II layout (spec §5.1: bank 2
     /// at `$C000`, bank 1 at `$D000`, `$E000` at `$E000`).
     /// `$E000`–`$FFFF` is bank 1's RAM whichever bank `$D000` selects.
     fn lc_index(&self, addr: u16) -> usize {
@@ -876,7 +876,7 @@ impl BusState {
         }
     }
 
-    /// The `$CFFF`/`$Cnxx` side effects of a CPU access (§4.4): any
+    /// The `$CFFF`/`$Cnxx` side effects of a CPU access (spec §6.4): any
     /// `$CFFF` access deselects the C8 space (INTC8ROM off, slot
     /// cleared — the classic "read `$CFFF` to release the card ROM"),
     /// and any `$Cn00`–`$CnFF` access with INTCXROM off selects slot n
@@ -944,7 +944,7 @@ impl BusState {
             // bank, when the LC switches enable RAM; otherwise the ROM
             // image.  With bank 1 selected, `$D000` shows bank 1.
             // [INF] the physical placement: only the Slinky can see
-            // it, and MAME's IIgs model (spec §14) puts bank 2 at
+            // it, and MAME's IIgs model (spec §5.1) puts bank 2 at
             // `$C000` and bank 1 at `$D000` instead — this model keeps
             // its own layout until the Slinky traffic proves one.
             0xD000..=0xFFFF => {
@@ -1615,7 +1615,7 @@ const TRACE_DEPTH: usize = 8192;
 
 /// The language-card physical layout (the A/B test switch): false =
 /// this model's original guess (bank 1 at `$C000`, bank 2 at `$F000`),
-/// true = the MAME / IIgs Mega II layout (spec §14: bank 2 at `$C000`,
+/// true = the MAME / IIgs Mega II layout (spec §5.1: bank 2 at `$C000`,
 /// bank 1 at `$D000`, `$E000` at `$E000`).
 const LC_BANK2_AT_C000: bool = false;
 
@@ -2667,7 +2667,7 @@ mod tests {
         let mut card = PdsIIeCard::new();
 
         // One pass through the 80STORE/PAGE2/HIRES combinations the
-        // spec §4.4 rule covers (each switch write traps $20):
+        // spec §5.3 rule covers (each switch write traps $20):
         //   LDA #$41
         //   STA $C001  80STORE on
         //   STA $C055  PAGE2 on
@@ -3485,7 +3485,7 @@ mod tests {
         panic!("the 65C02 never trapped");
     }
 
-    /// The C8 space follows the selected slot (§4.4, MAME
+    /// The C8 space follows the selected slot (spec §6.4, MAME
     /// `apple2e.cpp`): any `$Cn00`–`$CnFF` access with INTCXROM off
     /// selects slot n's `$C8xx` image, any `$CFFF` access deselects
     /// (back to the internal ROM, and clearing INTC8ROM), and a

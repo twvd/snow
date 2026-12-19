@@ -9,8 +9,8 @@
 //! 512-byte blocks in the drive's block order (a ProDOS-order image);
 //! the GCR tracks underneath are not modelled.
 //!
-//! The bus and the drive's answers are described in SPEC.md §9.0.2 and
-//! §9.0.3.  In short:
+//! The bus and the drive's answers are described in docs/misc/apple-iie-card.md,
+//! sections 11.2 and 11.3.  In short:
 //!
 //! - PH1 and PH3 both set enable the bus; PH0 is then REQ, from the
 //!   IIe.  PH0 and PH2 set with PH1 and PH3 clear reset the devices,
