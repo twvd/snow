@@ -580,9 +580,9 @@ where
 
     /// Call to an interrupt vector entry.
     fn dispatch_interrupt(&mut self, vector_addr: Address, from_brk: bool) -> Result<()> {
-        // The card's Gemini fetches the vector from its alternate
-        // firmware bank; a no-op for other buses.
-        self.bus.set_int_bank(true);
+        if vector_addr == self.intvec_nmi {
+            self.bus.nmi_taken();
+        }
         if self.variant.is_65816() {
             self.push8(self.regs.read8(Register::K));
             self.push16(self.regs.read(Register::PC));
@@ -2324,8 +2324,7 @@ where
 
     /// RTI - ReTurn from Interrupt
     fn op_rti(&mut self) -> Result<()> {
-        // Back from the alternate firmware bank (a no-op elsewhere).
-        self.bus.set_int_bank(false);
+        self.bus.rti();
         if self.variant.is_65816() {
             // Internal cycles
             self.tick_bus(2)?;

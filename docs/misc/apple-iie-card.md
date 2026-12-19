@@ -743,8 +743,8 @@ call the Mac: [MG][SW][HW]
 
 | | Source | Vector |
 |---|---|---|
-| NMI | the `$02` opcode | `$FFFA` of the **alternate** firmware, also while the main firmware is chosen |
-| IRQ | `$20` bit 5 | `$FFFE` of what the 65C02 sees at that time |
+| NMI | the `$02` opcode | `$FFFA` of the **alternate** firmware, also while the main firmware is chosen or reads see the language card |
+| IRQ | `$20` bit 5 | `$FFFE` of what the 65C02 sees at that time: the chosen firmware or the language card |
 | BRK | the `BRK` instruction | the same |
 | Reset | `$20` bit 7 | `$FFFC` of the main firmware |
 
@@ -755,6 +755,9 @@ chosen.** In the tests, the vector and the code at `$D000`-`$D05D` came from the
 and the bytes at `$D100`, `$D1A0`, `$E000`, `$E1A0` and `$F1A0` from the chosen one. So the part is
 probably the two pages `$D000`-`$D0FF` and `$FF00`-`$FFFF`. [HW][INF]
 
+- This is also so while reads of `$D000`-`$FFFF` see the language card, in main or in aux. It was
+  measured for `$FFFA`. [HW] The handler at `$D000` can only work if it holds for that page too.
+  [INF] A host call is therefore possible from a program that uses the language card.
 - This lasts until the `RTI`. A read or write of `$C028` doesn't end it.
 - If the handler reads or writes `$C029`, the 65C02 sees the whole alternate firmware, and still
   does after the `RTI`.

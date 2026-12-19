@@ -504,10 +504,6 @@ struct SoftSwitches {
     c072: u8,
     /// `$C029` switched in the alternate firmware bank (D1/D2).
     alt_fw: bool,
-    /// A `$C028` write with bit 7 set selects a non-RAM ROM view that
-    /// reads `$FF` (shim `$2143` needs `$FFFA` to change).  [INF]
-    /// cleared by the next `$C028`/`$C029` access.
-    non_ram_bank: bool,
     /// `$C030` speaker toggle.
     speaker: bool,
 }
@@ -550,7 +546,6 @@ impl Default for SoftSwitches {
             c02b: 0,
             c072: 0,
             alt_fw: false,
-            non_ram_bank: false,
             speaker: false,
         }
     }
@@ -601,15 +596,14 @@ struct BusState {
     answer: Option<u8>,
 
     // --- Interrupts
-    /// An NMI/IRQ is being taken: the vector fetch (`$FFFA`–`$FFFF`)
-    /// and the receiver code (`$D000`–`$D3FF`) run in the alternate
-    /// firmware bank (D1/D2 per `$C02B` bit 3).  The rest of the ROM
-    /// window stays in the `$C028`/`$C029`-selected bank, so the
-    /// receiver's `nn` operand read at the call site (in the main
-    /// ROM, `$FAB4` etc.) works.  Cleared by an RTI or a `$C028`
-    /// access.  [INF] the exact window and the NMI path's switch
-    /// back — its receiver ends with a bare RTI.
-    int_bank: bool,
+    /// The 65C02 took an NMI and hasn't done an RTI yet: the pages `$D0`
+    /// and `$FF` show the alternate firmware (D1/D2 per `$C02B` bit 3),
+    /// which has the vector and the handler.  The rest stays in the bank
+    /// in place, so that the handler can read the `nn` operand at the call
+    /// site.  [INF] the exact pages: a real card showed the alternate
+    /// firmware at `$D000`–`$D05D` and at the vector, and not at `$D100`,
+    /// `$D1A0`, `$E000`, `$E1A0` and `$F1A0`.
+    in_nmi: bool,
     /// The IRQ line to the 65C02 (`$20` bit 5).
     irq: bool,
     /// The NMI line to the 65C02: the Gemini asserts it when the 65C02
@@ -811,7 +805,7 @@ impl BusState {
                 2
             }
             0xD000..=0xFFFF => {
-                if self.sw.lc_read {
+                if self.sw.lc_read && !self.is_nmi_page(addr) {
                     let aux = self.sw.altzp as u8;
                     if addr < 0xE000 && self.sw.lc_bank2 {
                         4 + aux * 2 // main/aux LC bank 2
@@ -855,23 +849,19 @@ impl BusState {
         }
     }
 
-    /// The active ROM bank base for `$C000`–`$FFFF` reads, or `None`
-    /// for the non-RAM `$FF` view (a `$C028` write with bit 7).
-    fn rom_base(&self, addr: u16) -> Option<usize> {
-        // During an interrupt only the vectors and the receiver area
-        // come from the alternate bank; the rest (incl. the `$02`
-        // call sites in `$F000`–`$FFFF`) stays in the selected bank.
-        let int_window = self.int_bank && matches!(addr, 0xFFFA..=0xFFFF | 0xD000..=0xD3FF);
-        if int_window || self.sw.alt_fw {
-            Some(if self.sw.c02b & 0x08 != 0 {
-                FW_D2
-            } else {
-                FW_D1
-            })
-        } else if self.sw.non_ram_bank {
-            None
+    /// Whether an NMI puts the alternate firmware at `addr`
+    fn is_nmi_page(&self, addr: u16) -> bool {
+        self.in_nmi && matches!(addr >> 8, 0xD0 | 0xFF)
+    }
+
+    /// The base of the firmware bank that shows at `addr`
+    fn rom_base(&self, addr: u16) -> usize {
+        if !self.is_nmi_page(addr) && !self.sw.alt_fw {
+            FW_MAIN
+        } else if self.sw.c02b & 0x08 != 0 {
+            FW_D2
         } else {
-            Some(FW_MAIN)
+            FW_D1
         }
     }
 
@@ -903,7 +893,7 @@ impl BusState {
     /// model deliberately falls back to the internal ROM (MAME
     /// returns the floating bus, which this model does not have; the
     /// app answers the trapped `$CFFF` reads anyway).
-    /// `base` is the active ROM bank (already resolved, non-`None`).
+    /// `base` is the active ROM bank.
     fn c8_index(&self, addr: u16, base: usize) -> usize {
         let n = self.sw.cnxx_slot as usize;
         if self.sw.intcxrom || self.sw.intc8rom || n == 0 {
@@ -920,12 +910,10 @@ impl BusState {
     /// downloaded into the upper-main half (`FW_MAIN`, or D1/D2 after a
     /// `$C029` access).  The LC window `$D000`–`$FFFF` reads LC RAM of
     /// the ALTZP-selected bank when the LC switches enable RAM reads,
-    /// otherwise the ROM image.
+    /// otherwise the ROM image.  The pages that an NMI changes are ROM even
+    /// then (measured on a real card for `$FFFA`).
     fn rom_read(&self, addr: u16) -> u8 {
         let base = self.rom_base(addr);
-        let Some(base) = base else {
-            return 0xFF;
-        };
         match addr {
             // Slot-ROM areas: the slot-ROM bank when the internal ROM is
             // switched off.
@@ -947,7 +935,7 @@ impl BusState {
             // `$C000` and bank 1 at `$D000` instead — this model keeps
             // its own layout until the Slinky traffic proves one.
             0xD000..=0xFFFF => {
-                if self.sw.lc_read {
+                if self.sw.lc_read && !self.is_nmi_page(addr) {
                     self.ram[self.lc_index(addr)]
                 } else {
                     self.ram[base + addr as usize - 0xC000]
@@ -1045,17 +1033,13 @@ impl BusState {
             0xC01D => b7(self.sw.hires) | self.kbd,
             0xC01E => b7(self.sw.altchar) | self.kbd,
             0xC01F => b7(self.sw.col80) | self.kbd,
-            // Firmware bank selects (any access switches; the IRQ
-            // path's BIT $C028 returns to the main bank).
+            // Firmware bank selects
             0xC028 => {
                 self.sw.alt_fw = false;
-                self.sw.non_ram_bank = false;
-                self.int_bank = false;
                 self.kbd
             }
             0xC029 => {
                 self.sw.alt_fw = true;
-                self.sw.non_ram_bank = false;
                 self.kbd
             }
             // Card control register.
@@ -1140,14 +1124,8 @@ impl BusState {
             0xC010 => self.kbd_strobe = false,
             // TAPEOUT: no cassette I/O on the card.
             0xC020 => {}
-            0xC028 => {
-                self.sw.alt_fw = false;
-                self.sw.non_ram_bank = val & 0x80 != 0;
-            }
-            0xC029 => {
-                self.sw.alt_fw = true;
-                self.sw.non_ram_bank = false;
-            }
+            0xC028 => self.sw.alt_fw = false,
+            0xC029 => self.sw.alt_fw = true,
             0xC02B => self.sw.c02b = val,
             0xC050 => self.sw.text = false,
             0xC051 => self.sw.text = true,
@@ -1320,9 +1298,8 @@ impl BusState {
                     // the active ROM bank (the PFI code writes its own
                     // alternate bank this way, after the `$C072` `$5A`
                     // handshake; shim `$20F6`).
-                    if let Some(base) = self.rom_base(addr) {
-                        self.ram[base + addr as usize - 0xC000] = val;
-                    }
+                    let i = self.rom_base(addr) + addr as usize - 0xC000;
+                    self.ram[i] = val;
                 }
             }
             // C8-space writes with `$C02B` bit 5 set land in the served
@@ -1334,28 +1311,9 @@ impl BusState {
             // interrupt entry has already set INTCXROM by then, so the
             // writes land in the internal C8.
             0xC800..=0xCFFF => {
-                if self.sw.c02b & 0x20 != 0
-                    && let Some(base) = self.rom_base(addr)
-                {
-                    let i = self.c8_index(addr, base);
+                if self.sw.c02b & 0x20 != 0 {
+                    let i = self.c8_index(addr, self.rom_base(addr));
                     self.ram[i] = val;
-                    #[cfg(feature = "iie-debug")]
-                    if log_enabled!(Level::Debug) {
-                        // Catch a write landing in the main ROM's C8
-                        // pages while only the interrupt-window bank
-                        // is active — that would corrupt the
-                        // 80-column firmware.
-                        let int_win =
-                            self.int_bank && matches!(addr, 0xFFFA..=0xFFFF | 0xD000..=0xD3FF);
-                        if (FW_MAIN + 0x800..FW_MAIN + 0x1000).contains(&i) {
-                            log::debug!(
-                                "IIe Card c8 write {:04X} <- {:02X} (main ROM C8, int_win {})",
-                                addr,
-                                val,
-                                int_win
-                            );
-                        }
-                    }
                 }
             }
             // Writes to the ROM image area are ignored (read-only to
@@ -1427,7 +1385,7 @@ impl BusState {
         self.disk.reset();
         self.irq = false;
         self.nmi = false;
-        self.int_bank = false;
+        self.in_nmi = false;
     }
 }
 
@@ -1481,27 +1439,14 @@ impl Bus6502 for PdsIIeBus {
         self.state.borrow().irq
     }
 
-    /// The Gemini routes NMI/IRQ vector fetches and receiver code to
-    /// the alternate firmware bank; an RTI or a `$C028` access
-    /// switches back (hypothesis for the NMI path).
-    fn set_int_bank(&mut self, on: bool) {
+    fn nmi_taken(&mut self) {
         let mut s = self.state.borrow_mut();
-        // Taking an interrupt: the NMI, if asserted, is the one taken
-        // (it has priority over the IRQ), so release it.
-        if on {
-            s.nmi = false;
-        }
-        if s.int_bank != on {
-            iie_debug!(
-                "IIe Card interrupt bank {}",
-                if on {
-                    "on (alternate firmware)"
-                } else {
-                    "off (main)"
-                }
-            );
-            s.int_bank = on;
-        }
+        s.nmi = false;
+        s.in_nmi = true;
+    }
+
+    fn rti(&mut self) {
+        self.state.borrow_mut().in_nmi = false;
     }
 
     fn resumed_read(&mut self, val: u8) -> u8 {
@@ -2162,7 +2107,7 @@ impl PdsIIeCard {
                         self.cpu.regs.s as u8,
                     )
                 });
-                (s.trap.is_some(), s.int_bank, trace)
+                (s.trap.is_some(), s.in_nmi, trace)
             };
             // One CPU cycle's worth of host time was charged on the loop
             // entry; charge the rest of the cycles (step() returns the
@@ -2230,8 +2175,8 @@ impl PdsIIeCard {
             #[cfg(feature = "iie-debug")]
             {
                 let s = self.cpu.bus.state.borrow();
-                if s.int_bank && !prev.1 {
-                    log::debug!("IIe Card interrupt taken, pc {:04X}", self.cpu.regs.pc);
+                if s.in_nmi && !prev.1 {
+                    log::debug!("IIe Card NMI taken, pc {:04X}", self.cpu.regs.pc);
                 }
                 if let Some(t) = s.trap
                     && !prev.0
@@ -3469,6 +3414,82 @@ mod tests {
         assert!(!s.nmi);
     }
 
+    /// Until the RTI, an NMI handler has the pages `$D0` and `$FF` of the
+    /// alternate firmware over the bank in place, whatever it does with
+    /// `$C028` and `$C029` (measured on a real card).
+    #[test]
+    fn nmi_shows_two_pages_of_the_alternate_firmware() {
+        let mut card = PdsIIeCard::new();
+        for (bank, id) in [(0x0000, 0x11), (0x4000, 0x22), (0x8000, 0x33)] {
+            for page in (0x1000..0x4000).step_by(0x100) {
+                card.load_firmware(bank + page, &[id]).unwrap();
+            }
+        }
+        let expect = |card: &PdsIIeCard, pages: u8, rest: u8| {
+            let s = card.cpu.bus.state.borrow();
+            for addr in (0xD000..=0xFF00).step_by(0x100) {
+                let id = if matches!(addr, 0xD000 | 0xFF00) {
+                    pages
+                } else {
+                    rest
+                };
+                assert_eq!(s.rom_read(addr), id, "{addr:04X}");
+            }
+        };
+
+        for (c02b, alt) in [(0x00, 0x22), (0x08, 0x33)] {
+            card.cpu.bus.write(0xC02B, c02b);
+            card.cpu.bus.nmi_taken();
+            expect(&card, alt, 0x11);
+            card.cpu.bus.write(0xC028, 0x80);
+            expect(&card, alt, 0x11);
+            card.cpu.bus.rti();
+            expect(&card, 0x11, 0x11);
+
+            card.cpu.bus.nmi_taken();
+            card.cpu.bus.write(0xC029, 0x00);
+            expect(&card, alt, alt);
+            card.cpu.bus.rti();
+            expect(&card, alt, alt);
+            card.cpu.bus.write(0xC028, 0x00);
+
+            // The same with reads from the language card, which is empty
+            card.cpu.bus.write(0xC080, 0x00);
+            expect(&card, 0x00, 0x00);
+            card.cpu.bus.nmi_taken();
+            expect(&card, alt, 0x00);
+            card.cpu.bus.rti();
+            expect(&card, 0x00, 0x00);
+            card.cpu.bus.write(0xC082, 0x00);
+        }
+    }
+
+    /// An IRQ and a BRK take the vector of the bank in place.
+    #[test]
+    fn irq_and_brk_stay_in_the_bank_in_place() {
+        // CLI / NOP / NOP / JMP $1003, and BRK
+        for program in [&[0x58, 0xEA, 0xEA, 0x4C, 0x03, 0x10][..], &[0x00, 0x00][..]] {
+            for (switch, handler) in [(0xC028, 0x2000), (0xC029, 0x3000)] {
+                let mut card = PdsIIeCard::new();
+                card.load_firmware(0x3FFE, &[0x00, 0x20]).unwrap();
+                card.load_firmware(0x7FFE, &[0x00, 0x30]).unwrap();
+                for handler in [0x2000, 0x3000] {
+                    load_program(
+                        &mut card,
+                        handler,
+                        &[0x4C, handler as u8, (handler >> 8) as u8],
+                    );
+                }
+                load_program(&mut card, 0x1000, program);
+                run_program(&mut card, 0x1000);
+                card.cpu.bus.write(switch, 0x00);
+                card.host_write(0x20, 1, 0xA8).unwrap();
+                run(&mut card, 20);
+                assert_eq!(card.cpu.regs.pc, handler);
+            }
+        }
+    }
+
     #[test]
     fn screen_holes_do_not_trap() {
         let mut card = PdsIIeCard::new();
@@ -4203,25 +4224,6 @@ mod tests {
         card.host_write(0x0C, 1, 0x00).unwrap();
         hw16(&mut card, 0x1C, 0xF000);
         assert_eq!(card.host_read(0x10, 1).unwrap(), 0x55);
-
-        // A $C028 write with bit 7 set selects a non-RAM ROM view
-        // (reads $FF — shim $2143 needs $FFFA to change); a $C028
-        // write with bit 7 clear restores the main bank.
-        load_program(
-            &mut card,
-            0x2000,
-            &[
-                0xA9, 0x80, 0x8D, 0x28, 0xC0, 0xAD, 0xFA, 0xFF, 0x8D, 0x7D, 0xC0, 0xA9, 0x00, 0x8D,
-                0x28, 0xC0, 0xAD, 0xFA, 0xFF, 0x8D, 0x7D, 0xC0, 0x4C, 0x16, 0x20,
-            ],
-        );
-        card.cpu.reset_pc(0x2000);
-        wait_trap(&mut card);
-        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0xFF);
-        card.host_write(0x0C, 1, 0x00).unwrap();
-        wait_trap(&mut card);
-        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x00); // NMI lo byte
-        card.host_write(0x0C, 1, 0x00).unwrap();
 
         // $C02B bit 4 with ALTZP selects a second zero page in the
         // upper-aux half.
