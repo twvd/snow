@@ -269,6 +269,12 @@ impl FloppyBitData {
         self.metadata.insert(key.to_lowercase(), val.to_string());
     }
 
+    /// Names the disk `title`, in its metadata too, which a MOOF image holds
+    pub fn set_title(&mut self, title: &str) {
+        self.title = title.to_owned();
+        self.set_metadata("title", title);
+    }
+
     /// Gets the original type of a track
     pub fn get_original_track_type(&self, side: usize, track: usize) -> OriginalTrackType {
         self.origtracktype[side][track]
