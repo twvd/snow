@@ -390,10 +390,22 @@ impl FloppyDiskMut<'_> {
     }
 
     /// Saves a copy of the disk to a new image file `path`, of the format its extension names
-    /// (see `files::create()`). The disk keeps its own file, and its writes.
+    /// (see `files::create()`). The disk keeps its own file, and its writes. The file of the
+    /// disk itself is refused: a copy there would leave the disk with writes the file holds.
     pub fn save_copy(&mut self, path: &Path) -> Result<()> {
+        if self.uses_image(path) {
+            bail!("This is the image of the disk");
+        }
         let mut file = files::create(path)?;
         file.save(self.borrow_save_parts()?.data)
+    }
+
+    /// Takes the image file away from the disk, which then has no file, and no writeback
+    fn drop_image(&mut self) {
+        with_disk!(self, disk => {
+            disk.image = None;
+            disk.writeback = false;
+        });
     }
 
     /// Names the disk `title`, and its data, which a saved image holds
@@ -513,7 +525,12 @@ impl FloppyManager {
     /// If the manager holds a disk of the file with writes that aren't saved, that disk goes in
     /// the drive with its writes, and the file isn't read (see `insert_kept()`). It goes in
     /// without writeback, so the file isn't changed: with writeback asked for, with an error that
-    /// says so.
+    /// says so. A disk of the file it holds with no such writes is dropped: the file holds all of
+    /// it.
+    ///
+    /// If the disk in the drive is of the file already, its writes go to the file first if its
+    /// writeback is on, and the disk read from the file replaces it. With writes that aren't
+    /// saved, it stays in the drive, and the file isn't read.
     pub fn load(
         &mut self,
         info: &FloppyInfo,
@@ -522,6 +539,7 @@ impl FloppyManager {
         mode: FloppyAccessMode,
         in_use: &[PathBuf],
     ) -> Result<()> {
+        let reload = Self::write_back_for_reload(drive, path)?;
         if let Some(at) = self.find_kept(path) {
             let writeback = mode == FloppyAccessMode::Writeback;
             let mode = if writeback {
@@ -572,7 +590,34 @@ impl FloppyManager {
             .as_mut()
             .set_writeback(mode == FloppyAccessMode::Writeback);
         self.insert(drive, disk)?;
+        if reload {
+            // The disk it replaced, which the file holds all of
+            drive.take_ejected();
+        }
+        self.release_file(path, None);
         writeback
+    }
+
+    /// Writes the disk in a drive back to its image file if that is the file `path`, which a
+    /// load is about to read, and its writeback is on. Refuses the load if the disk still has
+    /// writes that aren't saved. True if the disk is of the file.
+    fn write_back_for_reload(drive: &mut dyn FloppyFunction, path: &Path) -> Result<bool> {
+        let Some(mut disk) = drive.disk_mut() else {
+            return Ok(false);
+        };
+        if !disk.uses_image(path) {
+            return Ok(false);
+        }
+        if disk.writeback_due(false, true) {
+            Self::write_back_disk(&mut disk)?;
+        }
+        if disk.dirty() {
+            bail!(
+                "'{}' is in the drive, with writes that aren't saved",
+                disk.title()
+            );
+        }
+        Ok(true)
     }
 
     /// Refuses the image file `path` if a disk in a drive uses it: `in_use` lists their files. If
@@ -586,6 +631,26 @@ impl FloppyManager {
             bail!("This image is already in a drive");
         }
         Ok(())
+    }
+
+    /// Lets go of the disks the manager holds of the image file `path`, which a save or a load
+    /// just gave to another disk, but the disk numbered `except`, if any: a disk with no writes
+    /// that aren't saved is dropped, and a disk with writes loses its file. It keeps its writes,
+    /// to be saved to another file.
+    fn release_file(&mut self, path: &Path, except: Option<u32>) {
+        let release = |disk: &mut AnyFloppyDisk| {
+            if Some(disk.id()) == except || !disk.uses_image(path) {
+                return true;
+            }
+            if !disk.dirty() {
+                return false;
+            }
+            info!("Floppy: '{}' loses its file, saved over", disk.title());
+            disk.as_mut().drop_image();
+            true
+        };
+        self.kept.retain_mut(release);
+        self.last_ejected.retain(|_, disk| release(disk));
     }
 
     /// The disk of the image file `path` that has writes that aren't saved, out of its drive:
@@ -723,10 +788,15 @@ impl FloppyManager {
 
     /// Writes the kept disk numbered `id` to its image file. Its writes are then saved: the
     /// manager no longer keeps it in the kept list. A last ejected disk stays the last ejected
-    /// disk of its drive.
-    pub fn write_kept(&mut self, id: u32) -> Result<()> {
+    /// disk of its drive. `in_use` lists the image files of the disks in the drives: one of
+    /// them is refused (see `check_in_use()`).
+    pub fn write_kept(&mut self, id: u32, in_use: &[PathBuf]) -> Result<()> {
         let at = self.find_kept_by_id(id)?;
-        self.get_kept_disk(&at).as_mut().save_to_image()?;
+        let disk = self.get_kept_disk(&at);
+        if let Some(image) = disk.image() {
+            Self::check_in_use(image.path(), in_use)?;
+        }
+        disk.as_mut().save_to_image()?;
         if let KeptAt::List(index) = at {
             self.kept.remove(index);
         }
@@ -737,8 +807,16 @@ impl FloppyManager {
     /// image file `path`. With `copy`, a disk that has a file keeps its file and its writes (see
     /// `FloppyDiskMut::save_copy()`). Without it, or for a disk with no file, the disk becomes
     /// that of the new file (see `save_as()`): its writes are then saved, and the manager no
-    /// longer keeps it in the kept list.
-    pub fn save_kept(&mut self, id: u32, path: &Path, copy: bool) -> Result<()> {
+    /// longer keeps it in the kept list. `in_use` lists the image files of the disks in the
+    /// drives: one of them is refused (see `check_in_use()`).
+    pub fn save_kept(
+        &mut self,
+        id: u32,
+        path: &Path,
+        copy: bool,
+        in_use: &[PathBuf],
+    ) -> Result<()> {
+        Self::check_in_use(path, in_use)?;
         let at = self.find_kept_by_id(id)?;
         let disk = self.get_kept_disk(&at);
         if copy && disk.image().is_some() {
@@ -751,6 +829,7 @@ impl FloppyManager {
         {
             self.kept.remove(index);
         }
+        self.release_file(path, Some(id));
         Ok(())
     }
 
@@ -828,8 +907,9 @@ impl FloppyManager {
     }
 
     /// Saves the disk in a drive to a new image file `path` (see `FloppyDiskMut::save_as()`).
-    /// `in_use` lists the image files of the disks in the other drives: one of them is
-    /// refused, as two disks would then write to one file.
+    /// `in_use` lists the image files of the disks in the other drives: one of them is refused (see
+    /// `check_in_use()`). The manager lets go of a disk of the file it holds (see
+    /// `release_file()`).
     pub fn save_as(
         &mut self,
         drive: &mut dyn FloppyFunction,
@@ -838,14 +918,24 @@ impl FloppyManager {
     ) -> Result<()> {
         Self::check_in_use(path, in_use)?;
         let mut disk = drive.disk_mut().context("No disk in the drive")?;
-        disk.save_as(path)
+        disk.save_as(path)?;
+        self.release_file(path, None);
+        Ok(())
     }
 
     /// Saves a copy of the disk in a drive to a new image file `path` (see
-    /// `FloppyDiskMut::save_copy()`)
-    pub fn save_copy(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
+    /// `FloppyDiskMut::save_copy()`), as `save_as()` does
+    pub fn save_copy(
+        &mut self,
+        drive: &mut dyn FloppyFunction,
+        path: &Path,
+        in_use: &[PathBuf],
+    ) -> Result<()> {
+        Self::check_in_use(path, in_use)?;
         let mut disk = drive.disk_mut().context("No disk in the drive")?;
-        disk.save_copy(path)
+        disk.save_copy(path)?;
+        self.release_file(path, None);
+        Ok(())
     }
 
     /// Writes the disk in a drive back to its image file, if a writeback is due
