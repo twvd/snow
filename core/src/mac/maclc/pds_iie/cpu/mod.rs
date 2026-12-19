@@ -109,10 +109,11 @@ pub trait Bus6502 {
     /// Returns the number of cycles actually consumed.
     fn tick(&mut self, cycles: Ticks) -> Result<Ticks>;
 
-    /// The Apple IIe Card routes NMI/IRQ vector fetches and the
-    /// receiver code to its alternate firmware bank; other buses
-    /// ignore this.
-    fn set_int_bank(&mut self, _on: bool) {}
+    /// The CPU starts the sequence of an NMI.
+    fn nmi_taken(&mut self) {}
+
+    /// The CPU executes an RTI.
+    fn rti(&mut self) {}
 
     /// The CPU goes on after the access at which the bus suspended it.
     /// `val` is what the access read. Returns what the CPU gets.
