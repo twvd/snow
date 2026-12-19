@@ -21,8 +21,9 @@
 //!
 //! | Offset    | Size  | Contents                                    |
 //! |-----------|-------|---------------------------------------------|
-//! | `0x00000` | 64 KB | IIe main RAM; physical `$C000`–`$EFFF` is   |
-//! |           |       | LC bank 1, `$F000`–`$FFFF` LC bank 2        |
+//! | `0x00000` | 64 KB | IIe main RAM; language card bank 2 is at    |
+//! |           |       | `$C000`, bank 1 at `$D000`, the rest at     |
+//! |           |       | `$E000`–`$FFFF`                             |
 //! | `0x10000` | 64 KB | IIe aux RAM (same layout)                   |
 //! | `0x20000` | 16 KB | the **main** ROM (A2EMonitorROM, CPU        |
 //! |           |       | `$C000`–`$FFFF` = card addr − `$C000`; the  |
@@ -36,8 +37,8 @@
 //! | `0x2C000` | 16 KB | slot ROM bank (`$C100`–`$C7FF` slot ROMs,   |
 //! |           |       | 5.25" `$C800` code at bank `$F000`)         |
 //! | `0x30000` | 64 KB | upper-aux half (the Slinky's `$11` lane     |
-//! |           |       | with `$0D` bit 3 set); `0x3FF00` = the      |
-//! |           |       | second zero page (`$C02B` bit 4 + ALTZP)    |
+//! |           |       | with `$0D` bit 3 set); in place of aux RAM  |
+//! |           |       | for the 65C02 while `$0D` bit 2 is set      |
 //!
 //! # The trap mechanism
 //!
@@ -69,9 +70,10 @@
 //! | `$08`  | video soft-switch byte      | —                              |
 //! | `$09`  | bit 7 = keyboard strobe     | —                              |
 //! | `$0C`  | trap data                   | **trap ack / resume**          |
-//! | `$0D`  | control register (bit 7 AKD,| same (bit 3 = Slinky upper-    |
-//! |        | 6 VBL, 4 ROM write, 3      | 128K select, bit 2 = aux       |
-//! |        | upper-128K, 2 aux disable) | disable)                       |
+//! | `$0D`  | control register (bit 7 AKD,| same                           |
+//! |        | 6 VBL, 4 firmware write, 3  |                                |
+//! |        | Slinky upper half, 2 upper  |                                |
+//! |        | aux for the 65C02)          |                                |
 //! | `$10`  | Slinky main lane            | Slinky main lane               |
 //! | `$11`  | Slinky aux lane             | Slinky aux lane                |
 //! | `$18`  | as written                  | key code (a new key)           |
@@ -192,8 +194,7 @@ macro_rules! iie_debug {
 pub const RAM_SIZE: usize = 256 * 1024;
 
 /// Offset of the IIe main RAM (64 KB).  `$0000`–`$BFFF` is plain RAM;
-/// its physical `$C000`–`$FFFF` is the language-card RAM (the LC window
-/// `$D000`–`$FFFF` reads physical `$C000`–`$EFFF`).
+/// `$C000`–`$FFFF` is the language-card RAM (see [`BusState::lc_index`]).
 pub const MAIN_RAM: usize = 0x0_0000;
 /// Offset of the IIe aux RAM (64 KB); same layout as the main bank.
 pub const AUX_RAM: usize = 0x1_0000;
@@ -213,11 +214,8 @@ pub const FW_D2: usize = 0x2_8000;
 /// of the upper-main half.
 pub const FW_SLOT_ROMS: usize = 0x2_C000;
 /// Base of the upper-aux half (64 KB), the Slinky's `$11` lane with
-/// `$0D` bit 3 set.
+/// `$0D` bit 3 set, and the 65C02's aux memory with `$0D` bit 2 set.
 pub const UPPER_AUX: usize = 0x3_0000;
-/// The second zero page (`$C02B` bit 4 with ALTZP): the last 256 bytes
-/// of the upper-aux half, otherwise unused.
-pub const AUX2_ZP: usize = 0x3_FF00;
 
 /// The card's declaration ROM: what the boot ROM's Slot Manager scan
 /// reads from the top of PDS slot $E space to register the card in the
@@ -492,18 +490,17 @@ struct SoftSwitches {
     lc_read: bool,
     /// Writes to `$D000`–`$FFFF` go to LC RAM.
     lc_write: bool,
-    /// The IIe prewrite rule: two accesses to the odd ($C088+) LC
-    /// switches in a row enable LC RAM writes.
-    lc_prewrite: u8,
+    /// The last access to a language card switch was a read of an odd
+    /// address: one more enables the writes (the IIe's prewrite).
+    lc_prewrite: bool,
 
     // --- Card-specific
-    /// `$C02B` control register: bit 7 set in IRQINTCX, bit 6 INT CX ROM,
-    /// bit 5 enable C8-space writes, bit 4 second aux LC bank, bit 3 alt
-    /// firmware bank (0 = D1, 1 = D2), bit 2 CPU speed (1 = fast),
-    /// bit 1 HDSEL, bit 0 /3.5DISK.
+    /// `$C02B` control register: bit 3 = alternate firmware bank (0 = D1,
+    /// 1 = D2), bit 2 = fast mode, bit 1 = HDSEL, bit 0 = /3.5DISK.  Apple's
+    /// firmware uses the others too, but they have no effect on a real card.
     c02b: u8,
-    /// `$C072` latch: the firmware writes `$5A` or `$00` (paired with
-    /// bits 4/5 of `$C02B`).
+    /// `$C072` latch: the firmware writes `$5A` or `$00`, to ask the host
+    /// for `$0D` bit 4 on or off.
     c072: u8,
     /// `$C029` switched in the alternate firmware bank (D1/D2).
     alt_fw: bool,
@@ -545,7 +542,7 @@ impl Default for SoftSwitches {
             // LC switches enable RAM reads.
             lc_read: false,
             lc_write: false,
-            lc_prewrite: 0,
+            lc_prewrite: false,
             c02b: 0,
             c072: 0,
             alt_fw: false,
@@ -720,12 +717,6 @@ impl BusState {
 
     /// Whether an access below `$C000` addresses the auxiliary bank.
     fn aux_side(&self, addr: u16, write: bool) -> bool {
-        // `$0D` bit 2 disables the aux memory (a 64K IIe).  [INF] The
-        // self-test only proves it disables ALTZP; extending it to
-        // RAMRD/RAMWRT/80STORE is a guess.
-        if self.host.ctrl & 0x04 != 0 {
-            return false;
-        }
         match addr {
             0x0000..=0x01FF => self.sw.altzp,
             0x0200..=0xBFFF => {
@@ -767,19 +758,27 @@ impl BusState {
         self.ram[base + addr as usize]
     }
 
-    /// The language-card window's physical index in the ALTZP-selected
-    /// bank.  Two layouts behind `LC_BANK2_AT_C000`: the model's
-    /// original guess (bank 1 = 12K at `$C000`, bank 2 = 4K at
-    /// `$F000`) and the MAME / IIgs Mega II layout (spec §5.1: bank 2
-    /// at `$C000`, bank 1 at `$D000`, `$E000` at `$E000`).
-    /// `$E000`–`$FFFF` is bank 1's RAM whichever bank `$D000` selects.
-    fn lc_index(&self, addr: u16) -> usize {
-        let base = if self.sw.altzp { AUX_RAM } else { MAIN_RAM };
-        if addr < 0xE000 && self.sw.lc_bank2 {
-            base + if LC_BANK2_AT_C000 { 0xC000 } else { 0xF000 } + addr as usize - 0xD000
+    /// The aux memory of the 65C02: upper aux while `$0D` bit 2 is set
+    /// (measured on a real card).
+    fn aux_base(&self) -> usize {
+        if self.host.ctrl & 0x04 != 0 {
+            UPPER_AUX
         } else {
-            base + if LC_BANK2_AT_C000 { 0xD000 } else { 0xC000 } + addr as usize - 0xD000
+            AUX_RAM
         }
+    }
+
+    /// The language-card window's index in the ALTZP-selected bank.  Bank 2
+    /// of `$D000`–`$DFFF` is at `$C000`, and the rest at its own address
+    /// (measured on a real card).
+    fn lc_index(&self, addr: u16) -> usize {
+        let base = if self.sw.altzp {
+            self.aux_base()
+        } else {
+            MAIN_RAM
+        };
+        let bank2 = addr < 0xE000 && self.sw.lc_bank2;
+        base + addr as usize - if bank2 { 0x1000 } else { 0 }
     }
 
     /// A side-effect-free read of the byte at `addr`, for the
@@ -827,25 +826,10 @@ impl BusState {
         self.ram[base + addr as usize] = val;
     }
 
-    /// The card-RAM base for a `$0000`–`$BFFF` access.  `$C02B` bit 4
-    /// with ALTZP selects a second zero page (shim `$2198`).
-    ///
-    /// [INF] The LC RAM layout (bank 1 `$D000` at physical `$C000`,
-    /// `$E000` at `$D000`, bank 2 at `$F000`) passes the self-test but
-    /// is unverified; the Mega II layout (bank 2 at `$D000`, bank 1 at
-    /// `$C000`, `$E000` at `$E000`) is the other candidate.
+    /// The card-RAM base for a `$0000`–`$BFFF` access.
     fn ram_base(&self, addr: u16, write: bool) -> usize {
-        // [INF] `$C02B` bit 4 with ALTZP moves the zero page to the
-        // second zero page at the physical top of the RAM; the
-        // self-test only checks `$00`, so whether the stack follows
-        // (or the whole aux moves to upper aux) is a guess.  Keeping
-        // the stack on the ALTZP side avoids the old rule's
-        // out-of-bounds indexing.
-        if addr < 0x0100 && self.sw.altzp && self.sw.c02b & 0x10 != 0 {
-            return AUX2_ZP;
-        }
         if self.aux_side(addr, write) {
-            AUX_RAM
+            self.aux_base()
         } else {
             MAIN_RAM
         }
@@ -902,60 +886,46 @@ impl BusState {
         }
     }
 
-    /// Reads `$C100`–`$FFFF` outside the soft-switch window: the slot-ROM
-    /// areas, the ROM image and the language-card windows.
-    ///
-    /// The card's ROM is the 16 KB `$C000`–`$FFFF` image the Mac
-    /// downloaded into the upper-main half (`FW_MAIN`, or D1/D2 after a
-    /// `$C029` access).  The LC window `$D000`–`$FFFF` reads LC RAM of
-    /// the ALTZP-selected bank when the LC switches enable RAM reads,
-    /// otherwise the ROM image.  The pages that an NMI changes are ROM even
-    /// then (measured on a real card for `$FFFA`).
-    fn rom_read(&self, addr: u16) -> u8 {
+    /// The RAM index of the firmware that shows at `$C100`–`$FFFF`: the
+    /// slot-ROM areas, the C8 space or the active ROM bank.
+    fn rom_index(&self, addr: u16) -> usize {
         let base = self.rom_base(addr);
         match addr {
-            // Slot-ROM areas: the slot-ROM bank when the internal ROM is
-            // switched off.
+            // The slots' pages, when the internal ROM is switched off
             0xC100..=0xC2FF | 0xC400..=0xC7FF if !self.sw.intcxrom => {
-                self.ram[FW_SLOT_ROMS + addr as usize - 0xC000]
+                FW_SLOT_ROMS + addr as usize - 0xC000
             }
-            0xC300..=0xC3FF if !self.sw.intc3rom => self.ram[FW_SLOT_ROMS + addr as usize - 0xC000],
-            // The C8 space: the internal ROM image when INTCXROM or
-            // INTC8ROM is set, otherwise the selected slot's `$C8xx` image (slot n at bank
-            // `$C800`+n·`$800` — slot 6 = the 5.25" Disk II code).
-            0xC800..=0xCFFF => self.ram[self.c8_index(addr, base)],
-            // The LC window: bank 1 = 12K (`$D000`–`$FFFF`), bank 2 =
-            // 4K (`$D000`–`$DFFF`), at the physical top of the ALTZP
-            // bank, when the LC switches enable RAM; otherwise the ROM
-            // image.  With bank 1 selected, `$D000` shows bank 1.
-            // [INF] the physical placement: only the Slinky can see
-            // it, and MAME's IIgs model (spec §5.1) puts bank 2 at
-            // `$C000` and bank 1 at `$D000` instead — this model keeps
-            // its own layout until the Slinky traffic proves one.
-            0xD000..=0xFFFF => {
-                if self.sw.lc_read && !self.is_nmi_page(addr) {
-                    self.ram[self.lc_index(addr)]
-                } else {
-                    self.ram[base + addr as usize - 0xC000]
-                }
-            }
-            _ => self.ram[base + addr as usize - 0xC000],
+            0xC300..=0xC3FF if !self.sw.intc3rom => FW_SLOT_ROMS + addr as usize - 0xC000,
+            0xC800..=0xCFFF => self.c8_index(addr, base),
+            _ => base + addr as usize - 0xC000,
         }
     }
 
-    /// Language card switch (any access): even addresses enable reading
-    /// and odd addresses enable writing; `$C088`+ selects bank 1.  The
-    /// IIe prewrite rule needs two accesses to the odd switches before
-    /// LC RAM writes are enabled, and stays latched until reset
-    /// (Sather, Understanding the Apple IIe).
-    fn lc_switch(&mut self, addr: u16) {
-        let a = addr & 0x0F;
-        if a & 0x08 != 0 {
-            self.sw.lc_prewrite = (self.sw.lc_prewrite + 1).min(2);
+    /// Reads `$C100`–`$FFFF`: the firmware, or the language card where its
+    /// switches enable RAM reads.  The pages that an NMI changes are firmware
+    /// even then (measured on a real card for `$FFFA`).
+    fn rom_read(&self, addr: u16) -> u8 {
+        if addr >= 0xD000 && self.sw.lc_read && !self.is_nmi_page(addr) {
+            self.ram[self.lc_index(addr)]
+        } else {
+            self.ram[self.rom_index(addr)]
         }
-        self.sw.lc_bank2 = a & 0x08 == 0;
-        self.sw.lc_read = matches!(a & 0x03, 0 | 3);
-        self.sw.lc_write = matches!(a & 0x03, 1 | 3);
+    }
+
+    /// Language card switch: `$C088`+ selects bank 1.  An access to an even
+    /// address protects the RAM.  Two reads of odd addresses in a row, the
+    /// prewrite, enable its writes (Sather, Understanding the Apple IIe;
+    /// checked on a real card).
+    fn lc_switch(&mut self, addr: u16, write: bool) {
+        self.sw.lc_bank2 = addr & 0x08 == 0;
+        self.sw.lc_read = matches!(addr & 0x03, 0 | 3);
+        let odd_read = addr & 0x01 != 0 && !write;
+        if addr & 0x01 == 0 {
+            self.sw.lc_write = false;
+        } else if odd_read && self.sw.lc_prewrite {
+            self.sw.lc_write = true;
+        }
+        self.sw.lc_prewrite = odd_read;
     }
 
     /// Reads the soft-switch window `$C000`–`$C0FF` (side effects!).  The
@@ -1058,7 +1028,7 @@ impl BusState {
             // II firmware reaches the IWM via `LDA $C08C,X` with
             // X=$60, i.e. $C0EC).
             0xC080..=0xC08F => {
-                self.lc_switch(addr);
+                self.lc_switch(addr, false);
                 self.kbd
             }
             // The Disk II soft switches are read-sensitive: the access
@@ -1150,14 +1120,12 @@ impl BusState {
                 self.sw.dhires = false;
             }
             0xC070 => self.trigger_paddles(),
-            // $C072: firmware writes $5A (paired with setting $C02B
-            // bits 4/5) or $00 (paired with clearing them).
             0xC072 => self.sw.c072 = val,
             // Aux memory-card bank select: host-emulated pseudo-device.
             0xC073 => {}
             // IOUDIS: not implemented on the card (TN AIIE #10).
             0xC07E | 0xC07F => {}
-            0xC080..=0xC08F => self.lc_switch(addr),
+            0xC080..=0xC08F => self.lc_switch(addr, true),
             // The Disk II switches act on writes too.
             0xC0E0..=0xC0E7 => {
                 let p = ((addr - 0xC0E0) / 2) as usize;
@@ -1262,59 +1230,23 @@ impl BusState {
         // accesses (see `c8_select`).
         self.c8_select(addr);
 
-        if let Some(kind) = self.trap_kind(addr, true) {
-            // The access takes effect and is latched for the host.
-            if matches!(addr, 0x0400..=0x0BFF | 0x2000..=0x5FFF) {
-                self.ram_write(addr, val);
-            } else {
-                self.io_write(addr, val);
-            }
-            self.latch(kind, addr, val, true);
-            #[cfg(feature = "iie-debug")]
-            if log_enabled!(Level::Debug)
-                && matches!(addr, 0xC000..=0xC0FF)
-                && self.last_io != Some((1, addr, val))
-            {
-                self.last_io = Some((1, addr, val));
-                log::debug!("IIe Card io write {:04X} <- {:02X}", addr, val);
-            }
-            return;
-        }
-
+        // A trapped access still takes effect.
+        let trap = self.trap_kind(addr, true).or_else(|| self.step_trap());
         match addr {
             0x0000..=0xBFFF => self.ram_write(addr, val),
             0xC000..=0xC0FF => self.io_write(addr, val),
-            // The LC write windows, or the ROM view write-through.
-            0xD000..=0xFFFF => {
-                if self.sw.lc_write && self.sw.lc_prewrite >= 2 {
-                    let i = self.lc_index(addr);
-                    self.ram[i] = val;
-                } else if self.host.ctrl & 0x10 != 0 {
-                    // `$0D` bit 4 (ROM write enable): the write lands in
-                    // the active ROM bank (the PFI code writes its own
-                    // alternate bank this way, after the `$C072` `$5A`
-                    // handshake; shim `$20F6`).
-                    let i = self.rom_base(addr) + addr as usize - 0xC000;
+            0xD000..=0xFFFF if self.sw.lc_write => {
+                let i = self.lc_index(addr);
+                self.ram[i] = val;
+            }
+            // `$0D` bit 4 write-enables the firmware.  Apple's alternate
+            // firmware gets it with `$C072`, for work space at `$C800`.
+            0xC100..=0xFFFF => {
+                if self.host.ctrl & 0x10 != 0 {
+                    let i = self.rom_index(addr);
                     self.ram[i] = val;
                 }
             }
-            // C8-space writes with `$C02B` bit 5 set land in the served
-            // image.  The evidence is the PFI: it sets `$C02B` bits
-            // 4+5 and then uses `$C800`–`$CFFF` as scratch RAM (it
-            // saves zero page `$80`–`$93` to `$CF94,X`, among others).
-            // No slot firmware writes its C8 space — the slot-2
-            // `INC $CFA0` is part of a copyright string.  The
-            // interrupt entry has already set INTCXROM by then, so the
-            // writes land in the internal C8.
-            0xC800..=0xCFFF => {
-                if self.sw.c02b & 0x20 != 0 {
-                    let i = self.c8_index(addr, self.rom_base(addr));
-                    self.ram[i] = val;
-                }
-            }
-            // Writes to the ROM image area are ignored (read-only to
-            // the 65C02; the host loads it through the Slinky).
-            _ => {}
         }
         #[cfg(feature = "iie-debug")]
         if log_enabled!(Level::Debug)
@@ -1324,7 +1256,7 @@ impl BusState {
             self.last_io = Some((1, addr, val));
             log::debug!("IIe Card io write {:04X} <- {:02X}", addr, val);
         }
-        if let Some(kind) = self.step_trap() {
+        if let Some(kind) = trap {
             self.latch(kind, addr, val, true);
         }
     }
@@ -1535,12 +1467,6 @@ pub struct PdsIIeCard {
 /// How many instructions the BRK trace ring keeps.
 #[cfg(feature = "iie-debug")]
 const TRACE_DEPTH: usize = 8192;
-
-/// The language-card physical layout (the A/B test switch): false =
-/// this model's original guess (bank 1 at `$C000`, bank 2 at `$F000`),
-/// true = the MAME / IIgs Mega II layout (spec §5.1: bank 2 at `$C000`,
-/// bank 1 at `$D000`, `$E000` at `$E000`).
-const LC_BANK2_AT_C000: bool = false;
 
 /// The bank names for the bank log (`bank_tag`).
 #[cfg(feature = "iie-debug")]
@@ -3176,7 +3102,7 @@ mod tests {
         {
             let s = card.cpu.bus.state.borrow();
             assert_eq!(s.ram[FW_MAIN + 0x1000], 0x00);
-            assert_eq!(s.ram[MAIN_RAM + 0xC000], 0x00);
+            assert_eq!(s.ram[MAIN_RAM + 0xD000], 0x00);
         }
 
         // LDA #$55 / STA $D000 (no LC write enabled) / JMP $0805.
@@ -3190,27 +3116,26 @@ mod tests {
         {
             let s = card.cpu.bus.state.borrow();
             // The write went nowhere: the LC RAM is untouched.
-            assert_eq!(s.ram[MAIN_RAM + 0xC000], 0x00);
+            assert_eq!(s.ram[MAIN_RAM + 0xD000], 0x00);
         }
 
-        // The IIe prewrite rule: two accesses to the odd ($C088+)
-        // switches in a row, then the write switch — STA $D000 lands in
-        // the LC RAM (physical main $C000).
+        // The IIe prewrite rule: after two reads of an odd switch in a
+        // row, STA $D000 lands in the LC RAM (bank 1, main $D000).
         load_program(
             &mut card,
             0x0800,
             &[
-                0xA9, 0x0B, 0x8D, 0x8B, 0xC0, // LDA #$0B / STA $C08B
-                0x8D, 0x8B, 0xC0, // STA $C08B (prewrite rule)
+                0xAD, 0x8B, 0xC0, // LDA $C08B
+                0xAD, 0x8B, 0xC0, // LDA $C08B
                 0xA9, 0x55, 0x8D, 0x00, 0xD0, // LDA #$55 / STA $D000
-                0x4C, 0x0C, 0x08, // JMP $080C
+                0x4C, 0x0B, 0x08, // JMP $080B
             ],
         );
         card.cpu.reset_pc(0x0800);
         run(&mut card, 20);
         {
             let s = card.cpu.bus.state.borrow();
-            assert_eq!(s.ram[MAIN_RAM + 0xC000], 0x55);
+            assert_eq!(s.ram[MAIN_RAM + 0xD000], 0x55);
             // The ROM image is untouched.
             assert_eq!(s.ram[FW_MAIN + 0x1000], 0x00);
         }
@@ -3465,6 +3390,68 @@ mod tests {
         s.write(0xC006, 0);
         assert_eq!(s.read(0xC800), 0x56);
         assert_eq!(cfff(&mut s, false), 0x17);
+    }
+
+    /// Where the 65C02's stores land (measured on a real card).
+    #[test]
+    fn stores_land_as_on_a_real_card() {
+        const ALTZP: u16 = 0xC009;
+        const RAMWRT: u16 = 0xC005;
+        const STORE80: u16 = 0xC001;
+        const PAGE2: u16 = 0xC055;
+        const INTCX: u16 = 0xC007;
+        const ALT_FW: u16 = 0xC029;
+        const LC2: u16 = 0xC083;
+        const LC1: u16 = 0xC08B;
+        /// The store, the switches written before it, the language card switch
+        /// read twice before it; where it lands with $0D = 0, 4 and $10
+        type Case<'a> = (u16, &'a [u16], Option<u16>, [Option<usize>; 3]);
+        let lc_aux = [ALTZP];
+        #[rustfmt::skip]
+        let cases: &[Case] = &[
+            (0x0080, &[], None, [Some(0x0_0080); 3]),
+            (0x0080, &[ALTZP], None, [Some(0x1_0080), Some(0x3_0080), Some(0x1_0080)]),
+            (0x0180, &[ALTZP], None, [Some(0x1_0180), Some(0x3_0180), Some(0x1_0180)]),
+            (0x0300, &[], None, [Some(0x0_0300); 3]),
+            (0x0300, &[RAMWRT], None, [Some(0x1_0300), Some(0x3_0300), Some(0x1_0300)]),
+            (0x0410, &[STORE80, PAGE2], None, [Some(0x1_0410), Some(0x3_0410), Some(0x1_0410)]),
+            (0xD010, &[], Some(LC2), [Some(0x0_C010); 3]),
+            (0xD010, &[], Some(LC1), [Some(0x0_D010); 3]),
+            (0xE010, &[], Some(LC2), [Some(0x0_E010); 3]),
+            (0xD010, &lc_aux, Some(LC2), [Some(0x1_C010), Some(0x3_C010), Some(0x1_C010)]),
+            (0xD010, &lc_aux, Some(LC1), [Some(0x1_D010), Some(0x3_D010), Some(0x1_D010)]),
+            (0xE010, &lc_aux, Some(LC1), [Some(0x1_E010), Some(0x3_E010), Some(0x1_E010)]),
+            (0xD110, &[], None, [None, None, Some(0x2_1110)]),
+            (0xD110, &[ALT_FW], None, [None, None, Some(0x2_5110)]),
+            (0xC110, &[], None, [None, None, Some(0x2_C110)]),
+            (0xC110, &[INTCX], None, [None, None, Some(0x2_0110)]),
+            (0xC810, &[0xC4A0], None, [None, None, Some(0x2_E010)]),
+            (0xC810, &[INTCX], None, [None, None, Some(0x2_0810)]),
+            // $C083 only once, and written
+            (0xD010, &[LC2, LC2], None, [None, None, Some(0x2_1010)]),
+        ];
+        for &(addr, switches, lc, expected) in cases {
+            for (ctrl, expected) in [0x00, 0x04, 0x10].into_iter().zip(expected) {
+                // $C02B bits 4 to 7 change nothing
+                for c02b in [0x00, 0xF0] {
+                    let card = PdsIIeCard::new();
+                    let mut s = card.cpu.bus.state.borrow_mut();
+                    s.host.ctrl2 = 0x88;
+                    s.write(0xC02B, c02b);
+                    for &switch in switches {
+                        s.write(switch, 0);
+                    }
+                    if let Some(lc) = lc {
+                        s.read(lc);
+                        s.read(lc);
+                    }
+                    s.host.ctrl = ctrl;
+                    s.write(addr, 0x5A);
+                    let landed = s.ram.iter().position(|&b| b == 0x5A);
+                    assert_eq!(landed, expected, "{addr:04X} {switches:04X?} {ctrl:02X}");
+                }
+            }
+        }
     }
 
     /// Until the RTI, an NMI handler has the pages `$D0` and `$FF` of the
@@ -4023,11 +4010,8 @@ mod tests {
         run(&mut card, 2);
         assert_eq!(card.cpu.regs.pc, 0x200C); // back in the wait loop
 
-        // Step 13: $0D bit 2 disables ALTZP (the self-test only proves
-        // ALTZP; extending the bit to RAMRD/RAMWRT/80STORE is a guess).
-        // The program stores $AA to $00 with ALTZP on and reports $00
-        // back; with bit 2 set the store lands in main, otherwise in
-        // aux.
+        // Step 13: with $0D bit 2 the aux accesses go to upper aux.  The
+        // program stores $AA to $00 with ALTZP on, then reports main's $00.
         card.host_write(0x0D, 1, 0x00).unwrap();
         hw16(&mut card, 0x1C, 0x0000);
         card.host_write(0x10, 1, 0x11).unwrap(); // main[0]
@@ -4044,10 +4028,13 @@ mod tests {
         card.host_write(0x0D, 1, 0x04).unwrap();
         card.cpu.reset_pc(0x2000);
         wait_trap(&mut card);
-        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0xAA); // main
+        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x11); // main
         card.host_write(0x0C, 1, 0x00).unwrap();
         hw16(&mut card, 0x1C, 0x0000);
-        card.host_write(0x10, 1, 0x11).unwrap(); // main[0] again
+        assert_eq!(card.host_read(0x11, 1).unwrap(), 0x22); // aux[0]
+        card.host_write(0x0D, 1, 0x08).unwrap();
+        hw16(&mut card, 0x1C, 0x0000);
+        assert_eq!(card.host_read(0x11, 1).unwrap(), 0xAA); // upper aux[0]
         card.host_write(0x0D, 1, 0x00).unwrap();
         card.cpu.reset_pc(0x2000);
         wait_trap(&mut card);
@@ -4146,57 +4133,6 @@ mod tests {
         wait_trap(&mut card); // the pass code
         assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x00);
         card.host_write(0x0C, 1, 0x00).unwrap();
-
-        // LC RAM (unverified layout, marked [INF] in the model): two
-        // $C08B accesses enable bank-1 writes ($E000 → phys $D000,
-        // $D000 → phys $C000); $C083 selects bank 2 ($D000 → $F000).
-        load_program(
-            &mut card,
-            0x2000,
-            &[
-                0x8D, 0x8B, 0xC0, 0x8D, 0x8B, 0xC0, 0xA9, 0x33, 0x8D, 0x00, 0xE0, 0xA9, 0x44, 0x8D,
-                0x00, 0xD0, 0x4C, 0x10, 0x20,
-            ],
-        );
-        card.cpu.reset_pc(0x2000);
-        run(&mut card, 20);
-        assert_eq!(card.cpu.regs.pc, 0x2010);
-        hw16(&mut card, 0x1C, 0xC000);
-        assert_eq!(card.host_read(0x10, 1).unwrap(), 0x44);
-        hw16(&mut card, 0x1C, 0xD000);
-        assert_eq!(card.host_read(0x10, 1).unwrap(), 0x33);
-        load_program(
-            &mut card,
-            0x2000,
-            &[
-                0x8D, 0x83, 0xC0, 0xA9, 0x55, 0x8D, 0x00, 0xD0, 0xAD, 0x00, 0xD0, 0x8D, 0x7D, 0xC0,
-                0x4C, 0x0E, 0x20,
-            ],
-        );
-        card.cpu.reset_pc(0x2000);
-        wait_trap(&mut card);
-        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x55);
-        card.host_write(0x0C, 1, 0x00).unwrap();
-        hw16(&mut card, 0x1C, 0xF000);
-        assert_eq!(card.host_read(0x10, 1).unwrap(), 0x55);
-
-        // $C02B bit 4 with ALTZP selects a second zero page in the
-        // upper-aux half.
-        load_program(
-            &mut card,
-            0x2000,
-            &[
-                0xA9, 0x10, 0x8D, 0x2B, 0xC0, 0xA9, 0x01, 0x8D, 0x09, 0xC0, 0xA9, 0x77, 0x85, 0x00,
-                0x4C, 0x0E, 0x20,
-            ],
-        );
-        card.cpu.reset_pc(0x2000);
-        run(&mut card, 12);
-        assert_eq!(card.cpu.regs.pc, 0x200E);
-        card.host_write(0x0D, 1, 0x08).unwrap();
-        hw16(&mut card, 0x1C, 0xFF00);
-        assert_eq!(card.host_read(0x11, 1).unwrap(), 0x77);
-        card.host_write(0x0D, 1, 0x00).unwrap();
 
         // Step 17: $20 = $0802 (stop).
         hw16(&mut card, 0x20, 0x0802);
