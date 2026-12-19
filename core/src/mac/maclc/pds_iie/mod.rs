@@ -266,15 +266,23 @@ pub const DECL_ROM: [u8; 512] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// The 65C02's clock in normal mode: a IIe's average, 14.31818 MHz × 65 / 912
-/// (Apple: 1.02 MHz)
-const NORMAL_HZ: i64 = 1_020_484;
-/// Its effective clock in fast mode, `$C02B` bit 2 (Apple: 1.9 MHz). The fast
-/// clock is probably 14.31818 MHz / 7 (2.046 MHz), with the Gemini's RAM
-/// refresh stealing cycles, as on the IIGS [INF]
-const FAST_HZ: i64 = 1_900_000;
+/// The card's own crystal, the Apple IIe's 14.318 MHz, in Hz
+const CRYSTAL_HZ: i64 = 14_318_180;
+/// The 65C02's clock in normal mode, without the long cycle that an Apple IIe
+/// makes once in 65 (measured on a real card)
+const NORMAL_HZ: i64 = CRYSTAL_HZ / 14;
+/// Its effective clock in fast mode, `$C02B` bit 2: one cycle in 32 is lost
+/// (measured on a real card), probably to refresh the RAM [INF]
+const FAST_HZ: i64 = CRYSTAL_HZ / 7 * 31 / 32;
 
-/// C16M, which clocks the card, in Hz
+/// The IWM's clock is half the crystal's, whatever the speed of the 65C02.
+/// These are its clocks in a cycle of the 65C02, in 31sts because of the cycles
+/// lost in fast mode.
+const IWM_CLOCK_FRACTION: Ticks = 31;
+const IWM_CLOCKS_NORMAL: Ticks = 7 * IWM_CLOCK_FRACTION;
+const IWM_CLOCKS_FAST: Ticks = 7 * 32 / 2;
+
+/// C16M, in which the machine counts the card's time, in Hz
 const C16M_HZ: i64 = C16M_FREQUENCY as i64;
 
 /// A paddle timer's length per count of PREAD, in normal-mode cycles:
@@ -625,6 +633,8 @@ struct BusState {
     motor_on: bool,
     /// The Disk II controller + two 5.25" drives.
     disk: DiskII,
+    /// The part of an IWM clock not given to `disk` yet, in 31sts
+    iwm_fraction: Ticks,
 
     // --- Debug log state (iie-debug)
     /// Last logged 65C02 I/O access (0 = read, 1 = write, address,
@@ -1273,6 +1283,31 @@ impl BusState {
         }
     }
 
+    /// Whether the 65C02 runs in fast mode.  While the motor switch is on, it
+    /// runs at normal speed (measured on a real card).
+    fn is_fast(&self) -> bool {
+        self.sw.c02b & 0x04 != 0 && !self.motor_on
+    }
+
+    /// The 65C02's clock, in Hz
+    fn clock_hz(&self) -> i64 {
+        if self.is_fast() { FAST_HZ } else { NORMAL_HZ }
+    }
+
+    /// Gives the IWM and the drives the time of `cycles` cycles of the 65C02.
+    fn tick_disk(&mut self, cycles: Ticks) {
+        let clocks = if self.is_fast() {
+            IWM_CLOCKS_FAST
+        } else {
+            IWM_CLOCKS_NORMAL
+        };
+        self.iwm_fraction += cycles * clocks;
+        let motor = self.motor_on;
+        self.disk
+            .tick(self.iwm_fraction / IWM_CLOCK_FRACTION, motor);
+        self.iwm_fraction %= IWM_CLOCK_FRACTION;
+    }
+
     /// The packed video-switch byte for the host register `$08` (the
     /// self-test checks `$FF` after the eight "set" writes and `$00`
     /// after the eight "clear" writes).  The bit order is the driver's
@@ -1402,17 +1437,11 @@ impl Bus6502 for PdsIIeBus {
     /// and the Disk II spindle.
     fn tick(&mut self, cycles: Ticks) -> Result<Ticks> {
         let mut s = self.state.borrow_mut();
-        let hz = if s.sw.c02b & 0x04 != 0 {
-            FAST_HZ
-        } else {
-            NORMAL_HZ
-        };
-        let ns = (cycles as i64 * 1_000_000_000 / hz) as u32;
+        let ns = (cycles as i64 * 1_000_000_000 / s.clock_hz()) as u32;
         for p in s.paddle.iter_mut().flatten() {
             *p = p.saturating_sub(ns);
         }
-        let motor = s.motor_on;
-        s.disk.tick(cycles, motor);
+        s.tick_disk(cycles);
         Ok(cycles)
     }
 
@@ -2014,7 +2043,7 @@ impl PdsIIeCard {
             // In reset the 65C02 still does bus cycles, and they trap too.
             s.latch(kind, self.cpu.regs.pc, 0, false);
         }
-        let fast = s.sw.c02b & 0x04 != 0;
+        let hz = s.clock_hz();
         // The speaker kept its level since the previous tick.
         if s.sw.speaker {
             self.speaker_high += ticks;
@@ -2030,8 +2059,6 @@ impl PdsIIeCard {
         if !run {
             return Ok(());
         }
-
-        let hz = if fast { FAST_HZ } else { NORMAL_HZ };
 
         self.clock_acc += ticks as i64 * hz;
         while self.clock_acc >= C16M_HZ {
@@ -2055,7 +2082,12 @@ impl PdsIIeCard {
             // One CPU cycle's worth of host time was charged on the loop
             // entry; charge the rest of the cycles (step() returns the
             // count; 0 while suspended).
+            let stopped = self.cpu.bus.is_suspended();
             let cyc = self.cpu.step()?;
+            if stopped {
+                // The disk goes on turning
+                self.cpu.bus.state.borrow_mut().tick_disk(1);
+            }
             self.clock_acc -= cyc.saturating_sub(1) as i64 * C16M_HZ;
             #[cfg(feature = "iie-debug")]
             {
@@ -2908,12 +2940,18 @@ mod tests {
     fn cpu_cycles_follow_host_time() {
         // NOP / NOP / NOP / JMP $1000
         let program = [0xEA, 0xEA, 0xEA, 0x4C, 0x00, 0x10];
-        for (fast, hz) in [(false, NORMAL_HZ), (true, FAST_HZ)] {
+        for (c02b, motor_on, hz) in [
+            (0x00, false, NORMAL_HZ),
+            (0x04, false, FAST_HZ),
+            (0x04, true, NORMAL_HZ),
+        ] {
             let mut card = PdsIIeCard::new();
             load_program(&mut card, 0x1000, &program);
             run_program(&mut card, 0x1000);
-            if fast {
-                card.cpu.bus.state.borrow_mut().sw.c02b |= 0x04;
+            {
+                let mut s = card.cpu.bus.state.borrow_mut();
+                s.sw.c02b = c02b;
+                s.motor_on = motor_on;
             }
             let start = card.cpu.cycles;
             // A tenth of a second
@@ -2922,6 +2960,33 @@ mod tests {
             }
             let cycles = (card.cpu.cycles - start) as i64;
             assert!((cycles - hz / 10).abs() <= 3, "{cycles} cycles at {hz} Hz");
+        }
+    }
+
+    /// The disk turns at its own speed, whatever the 65C02 does.
+    #[test]
+    fn disk_time_follows_host_time() {
+        // STA $C07D, which stops it, or JMP $1000
+        for (program, c02b) in [
+            ([0x8D, 0x7D, 0xC0], 0x00),
+            ([0x4C, 0x00, 0x10], 0x00),
+            ([0x4C, 0x00, 0x10], 0x04),
+        ] {
+            let mut card = PdsIIeCard::new();
+            load_program(&mut card, 0x1000, &program);
+            run_program(&mut card, 0x1000);
+            card.cpu.bus.state.borrow_mut().sw.c02b = c02b;
+            let disk_runs = |card: &PdsIIeCard| card.cpu.bus.state.borrow().disk.active(false);
+
+            // The delay after motor off: 2^23 clocks of 7.159 MHz, 1.17 s
+            card.cpu.bus.state.borrow_mut().disk.tick(0, true);
+            let mut ticks = 0;
+            while disk_runs(&card) {
+                card.run(160).unwrap();
+                ticks += 160;
+            }
+            let ms = ticks * 1000 / C16M_FREQUENCY;
+            assert!((1171..=1172).contains(&ms), "{ms} ms");
         }
     }
 

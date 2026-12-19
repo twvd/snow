@@ -1089,6 +1089,7 @@ card that uses it. Apple's advice is to remove the extension. [TIL 11362]
 
 - What `$C02B` bits 7-4 are for, `$0D` bit 5, and `$21` bit 0. No effect was found.
 - The exact end of the part of the alternate firmware that shows during an NMI.
+- Whether the paddle timers go on while the 65C02 is stopped in a trap. In Snow they don't.
 - Host calls `$05` and `$07`.
 - How the mouse in slot 4 reaches the Mac.
 - The register access times on Macs other than the LC III.
