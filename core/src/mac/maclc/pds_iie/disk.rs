@@ -907,7 +907,7 @@ impl DiskII {
     /// The selected drive's spindle turns with them.  The cells run
     /// with no drive too: the SmartPort send waits on the write
     /// shifter's ready and underrun flags with no time limit, even
-    /// when nothing is connected (§9.0.1).
+    /// when nothing is connected (docs/misc/apple-iie-card.md, section 11.2).
     pub fn tick(&mut self, cycles: Ticks, motor: bool) {
         if motor {
             // Mode bit 2 set: the motor stops immediately.
