@@ -40,6 +40,35 @@ impl<'a> Iterator for BusIterator<'a> {
     }
 }
 
+/// What the CPU does between two decisions: an instruction, or one of the
+/// sequences that take its place
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Activity {
+    Instruction,
+    /// The sequence of an interrupt, with the address of its vector
+    Interrupt(Address),
+    Reset,
+}
+
+/// The most cycles of an activity
+const MAX_CYCLES: usize = 16;
+
+/// The cycles that the activity in progress has done.
+///
+/// The bus can suspend the CPU at any cycle, but the core runs an activity in
+/// one go. So when the CPU is resumed, it starts the activity again with the
+/// registers it had before. The cycles done before take the values they had
+/// then, and don't reach the bus again.
+#[derive(Default, Serialize, Deserialize)]
+struct CycleLog {
+    /// The values read, in the order of the cycles (0 for other cycles)
+    values: [u8; MAX_CYCLES],
+    /// The number of cycles done
+    done: usize,
+    /// The number of cycles that this run of the activity went through
+    pos: usize,
+}
+
 /// 6502-family CPU
 #[derive(Serialize, Deserialize)]
 pub struct Cpu<TBus: Bus6502> {
@@ -54,9 +83,13 @@ pub struct Cpu<TBus: Bus6502> {
     /// Halted by STP until reset.
     stopped: bool,
 
-    /// A trapped read suspended the bus mid-instruction: when the bus
-    /// resumes the CPU, the whole instruction is re-executed.
+    /// The bus suspended the CPU in this run of the activity: what is left of
+    /// the run has no effect.
     suspended: bool,
+
+    /// The activity to finish once the bus resumes the CPU
+    unfinished: Option<Activity>,
+    log: CycleLog,
 
     nmi_edge: bool,
 
@@ -107,6 +140,8 @@ where
             wait_for_int: false,
             stopped: false,
             suspended: false,
+            unfinished: None,
+            log: CycleLog::default(),
             nmi_edge: false,
             intvec_cop,
             intvec_brk,
@@ -118,6 +153,8 @@ where
 
     pub fn new(bus: TBus, variant: Variant) -> Self {
         let mut cpu = Self::_new(bus, variant);
+        cpu.reset_pc(0);
+        cpu.regs.s = 0x0100;
         cpu.reset();
         cpu
     }
@@ -128,9 +165,27 @@ where
         cpu
     }
 
+    /// Resets the CPU: the next steps run the reset sequence.
     pub fn reset(&mut self) {
-        let pc = self.read16_tick_a16(self.vec_reset);
-        self.reset_pc(pc);
+        self.stopped = false;
+        self.wait_for_int = false;
+        self.nmi_edge = false;
+        self.log.done = 0;
+        self.unfinished = Some(Activity::Reset);
+    }
+
+    /// The reset sequence: that of an interrupt, with reads of the stack in
+    /// place of the writes
+    fn reset_sequence(&mut self) {
+        for _ in 0..3 {
+            self.read_tick(self.regs.get_full_pc());
+        }
+        for _ in 0..3 {
+            let addr = 0x0100 | self.regs.read_dec(Register::SL);
+            self.read_tick(Address::from(addr));
+        }
+        self.regs.pc = self.read16_tick_a16(self.vec_reset);
+        self.regs.write_flags(&[(Flag::I, true), (Flag::D, false)]);
     }
 
     pub fn reset_pc(&mut self, pc: u16) {
@@ -142,7 +197,7 @@ where
         self.regs.s = 0x01FF;
         self.regs.emulation = true;
         self.stopped = false;
-        self.suspended = false;
+        self.unfinished = None;
         self.wait_for_int = false;
         self.nmi_edge = false;
     }
@@ -206,7 +261,9 @@ where
         Ok(instr)
     }
 
-    /// Executes one CPU step (one instruction).
+    /// Executes one CPU step: an instruction, an interrupt sequence or the
+    /// reset sequence, or the part of it up to the cycle where the bus suspends
+    /// the CPU. Returns the cycles that took.
     pub fn step(&mut self) -> Result<Ticks> {
         let start_cycles = self.cycles;
 
@@ -221,6 +278,58 @@ where
             return Ok(0);
         }
 
+        let activity = match self.unfinished.take() {
+            Some(activity) => {
+                // The bus has the last word on the cycle it suspended
+                if let Some(last) = self.log.done.checked_sub(1) {
+                    self.log.values[last] = self.bus.resumed_read(self.log.values[last]);
+                }
+                activity
+            }
+            None => {
+                self.log.done = 0;
+                match self.next_activity()? {
+                    Some(activity) => activity,
+                    None => return Ok(0),
+                }
+            }
+        };
+
+        self.log.pos = 0;
+        let snapshot = self.regs.clone();
+        match activity {
+            Activity::Instruction => {
+                let instr = self.fetch_next_instr()?;
+                if !self.suspended {
+                    self.regs.pc = self.regs.pc.wrapping_add(instr.len as u16);
+                    self.execute_instruction(&instr)?;
+                }
+            }
+            Activity::Interrupt(vector) => self.dispatch_interrupt(vector, false)?,
+            Activity::Reset => self.reset_sequence(),
+        }
+
+        if self.suspended {
+            self.suspended = false;
+            self.regs = snapshot;
+            self.unfinished = Some(activity);
+        } else if !self.variant.is_65816() {
+            // P bit 5 is hardwired to 1 on the 6502 and 65C02.
+            self.regs.p |= 0x20;
+        }
+
+        Ok(self.cycles - start_cycles)
+    }
+
+    /// Whether the bus suspended the CPU before the end of an instruction or of
+    /// another sequence.
+    pub fn is_unfinished(&self) -> bool {
+        self.unfinished.is_some()
+    }
+
+    /// Decides what comes next: an interrupt, the next instruction, or nothing
+    /// while the CPU waits for an interrupt.
+    fn next_activity(&mut self) -> Result<Option<Activity>> {
         let nmi_state = self.bus.get_nmi();
 
         if !nmi_state {
@@ -229,26 +338,13 @@ where
 
         if nmi_state && !self.nmi_edge {
             self.nmi_edge = true;
-            if self.wait_for_int {
-                if self.verbose {
-                    println!("{} CPU awoken (NMI)", self.cycles);
-                }
-                self.tick_bus(2)?;
-                self.wait_for_int = false;
-                self.verbose_wai = false;
-            }
-            self.dispatch_interrupt(self.intvec_nmi, false)?;
-        } else if self.bus.get_int() {
-            if self.wait_for_int {
-                if self.verbose {
-                    println!("{} CPU awoken (INT)", self.cycles);
-                }
-                self.tick_bus(2)?;
-                self.wait_for_int = false;
-                self.verbose_wai = false;
-            }
+            self.wake_up("NMI")?;
+            return Ok(Some(Activity::Interrupt(self.intvec_nmi)));
+        }
+        if self.bus.get_int() {
+            self.wake_up("INT")?;
             if !self.regs.test_flag(Flag::I) {
-                self.dispatch_interrupt(self.intvec_int, false)?;
+                return Ok(Some(Activity::Interrupt(self.intvec_int)));
             }
         } else if self.wait_for_int {
             if self.verbose && !self.verbose_wai {
@@ -256,49 +352,61 @@ where
                 println!("{} CPU waiting for interrupt...", self.cycles);
                 self.verbose_wai = true;
             }
-            self.tick_bus(1)?;
-            return Ok(0);
+            self.run_bus(1)?;
+            return Ok(None);
         }
 
         if self.verbose {
             println!("{}", self.dump_state());
         }
-
-        // Snapshot for the trap rewind: a trapped read halts the bus
-        // mid-instruction, and the instruction re-executes from its
-        // start once the bus resumes the CPU.
-        let snapshot = self.regs.clone();
-
-        let instr = self.fetch_next_instr()?;
-
-        self.regs.pc = self.regs.pc.wrapping_add(instr.len as u16);
-        self.execute_instruction(&instr)?;
-
-        if self.suspended {
-            self.regs = snapshot;
-            self.cycles = start_cycles;
-            self.suspended = false;
-            return Ok(0);
-        }
-
-        // P bit 5 is hardwired to 1 on the 6502 and 65C02.
-        if !self.variant.is_65816() {
-            self.regs.p |= 0x20;
-        }
-
-        let cycles = self.cycles - start_cycles;
-
-        Ok(cycles)
+        Ok(Some(Activity::Instruction))
     }
 
-    /// Tick peripherals
-    fn tick_bus(&mut self, cycles: Ticks) -> Result<()> {
-        if cycles == 0 {
-            return Ok(());
+    /// Ends a WAI.
+    fn wake_up(&mut self, line: &str) -> Result<()> {
+        if self.wait_for_int {
+            if self.verbose {
+                println!("{} CPU awoken ({})", self.cycles, line);
+            }
+            self.run_bus(2)?;
+            self.wait_for_int = false;
+            self.verbose_wai = false;
+        }
+        Ok(())
+    }
+
+    /// Runs `cycles` cycles of the peripherals.
+    fn run_bus(&mut self, cycles: Ticks) -> Result<()> {
+        self.cycles += self.bus.tick(cycles)?;
+        Ok(())
+    }
+
+    /// Does the next cycle of the activity, or takes it from the log if it was
+    /// done before the bus suspended the CPU. Does nothing once the bus has
+    /// suspended the CPU in this run.
+    fn cycle(&mut self, access: impl FnOnce(&mut TBus) -> u8) -> Result<u8> {
+        if self.suspended {
+            return Ok(0);
+        }
+        let pos = self.log.pos;
+        self.log.pos += 1;
+        if pos < self.log.done {
+            return Ok(self.log.values[pos]);
         }
 
-        let cycles_taken = self.bus.tick(cycles)?;
-        self.cycles += cycles_taken;
+        let val = access(&mut self.bus);
+        self.run_bus(1)?;
+        self.log.values[pos] = val;
+        self.log.done = pos + 1;
+        self.suspended = self.bus.is_suspended();
+        Ok(val)
+    }
+
+    /// Internal cycles, in which the core doesn't use the bus
+    fn tick_bus(&mut self, cycles: Ticks) -> Result<()> {
+        for _ in 0..cycles {
+            self.cycle(|_| 0)?;
+        }
         Ok(())
     }
 
@@ -311,31 +419,16 @@ where
     /// Reads a memory location, saying what the read is for, while
     /// ticking peripherals for the access time.
     fn read_tick_kind(&mut self, addr: Address, kind: ReadKind) -> u8 {
-        // Accesses after a trapped read within the same instruction are
-        // suppressed; the instruction will be re-executed on resume.
-        if self.suspended {
-            return 0;
-        }
-
-        let v = self.bus.read(addr, kind);
-        self.tick_bus(1).unwrap();
-        if self.bus.is_suspended() {
-            // The bus latched a trap on this read: halt and rewind the
-            // instruction (see step()).
-            self.suspended = true;
-        }
-        v
+        self.cycle(|bus| bus.read(addr, kind)).unwrap()
     }
 
     /// Reads 16-bits from a memory location while ticking
     /// peripherals for the access time.
     /// Address wraps at 16-bits.
     fn read16_tick_a16(&mut self, addr: Address) -> u16 {
-        let mut v = self.bus.read(addr, ReadKind::Data) as u16;
-        self.tick_bus(1).unwrap();
+        let mut v = self.read_tick(addr) as u16;
         let hi_addr = addr & 0xFFFF0000 | Address::from((addr as u16).wrapping_add(1));
-        v |= (self.bus.read(hi_addr, ReadKind::Data) as u16) << 8;
-        self.tick_bus(1).unwrap();
+        v |= (self.read_tick(hi_addr) as u16) << 8;
         v
     }
 
@@ -343,11 +436,9 @@ where
     /// JMP ($12FF)-style page wrap: the high byte is read from the same
     /// page as the low byte.
     fn read16_tick_page_wrap(&mut self, addr: Address) -> u16 {
-        let lo = self.bus.read(addr, ReadKind::Data) as u16;
-        self.tick_bus(1).unwrap();
+        let lo = self.read_tick(addr) as u16;
         let hi_addr = (addr & !0xFF) | (addr.wrapping_add(1) & 0xFF);
-        let hi = self.bus.read(hi_addr, ReadKind::Data) as u16;
-        self.tick_bus(1).unwrap();
+        let hi = self.read_tick(hi_addr) as u16;
         lo | hi << 8
     }
 
@@ -355,11 +446,9 @@ where
     /// peripherals for the access time.
     /// Address wraps at 24-bits.
     fn read16_tick_a24(&mut self, addr: Address) -> u16 {
-        let mut v = self.bus.read(addr, ReadKind::Data) as u16;
-        self.tick_bus(1).unwrap();
+        let mut v = self.read_tick(addr) as u16;
         let hi_addr = addr.wrapping_add(1);
-        v |= (self.bus.read(hi_addr, ReadKind::Data) as u16) << 8;
-        self.tick_bus(1).unwrap();
+        v |= (self.read_tick(hi_addr) as u16) << 8;
         v
     }
 
@@ -368,39 +457,31 @@ where
     /// Address wraps at 16-bits.
     #[cfg(feature = "w65816")]
     fn read24_tick_a16(&mut self, addr: Address) -> u32 {
-        let mut v = self.bus.read(addr, ReadKind::Data) as u32;
-        self.tick_bus(1).unwrap();
+        let mut v = self.read_tick(addr) as u32;
         let mid_addr = addr & 0xFFFF0000 | Address::from((addr as u16).wrapping_add(1));
-        v |= (self.bus.read(mid_addr, ReadKind::Data) as u32) << 8;
-        self.tick_bus(1).unwrap();
+        v |= (self.read_tick(mid_addr) as u32) << 8;
         let hi_addr = addr & 0xFFFF0000 | Address::from((addr as u16).wrapping_add(2));
-        v |= (self.bus.read(hi_addr, ReadKind::Data) as u32) << 16;
-        self.tick_bus(1).unwrap();
+        v |= (self.read_tick(hi_addr) as u32) << 16;
         v
     }
 
     /// Writes a memory location while ticking peripherals
     /// for the access time.
     fn write_tick(&mut self, addr: Address, val: u8) {
-        // Accesses after a trapped read within the same instruction are
-        // suppressed; the instruction will be re-executed on resume.
-        if self.suspended {
-            return;
-        }
-
-        self.bus.write(addr, val);
-        self.tick_bus(1).unwrap();
+        self.cycle(|bus| {
+            bus.write(addr, val);
+            0
+        })
+        .unwrap();
     }
 
     /// Writes 16-bit (LE) to a memory location while ticking
     /// peripherals for the access time.
     /// 16-bit address wrap.
     fn write16_tick_a16(&mut self, addr: Address, val: u16) {
-        self.bus.write(addr, (val & 0xFF) as u8);
-        self.tick_bus(1).unwrap();
+        self.write_tick(addr, (val & 0xFF) as u8);
         let hi_addr = addr & 0xFFFF0000 | Address::from((addr as u16).wrapping_add(1));
-        self.bus.write(hi_addr, (val >> 8) as u8);
-        self.tick_bus(1).unwrap();
+        self.write_tick(hi_addr, (val >> 8) as u8);
     }
 
     /// Writes 16-bit (LE) to a memory location while ticking
@@ -408,21 +489,17 @@ where
     /// 16-bit address wrap, descending temporal order.
     fn write16_tick_a16_desc(&mut self, addr: Address, val: u16) {
         let hi_addr = addr & 0xFFFF0000 | Address::from((addr as u16).wrapping_add(1));
-        self.bus.write(hi_addr, (val >> 8) as u8);
-        self.tick_bus(1).unwrap();
-        self.bus.write(addr, (val & 0xFF) as u8);
-        self.tick_bus(1).unwrap();
+        self.write_tick(hi_addr, (val >> 8) as u8);
+        self.write_tick(addr, (val & 0xFF) as u8);
     }
 
     /// Writes 16-bit (LE) to a memory location while ticking
     /// peripherals for the access time.
     /// 24-bit address wrap.
     fn write16_tick_a24(&mut self, addr: Address, val: u16) {
-        self.bus.write(addr, (val & 0xFF) as u8);
-        self.tick_bus(1).unwrap();
+        self.write_tick(addr, (val & 0xFF) as u8);
         let hi_addr = addr.wrapping_add(1);
-        self.bus.write(hi_addr, (val >> 8) as u8);
-        self.tick_bus(1).unwrap();
+        self.write_tick(hi_addr, (val >> 8) as u8);
     }
 
     /// Writes 16-bit (LE) to a memory location while ticking
@@ -430,10 +507,8 @@ where
     /// 24-bit address wrap, descending temporal order.
     fn write16_tick_a24_desc(&mut self, addr: Address, val: u16) {
         let hi_addr = addr.wrapping_add(1);
-        self.bus.write(hi_addr, (val >> 8) as u8);
-        self.tick_bus(1).unwrap();
-        self.bus.write(addr, (val & 0xFF) as u8);
-        self.tick_bus(1).unwrap();
+        self.write_tick(hi_addr, (val >> 8) as u8);
+        self.write_tick(addr, (val & 0xFF) as u8);
     }
 
     /// Writes 16-bit (LE) to a memory location while ticking

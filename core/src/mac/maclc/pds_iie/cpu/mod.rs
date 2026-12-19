@@ -21,11 +21,8 @@
 //!   the card can serve as the CPU's memory map.  Reads say whether they
 //!   fetch an opcode, as the 6502's SYNC pin does.
 //! * Suspend/halt support: the bus (the Gemini ASIC trap logic) can halt
-//!   the CPU between bus accesses and resume it later.  A trapped read
-//!   rewinds the current instruction so it re-executes once the bus
-//!   resumes the CPU (the resumed read consumes the latched trap and the
-//!   bus supplies the value the host wrote); a trapped write completes
-//!   the instruction and the CPU halts before the next one.
+//!   the CPU at any bus access and resume it later.  For a read, it can
+//!   change the value when it resumes the CPU.
 //! * 6502/65C02 semantics that differ from the 65816: page-1 stack,
 //!   8-bit registers, `$FFFA`–`$FFFF` vectors, zero-page indexed wrap,
 //!   the NMOS indirect-JMP page bug, the NMOS JSR push bug, NMOS decimal
@@ -116,6 +113,12 @@ pub trait Bus6502 {
     /// receiver code to its alternate firmware bank; other buses
     /// ignore this.
     fn set_int_bank(&mut self, _on: bool) {}
+
+    /// The CPU goes on after the access at which the bus suspended it.
+    /// `val` is what the access read. Returns what the CPU gets.
+    fn resumed_read(&mut self, val: u8) -> u8 {
+        val
+    }
 
     /// Whether the bus has suspended (halted) the CPU.
     ///
