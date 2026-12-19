@@ -968,6 +968,7 @@ impl Tickable for LcIIIBus {
 
         // The devices run at the native frequency, whatever the CPU is
         // overclocked to
+        let c16m_start = self.native_clock.c16m_ticks();
         let mut native_ticks = 0;
         let mut cpu = ticks;
         while cpu > 0 {
@@ -1001,7 +1002,7 @@ impl Tickable for LcIIIBus {
         // The card in the processor-direct slot is ticked at C16M. It may
         // master the bus, with the DMA operations.
         if self.pds.card().is_some() {
-            let ticks = native_ticks * C16M_FREQUENCY / self.bus_frequency();
+            let ticks = self.native_clock.c16m_ticks() - c16m_start;
             let mut dma = Dma {
                 ram: &mut self.ram,
                 ram_soldered: self.ram_soldered,
