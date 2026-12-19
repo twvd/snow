@@ -417,7 +417,7 @@ impl Emulator {
     pub(super) fn report_floppy_save(&self, result: Result<()>, path: &Path) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match result {
-            Err(e) => self.user_error(&format!("Cannot save file '{}': {}", name, e)),
+            Err(e) => self.user_error(&format!("Cannot save file '{}': {:#}", name, e)),
             Ok(()) => self.user_success(&format!("Saved floppy image as '{}'", name)),
         }
     }

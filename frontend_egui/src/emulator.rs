@@ -967,7 +967,22 @@ impl EmulatorState {
             .unwrap();
     }
 
-    /// Saves a floppy image to the specified path.
+    /// Saves a copy of the disk of a floppy drive to the specified path
+    pub fn save_floppy_copy(&self, bus: &str, slot: &str, path: &Path) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+
+        sender
+            .send(EmulatorCommand::SaveFloppyCopy(
+                bus.to_string(),
+                slot.to_string(),
+                path.to_path_buf(),
+            ))
+            .unwrap();
+    }
+
+    /// Saves the disk of a floppy drive to the specified path, which becomes its file
     pub fn save_floppy(&self, bus: &str, slot: &str, path: &Path) {
         let Some(ref sender) = self.cmdsender else {
             return;

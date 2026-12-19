@@ -192,6 +192,7 @@ impl FloppyFunction for Drive5 {
         let disk = self.stream.disk_525();
         FloppyStatus {
             title: disk.map_or_else(String::new, |disk| disk.title.clone()),
+            image: disk.and_then(|disk| disk.image_path()),
             ejected: disk.is_none(),
             dirty: false,
             writeback_supported: false,

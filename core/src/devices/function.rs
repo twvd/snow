@@ -279,6 +279,8 @@ pub enum FloppyImages {
 pub struct FloppyStatus {
     /// The title of the disk in the drive
     pub title: String,
+    /// The image file of the disk, None for a disk with no file, such as a blank disk
+    pub image: Option<PathBuf>,
     /// No disk is in the drive
     pub ejected: bool,
     /// The disk has writes that aren't saved to a file

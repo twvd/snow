@@ -688,6 +688,7 @@ impl FloppyFunction for UniDisk {
         let disk = self.disk.as_deref();
         FloppyStatus {
             title: disk.map_or_else(String::new, |disk| disk.title.clone()),
+            image: disk.and_then(|disk| disk.image_path()),
             ejected: disk.is_none(),
             dirty: disk.is_some_and(|disk| disk.dirty),
             writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),

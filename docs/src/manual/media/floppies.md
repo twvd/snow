@@ -35,7 +35,8 @@ Snow supports the following image file formats for reading:
 * Raw images (sector-based)
 * Any format (Mac 1.44MB or PC) supported by [Fluxfox](https://github.com/dbalsom/fluxfox)
 
-Snow supports saving images to Applesauce MOOF format.
+Snow supports saving images to Applesauce MOOF, DiskCopy 4.2, raw and 2IMG
+formats.
 
 ## Loading a floppy image
 
@@ -76,17 +77,29 @@ When a floppy is written to, the icon in the menu bar will change:
  * <span class="material-symbols-rounded">autorenew</span> indicates
    [automatic writeback](#automatic-writeback) is enabled for the floppy.
 
-To save a floppy including any changes, use the 'Save image...' item. If the floppy
-was ejected, you can use 'Save last ejected image...' to save the image from before
-the floppy was ejected, including changes.
+To save a floppy including any changes, use 'Save as...'. The floppy then uses the
+new image: its later changes, and writeback, go there, and the image it came from
+stays as it was. 'Save a copy as...' saves the floppy to a new image, and the floppy
+keeps its own image; it is greyed for a floppy that has no image, such as a blank
+floppy. If the floppy was ejected, you can use 'Save last ejected image...' to save
+the image from before the floppy was ejected, including changes.
 
-Floppy images are always saved in MOOF format.
+The file browser saves in the format you pick: MOOF (`.moof`), DiskCopy 4.2
+(`.dc42`), raw (`.img`) or 2IMG (`.2mg`). A file name with no extension is saved
+as MOOF. A copy-protected floppy, or one that
+isn't formatted, can only be saved as MOOF, which keeps its tracks as they are;
+the other formats only hold its sectors.
+
+A blank floppy that you save becomes the floppy of the file you saved it to, and
+takes the name of the file. Its writeback stays off: tick 'Auto-save changes
+(writeback)' in the drive's menu to turn it on. Each image you save joins 'Load
+recent image'.
 
 ## Automatic writeback
 
 Snow can also write changes back to a floppy image's source file automatically,
 as the emulated system writes to it. With writeback enabled for a drive, you do
-not need to remember 'Save image...' - the source file is automatically saved.
+not need to remember 'Save as...' - the source file is automatically saved.
 
 Writeback is supported for MOOF, DiskCopy 4.2, raw and 2IMG images. A
 DiskCopy 4.2, raw or 2IMG image holds the sectors of the disk: Snow reads them

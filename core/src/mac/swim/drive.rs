@@ -737,6 +737,7 @@ impl FloppyFunction for FloppyDrive {
         let disk = self.stream.disk();
         FloppyStatus {
             title: disk.map_or_else(String::new, |disk| disk.title.clone()),
+            image: disk.and_then(|disk| disk.image_path()),
             ejected: disk.is_none(),
             dirty: disk.is_some_and(|disk| disk.dirty),
             writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),
@@ -1269,8 +1270,112 @@ mod tests {
         let bit = flip_bit(&mut drv);
 
         let path = dir.0.join("saved.moof");
-        manager.save(&mut drv, &path).unwrap();
+        manager.save_as(&mut drv, &path).unwrap();
         assert_eq!(file_bit(&path), bit);
+    }
+
+    #[test]
+    fn save_picks_the_format_of_the_extension() {
+        let dir = TestDir::new("saveas");
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data: Vec<u8> = (0..819200).map(|i| (i / 512) as u8).collect();
+        let sectors = snow_floppy::FloppySectorData::new(&data, "Disk").unwrap();
+        let bits = sectors.encode().unwrap();
+        drv.disk_insert(FloppyDisk::bits(bits, None, false));
+
+        for name in ["saved.dc42", "saved.img", "saved.2mg"] {
+            let path = dir.0.join(name);
+            manager.save_as(&mut drv, &path).unwrap();
+            let (saved, _) = snow_floppy::files::load(&path).unwrap();
+            let snow_floppy::files::FloppyData::Sectors(saved) = saved else {
+                panic!("Not sectors");
+            };
+            assert_eq!(saved.data, data, "{name}");
+        }
+        let e = manager.save_as(&mut drv, &dir.0.join("saved.woz"));
+        assert!(e.unwrap_err().to_string().contains(".moof, .dc42"));
+    }
+
+    #[test]
+    fn save_as_moves_a_disk_to_its_new_file_and_a_copy_doesnt() {
+        let dir = TestDir::new("saveascopy");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        let bit = flip_bit(&mut drv);
+
+        // A copy leaves the disk as it was
+        let copy = dir.0.join("copy.moof");
+        manager.save_copy(&mut drv, &copy).unwrap();
+        assert_eq!(file_bit(&copy), bit);
+        let status = drv.status();
+        assert!(status.dirty);
+        assert_eq!(status.image.as_deref(), Some(path.as_path()));
+
+        // Saved as, the disk tracks its new file, and keeps its title
+        let moved = dir.0.join("moved.moof");
+        manager.save_as(&mut drv, &moved).unwrap();
+        assert_eq!(file_bit(&moved), bit);
+        assert_eq!(file_bit(&path), !bit);
+        let status = drv.status();
+        assert!(!status.dirty);
+        assert_eq!(status.image.as_deref(), Some(moved.as_path()));
+        assert_eq!(status.title, "disk");
+    }
+
+    #[test]
+    fn save_as_to_its_own_file_writes_the_disk_back() {
+        // A DiskCopy 4.2 file named "Système" in MacRoman
+        let dir = TestDir::new("saveasown");
+        let path = dir.0.join("disk.dc42");
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data = vec![0; 819200];
+        let sectors = snow_floppy::FloppySectorData::new(&data, "Disk").unwrap();
+        drv.disk_insert(FloppyDisk::bits(sectors.encode().unwrap(), None, false));
+        manager.save_as(&mut drv, &path).unwrap();
+        let name = b"Syst\x8Fme";
+        let mut file = std::fs::read(&path).unwrap();
+        file[..64].fill(0);
+        file[0] = name.len() as u8;
+        file[1..=name.len()].copy_from_slice(name);
+        std::fs::write(&path, &file).unwrap();
+
+        let (mut manager, mut drv) = loaded(&path, false);
+        manager.save_as(&mut drv, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), file);
+        assert_eq!(drv.status().image.as_deref(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn a_saved_blank_disk_becomes_the_disk_of_its_file() {
+        let dir = TestDir::new("saveblank");
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        drv.disk_insert(blank("", false));
+        flip_bit(&mut drv);
+
+        // An unformatted disk has no sectors to save
+        let e = manager
+            .save_as(&mut drv, &dir.0.join("blank.img"))
+            .unwrap_err();
+        assert!(format!("{e:#}").starts_with("Only a MOOF image"), "{e:#}");
+        assert!(!dir.0.join("blank.img").exists());
+        assert!(!drv.status().writeback_supported);
+        assert_eq!(drv.status().title, "");
+
+        // It takes the name of its file, in the file too
+        let path = dir.0.join("blank.moof");
+        manager.save_as(&mut drv, &path).unwrap();
+        let status = drv.status();
+        assert!(!status.dirty);
+        assert!(status.writeback_supported);
+        assert_eq!(status.title, "blank.moof");
+        assert_eq!(status.image.as_deref(), Some(path.as_path()));
+        let saved = Autodetect::load_file(&path.to_string_lossy()).unwrap();
+        assert_eq!(saved.get_title(), "blank.moof");
+        let disk = drv.stream.disk().unwrap();
+        assert_eq!(disk.image.as_ref().unwrap().path(), path);
     }
 
     #[test]
@@ -1420,10 +1525,11 @@ mod tests {
         manager.save_last_ejected("SWIM", "1", &path).unwrap();
         assert_eq!(file_bit(&path), bit);
 
-        // The disk itself comes back, once
+        // The disk itself comes back, once, as the disk of the file it was saved to
         manager.reinsert("SWIM", "1", &mut drv).unwrap();
-        assert_eq!(drv.status().title, "blank");
-        assert!(drv.status().dirty);
+        assert_eq!(drv.status().title, "saved.moof");
+        assert!(!drv.status().dirty);
+        assert!(drv.status().writeback_supported);
         assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), bit);
         assert!(!manager.has_last_ejected("SWIM", "1"));
     }

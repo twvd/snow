@@ -1599,7 +1599,14 @@ impl Tickable for Emulator {
                     }
                     EmulatorCommand::SaveFloppy(bus, slot, filename) => {
                         let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.save(drive, &filename)
+                            floppies.save_as(drive, &filename)
+                        });
+                        self.report_floppy_save(result.and_then(|r| r), &filename);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::SaveFloppyCopy(bus, slot, filename) => {
+                        let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
+                            floppies.save_copy(drive, &filename)
                         });
                         self.report_floppy_save(result.and_then(|r| r), &filename);
                         self.status_update()?;

@@ -54,8 +54,10 @@ pub enum EmulatorCommand {
     /// the floppy drive in a slot. The last argument asks for the disk to be write-protected.
     #[serde(skip)]
     LoadFloppyBytes(String, String, Vec<u8>, bool),
-    /// Saves the disk of the floppy drive in a slot to this file
+    /// Saves the disk of the floppy drive in a slot to this file, which becomes its file
     SaveFloppy(String, String, PathBuf),
+    /// Saves a copy of the disk of the floppy drive in a slot to this file
+    SaveFloppyCopy(String, String, PathBuf),
     /// Puts the disk last ejected from the floppy drive in a slot back in it
     ReinsertFloppy(String, String),
     /// Saves the disk last ejected from the floppy drive in a slot to this file

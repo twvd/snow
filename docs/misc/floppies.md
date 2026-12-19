@@ -69,11 +69,21 @@ for the requests of the frontend that concern a floppy drive. It:
   back if their writeback is on. It keeps the last disk ejected from each drive, moved and not
   copied, with its image file and its writeback setting, and tells the frontend with the
   `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
-  "Save last ejected image..." saves it as MOOF. The status of a drive (`FloppyStatus`) says
+  "Save last ejected image..." saves it. The status of a drive (`FloppyStatus`) says
   whether the manager holds such a disk;
 - **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists, and
   the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
-- **saves** the disk in a drive to a new MOOF image.
+- **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the
+  extension of the file picks its format, MOOF with none (`files::create()`,
+  `files::SAVE_FORMATS`). The new file becomes the disk's file: its later writes, and its
+  writebacks, go there, and the file it had stays as it was. Saved to its own file, the disk is
+  written back to it, which keeps the rest of the file, such as a DiskCopy 4.2 name. A disk
+  with no file, such as a blank disk, takes the name of the file as its title, which the file
+  holds too, so the file shows that name when it is loaded again;
+- **saves a copy of a disk** (`FloppyDiskMut::save_copy()`), for "Save a copy as...": the
+  disk keeps its file and its writes. The last ejected disk of a drive, and a kept disk, are
+  saved as a copy when they have a file, and become the disk of the new file when they have
+  none.
 
 The disks the manager holds outlive the machine. When an emulator quits, the frontend takes its
 manager (`Emulator::take_floppies()`), and gives it to the next emulator (`set_floppies()`): for
@@ -169,13 +179,14 @@ The disk of neither is in save states: the user inserts it again after loading a
 
 ## The frontend
 
-The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a
-disk, save it, or turn its writeback on or off. It never holds a disk. Before it loads an image
-that isn't write-protected into a drive that writes, it decides on writeback for an image of a
-format Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy >
-Writeback (ask, always, never), and asks for it with the load (`LoadFloppy`). For an image it
-can't write back, it can offer to save a MOOF copy next to the image and load that instead
-(Floppy > Convert to MOOF).
+The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,
+save it, or turn its writeback on or off. It never holds a disk. Before it loads an image that
+isn't write-protected into a drive that writes, it decides on writeback for an image of a format
+Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy > Writeback (ask,
+always, never), and asks for it with the load (`LoadFloppy`). A saved image joins the recent
+images. The status of a drive gives the image file of its disk (`FloppyStatus::image`), which
+"Save a copy as..." needs. For an image it can't write back, it can offer to save a MOOF copy
+next to the image and load that instead (Floppy > Convert to MOOF).
 
 Once the image file is picked, one function decides what it can of the load
 (`floppy_load_options()`, which holds the rules of write protection and writeback) into a

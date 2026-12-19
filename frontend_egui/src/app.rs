@@ -84,10 +84,14 @@ fn truncate(s: &str, max_chars: usize) -> &str {
     }
 }
 
+#[derive(Clone)]
 enum FloppyDialogTarget {
-    /// Insert disk into a drive / save an image from a drive to a file. The drive is named
-    /// by the ids of its bus and of its slot.
+    /// Insert disk into a drive / save an image from a drive to a file, which becomes the file
+    /// of the disk. The drive is named by the ids of its bus and of its slot.
     Drive(String, String),
+    /// Save a copy of the disk of a drive to a file (invalid on load). The drive is named by
+    /// the ids of its bus and of its slot.
+    DriveCopy(String, String),
     /// Save the disk last ejected from a drive to a file (invalid on load). The drive is named
     /// by the ids of its bus and of its slot.
     LastEjected(String, String),
@@ -2577,12 +2581,23 @@ impl SnowGui {
                     }
                     if mac_images {
                         ui.separator();
+                        // The disk then tracks the new file
                         if ui
-                            .add_enabled(!d.ejected && d.dirty, egui::Button::new("Save image..."))
+                            .add_enabled(!d.ejected, egui::Button::new("Save as..."))
                             .clicked()
                         {
                             self.floppy_dialog_target =
                                 FloppyDialogTarget::Drive(bus.to_string(), slot.to_string());
+                            self.save_floppy_image();
+                        }
+                        // The disk keeps its file. A disk with no file has nothing to copy apart
+                        // from: "Save as..." gives it one.
+                        if ui
+                            .add_enabled(d.image.is_some(), egui::Button::new("Save a copy as..."))
+                            .clicked()
+                        {
+                            self.floppy_dialog_target =
+                                FloppyDialogTarget::DriveCopy(bus.to_string(), slot.to_string());
                             self.save_floppy_image();
                         }
                         if ui
@@ -2870,10 +2885,17 @@ impl SnowGui {
         let storage = &self.settings.fd_floppy;
         self.floppy_dialogs.entry(label).or_insert_with(|| {
             let dialog = match images {
-                FloppyImages::Mac => SnowFileDialog::new()
-                    .add_filter(label, &snow_floppy::loaders::ImageType::all_extensions())
-                    .add_save_extension("Applesauce MOOF", "moof")
-                    .default_save_extension("Applesauce MOOF"),
+                FloppyImages::Mac => {
+                    let mut dialog = SnowFileDialog::new()
+                        .add_filter(label, &snow_floppy::loaders::ImageType::all_extensions());
+                    // The extension of the file picks the format it is saved in
+                    for (format, extension) in snow_floppy::files::SAVE_FORMATS {
+                        dialog = dialog.add_save_extension(format.as_friendly_str(), extension);
+                    }
+                    dialog.default_save_extension(
+                        snow_floppy::loaders::ImageType::MOOF.as_friendly_str(),
+                    )
+                }
                 FloppyImages::Files { extensions, .. } => {
                     SnowFileDialog::new().add_filter(label, extensions)
                 }
@@ -3090,8 +3112,7 @@ impl SnowGui {
 
     /// The image file `path` can be loaded with writeback: Snow writes its format back
     fn floppy_writeback_possible(path: &Path) -> bool {
-        path.extension()
-            .is_some_and(snow_floppy::loaders::extension_has_saver)
+        snow_floppy::files::can_save_format(path)
     }
 
     /// Decides what a floppy load can, before anything is asked: the rules of write protection
@@ -4723,24 +4744,20 @@ impl eframe::App for SnowGui {
                     let writeback = WritebackRequest::Settings;
                     self.request_load_floppy(&bus, &slot, &path, images, wp, writeback);
                 }
+                // The emulator picks the format from the extension, or says why it can't
                 DialogMode::SaveFile => {
-                    if !path
-                        .extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case("moof")
-                    {
-                        self.show_error(&"Saved floppy image must have .MOOF extension");
-                    } else {
-                        match &self.floppy_dialog_target {
-                            FloppyDialogTarget::Drive(bus, slot) => {
-                                self.emu.save_floppy(bus, slot, &path);
-                            }
-                            FloppyDialogTarget::LastEjected(bus, slot) => {
-                                self.emu.save_last_ejected_floppy(bus, slot, &path);
-                            }
+                    match self.floppy_dialog_target.clone() {
+                        FloppyDialogTarget::Drive(bus, slot) => {
+                            self.emu.save_floppy(&bus, &slot, &path);
+                        }
+                        FloppyDialogTarget::DriveCopy(bus, slot) => {
+                            self.emu.save_floppy_copy(&bus, &slot, &path);
+                        }
+                        FloppyDialogTarget::LastEjected(bus, slot) => {
+                            self.emu.save_last_ejected_floppy(&bus, &slot, &path);
                         }
                     }
+                    self.settings.add_recent_floppy_image(images, &path);
                 }
                 _ => unreachable!(),
             }
