@@ -484,8 +484,7 @@ impl LcIBus {
             Region::Ram(_) | Region::Vram(_) if write => (4, 0),
             Region::Ram(_) | Region::Vram(_) => (2, v8::RAM_WAITS),
             Region::Rom => (4, v8::ROM_WAITS),
-            // The Apple IIe Card is a 16-bit port (its declaration ROM
-            // sits on the odd bytes, byte lanes 1+3).
+            // The Apple IIe Card is a 16-bit port
             Region::Pds => (2, IO_WAITS),
         }
     }

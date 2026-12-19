@@ -1528,9 +1528,11 @@ mod tests {
         bus.io_write_byte(0x5000_2400, 0xFF);
 
         bus.io_write_byte(0x5000_2000, 1 << 3);
-        // The declaration ROM ends at the top of the slot, on the odd bytes
-        assert_eq!(bus.slot_read(0xFEFF_FFFF, 1), Some(u32::from(DECL_ROM[0])));
-        assert_eq!(bus.slot_read(0xFEFF_FFFE, 1), Some(0xFF));
+        // The declaration ROM ends at the top of the slot
+        assert_eq!(
+            bus.slot_read(0xFEFF_FFFF, 1),
+            Some(u32::from(DECL_ROM[127]))
+        );
         assert_eq!(bus.slot_write(0xFEE0_0000, 2, 0), Some(()));
 
         bus.io_write_byte(0x5000_2000, 0);
