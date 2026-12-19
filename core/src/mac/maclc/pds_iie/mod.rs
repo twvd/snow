@@ -46,13 +46,9 @@
 //! application must see (display stores, video soft switches, slot I/O —
 //! full list in Apple TN AIIE #10), the Gemini halts the CPU and latches
 //! the address, the data and a trap code.  The host polls the register
-//! block, handles the trap, and writes the ack.  A trapped
-//! *read* re-executes the whole instruction once resumed, with the bus
-//! answering the trapped read from the data-out register; a trapped
-//! *write* completes the instruction and the CPU halts before the next
-//! one (see [`cpu`] for the CPU-side contract).  On the `$20` bit-7 run
-//! edge with bit 3 clear the reset vector fetch itself traps (address
-//! `$FFFC`); the host sets bit 3 and acks to complete it.
+//! block, handles the trap, and writes the ack.  The CPU stops at the bus
+//! cycle itself, and a read gets the host's answer (see [`cpu`] for the
+//! CPU-side contract).  While a disk turns, display stores don't stop it.
 //!
 //! # Host register block
 //!
@@ -426,14 +422,6 @@ struct Trap {
     data: u8,
 }
 
-impl Trap {
-    /// A display store taken with the motor bit set (an odd display code):
-    /// the read of its address releases it, not an ack.
-    fn is_motor_on_store(&self) -> bool {
-        self.code & 0x01 != 0 && self.code & 0x06 != 0
-    }
-}
-
 /// The Apple IIe soft switches: the state the 65C02 itself sets by
 /// touching `$C000`–`$C0FF`, the slot ROM space and `$CFFF`, held by the
 /// Gemini as the IIe's MMU and IOU would.  A soft reset puts them all
@@ -591,6 +579,10 @@ struct BusState {
     // --- Traps and run control
     /// The latched trap; the 65C02 is suspended while this is set.
     trap: Option<Trap>,
+    /// The display store that the card recorded while `$20` bit 4 (motor) is
+    /// set, until the host reads its address in `$04`.  It doesn't stop the
+    /// 65C02.  `$01`, `$04` and `$0C` show it in place of `trap`.
+    recorded: Option<Trap>,
     /// The host's answer to the read that the 65C02 is stopped at, if it
     /// gave one: the 65C02 gets it instead of what is on its bus.
     answer: Option<u8>,
@@ -1148,6 +1140,30 @@ impl BusState {
         }
     }
 
+    /// What the host sees in `$01`, `$04` and `$0C`
+    fn shown_trap(&self) -> Option<Trap> {
+        self.recorded.or(self.trap)
+    }
+
+    /// Whether display stores go on without a stop, because code that reads a
+    /// disk counts cycles: the host has set `$20` bit 4, or the motor switch
+    /// is on.
+    fn disk_runs(&self) -> bool {
+        self.host.ctrl2 & 0x10 != 0 || self.motor_on
+    }
+
+    /// Records a display store for the host, if `$20` bit 4 is set and the
+    /// host has read the one before.
+    fn record(&mut self, kind: TrapKind, addr: u16, data: u8) {
+        if self.host.ctrl2 & 0x10 != 0 && self.recorded.is_none() {
+            self.recorded = Some(Trap {
+                code: kind.code(true, self.host.ctrl, self.host.ctrl2),
+                addr,
+                data,
+            });
+        }
+    }
+
     /// The trap of a bus cycle that has no trap of its own: none while the
     /// 65C02 runs freely.
     fn step_trap(&self) -> Option<TrapKind> {
@@ -1220,7 +1236,14 @@ impl BusState {
         self.c8_select(addr);
 
         // A trapped access still takes effect.
-        let trap = self.trap_kind(addr, true).or_else(|| self.step_trap());
+        let mut trap = self.trap_kind(addr, true);
+        if let Some(kind @ TrapKind::Display { .. }) = trap
+            && self.disk_runs()
+        {
+            self.record(kind, addr, val);
+            trap = None;
+        }
+        let trap = trap.or_else(|| self.step_trap());
         match addr {
             0x0000..=0xBFFF => self.ram_write(addr, val),
             0xC000..=0xC0FF => self.io_write(addr, val),
@@ -1622,11 +1645,8 @@ impl PdsIIeCard {
             v = v << 8 | u32::from(self.host_read_byte(offset.wrapping_add(i as u16))?);
         }
 
-        if (offset..offset + len as u16).contains(&0x05) {
-            let mut s = self.cpu.bus.state.borrow_mut();
-            if s.trap.is_some_and(|t| t.is_motor_on_store()) {
-                s.trap = None;
-            }
+        if offset & !1 == 0x04 {
+            self.cpu.bus.state.borrow_mut().recorded = None;
         }
         Some(v)
     }
@@ -1643,10 +1663,10 @@ impl PdsIIeCard {
             // the next code read (the self-test relies on this: the
             // 68k sets $0D=3 right after the ack).
             0x00 => s
-                .trap
+                .shown_trap()
                 .map_or(0, |t| (t.code & 0x3F) | ((s.host.ctrl & 0x03) << 6))
                 as u16,
-            0x04 => s.trap.map_or(0, |t| t.addr),
+            0x04 => s.shown_trap().map_or(0, |t| t.addr),
             // $08: the packed video-switch byte (high byte); $09 bit 7
             // = the keyboard strobe (low byte).
             0x08 => {
@@ -1660,7 +1680,7 @@ impl PdsIIeCard {
             // register.
             0x0C => {
                 if hi {
-                    (s.trap.map_or(0, |t| t.data) as u16) << 8
+                    (s.shown_trap().map_or(0, |t| t.data) as u16) << 8
                 } else {
                     s.host.ctrl as u16
                 }
@@ -1788,10 +1808,11 @@ impl PdsIIeCard {
     }
 
     /// Lets the 65C02 go on after the bus cycle that trapped.  If that was a
-    /// read, the 65C02 gets `answer`, or without one what is on its bus.
+    /// read, the 65C02 gets `answer`, or without one what is on its bus.  A
+    /// recorded store that hides the trap stays (measured on a real card).
     fn release(&mut self, answer: Option<u8>) {
         let mut s = self.cpu.bus.state.borrow_mut();
-        if s.trap.is_none_or(|t| t.is_motor_on_store()) {
+        if s.trap.is_none() {
             return;
         }
         s.trap = None;
@@ -1829,14 +1850,24 @@ impl PdsIIeCard {
         self.cpu.bus.state.borrow().trap.is_some()
     }
 
-    /// The latched trap code (0 when not trapped).
+    /// The trap code that the host sees (0 when there is none).
     pub fn trap_code(&self) -> u8 {
-        self.cpu.bus.state.borrow().trap.map_or(0, |t| t.code)
+        self.cpu
+            .bus
+            .state
+            .borrow()
+            .shown_trap()
+            .map_or(0, |t| t.code)
     }
 
-    /// The latched trap address.
+    /// The trap address that the host sees.
     pub fn trap_addr(&self) -> u16 {
-        self.cpu.bus.state.borrow().trap.map_or(0, |t| t.addr)
+        self.cpu
+            .bus
+            .state
+            .borrow()
+            .shown_trap()
+            .map_or(0, |t| t.addr)
     }
 
     /// The register at an address on the CPU's bus, if the card answers there
@@ -1898,6 +1929,7 @@ impl PdsIIeCard {
                 s.ram.fill(0);
             }
             s.soft_reset();
+            s.recorded = None;
             s.kbd = 0;
             s.host.ctrl = 0;
             s.host.ctrl2 = 0x00;
@@ -2126,8 +2158,8 @@ impl Debuggable for PdsIIeCard {
             dbgprop_byte_bin!("$C02B", s.sw.c02b),
             dbgprop_byte_bin!("Ctrl 2", s.host.ctrl2),
             dbgprop_byte_bin!("Ctrl 3", s.host.ctrl3),
-            dbgprop_byte!("Trap code", s.trap.map_or(0, |t| t.code)),
-            dbgprop_word!("Trap address", s.trap.map_or(0, |t| t.addr)),
+            dbgprop_byte!("Trap code", s.shown_trap().map_or(0, |t| t.code)),
+            dbgprop_word!("Trap address", s.shown_trap().map_or(0, |t| t.addr)),
         ]
     }
 }
@@ -2772,6 +2804,63 @@ mod tests {
             run(&mut card, 8);
             assert_eq!(card.cpu.regs.pc, 0x1003);
             assert_eq!(card.cpu.regs.c as u8 & 0x80, if pressed { 0x80 } else { 0 });
+        }
+    }
+
+    /// A recorded display store hides the trap where the 65C02 is stopped.  An
+    /// ack or an answer releases that trap, and a read of either byte of `$04`
+    /// frees the store (measured on a real card).
+    #[test]
+    fn an_ack_releases_a_hidden_trap() {
+        for (release, read) in [(0x0C, 0x04), (0x19, 0x05)] {
+            let mut card = PdsIIeCard::new();
+            // STA $0400, STA $C07D, then a loop
+            let program = [0x8D, 0x00, 0x04, 0x8D, 0x7D, 0xC0, 0x4C, 0x06, 0x10];
+            load_program(&mut card, 0x1000, &program);
+            run_program(&mut card, 0x1000);
+            card.host_write(0x21, 1, 0x20).unwrap();
+            card.host_write(0x20, 1, 0x98).unwrap();
+            run(&mut card, 20);
+            assert!(card.suspended());
+            assert_eq!(card.trap_code(), 0x03);
+
+            card.host_write(release, 1, 0).unwrap();
+            run(&mut card, 20);
+            assert!(!card.suspended());
+            assert_eq!(card.trap_code(), 0x03);
+            card.host_read(read, 1).unwrap();
+            assert_eq!(card.trap_code(), 0x00);
+        }
+    }
+
+    /// A recorded display store hides the trap where the 65C02 is stopped.  An
+    /// ack resets the 65C02 anyway, and the store is still there after it.
+    #[test]
+    fn a_recorded_store_survives_a_reset() {
+        let mut card = PdsIIeCard::new();
+        // STA $0400, STA $C07D
+        load_program(&mut card, 0x1000, &[0x8D, 0x00, 0x04, 0x8D, 0x7D, 0xC0]);
+        run_program(&mut card, 0x1000);
+        card.host_write(0x21, 1, 0x20).unwrap();
+        card.host_write(0x20, 1, 0x98).unwrap();
+        card.run(1000).unwrap();
+        assert!(card.suspended());
+        assert_eq!(card.trap_code(), 0x03);
+
+        // Stop and start as IIe Startup does
+        card.host_write(0x20, 2, 0x0802).unwrap();
+        card.host_write(0x0C, 1, 0).unwrap();
+        card.host_write(0x20, 1, 0x80).unwrap();
+        card.run(1000).unwrap();
+        assert_eq!(card.host_read(0x01, 1).unwrap(), 0x03);
+        assert_eq!(card.host_read(0x04, 2).unwrap(), 0x0400);
+        let mut acks = 0;
+        while card.host_read(0x04, 2).unwrap() != 0xFFFC {
+            assert_eq!(card.host_read(0x01, 1).unwrap(), 0x01);
+            card.host_write(0x0C, 1, 0).unwrap();
+            card.run(1000).unwrap();
+            acks += 1;
+            assert!(acks < 10);
         }
     }
 
@@ -3449,6 +3538,47 @@ mod tests {
         }
     }
 
+    /// While the motor bit or the motor switch is on, display stores don't stop
+    /// the 65C02.  The bit makes the card record one until the host reads its
+    /// address (measured on a real card).
+    #[test]
+    fn display_stores_with_the_motor_on() {
+        for (ctrl2, motor_on, code) in [(0x98, false, 0x03), (0x98, true, 0x03), (0x88, true, 0)] {
+            let mut card = PdsIIeCard::new();
+            // Three stores, $10 to $0400, $11 to $0405 and $12 to $0810,
+            // then $77 to $C07D
+            #[rustfmt::skip]
+            let program = [
+                0xA9, 0x10, 0x8D, 0x00, 0x04,
+                0xA9, 0x11, 0x8D, 0x05, 0x04,
+                0xA9, 0x12, 0x8D, 0x10, 0x08,
+                0xA9, 0x77, 0x8D, 0x7D, 0xC0,
+            ];
+            load_program(&mut card, 0x1000, &program);
+            run_program(&mut card, 0x1000);
+            hw16(&mut card, 0x20, ctrl2 << 8 | 0xFC);
+            card.cpu.bus.state.borrow_mut().motor_on = motor_on;
+            run(&mut card, 40);
+
+            assert!(card.suspended());
+            if code != 0 {
+                // The first store; the next two are lost
+                assert_eq!((card.trap_code(), card.trap_addr()), (code, 0x0400));
+                assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x10);
+                card.host_read(0x04, 2).unwrap();
+            }
+            assert_eq!((card.trap_code(), card.trap_addr()), (0x20, 0xC07D));
+            assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x77);
+            card.host_write(0x0C, 1, 0).unwrap();
+            assert!(!card.suspended());
+            let s = card.cpu.bus.state.borrow();
+            assert_eq!(
+                [s.ram[0x0400], s.ram[0x0405], s.ram[0x0810]],
+                [0x10, 0x11, 0x12]
+            );
+        }
+    }
+
     /// Until the RTI, an NMI handler has the pages `$D0` and `$FF` of the
     /// alternate firmware over the bank in place, whatever it does with
     /// `$C028` and `$C029` (measured on a real card).
@@ -3858,30 +3988,28 @@ mod tests {
         card.host_write(0x0C, 1, 0x00).unwrap();
 
         // Step 7: $20 bit 4 set (the driver's motor bit, a byte write
-        // to $20 — $21 stays $FC): the same eight display stores now
-        // trap with the odd codes.  (Step 6's motor program
-        // overwrote $2000, so reload the display program.)
-        load_program(
-            &mut card,
-            0x2000,
-            &[
-                0xA9, 0x41, 0x8D, 0x05, 0xC0, 0x8D, 0x00, 0x04, 0x8D, 0x00, 0x08, 0x8D, 0x00, 0x20,
-                0x8D, 0x00, 0x40, 0x8D, 0x04, 0xC0, 0x8D, 0x00, 0x04, 0x8D, 0x00, 0x08, 0x8D, 0x00,
-                0x20, 0x8D, 0x00, 0x40, 0x4C, 0x20, 0x20,
-            ],
-        );
+        // to $20 — $21 stays $FC): the same display stores, with a store to
+        // $C07D after each, now give the odd codes and don't stop the 65C02.
+        // $C07D does, behind the recorded store.
         card.host_write(0x20, 1, 0x98).unwrap();
-        card.cpu.reset_pc(0x2000);
-        // Like the self-test: each code is released by the read of its
-        // address, and the ack does not release it.
-        for code in [0x0B, 0x2B, 0x0D, 0x2D, 0x03, 0x23, 0x05, 0x25] {
-            card.host_write(0x0C, 1, 0x00).unwrap();
-            wait_trap(&mut card);
-            assert_eq!(card.trap_code(), code);
-            card.host_write(0x0C, 1, 0x00).unwrap();
-            assert_eq!(card.trap_code(), code, "the ack must not release it");
-            card.host_read(0x04, 2).unwrap();
-            assert_eq!(card.trap_code(), 0);
+        for (switch, codes) in [
+            (0x05, [0x0B, 0x2B, 0x0D, 0x2D]),
+            (0x04, [0x03, 0x23, 0x05, 0x25]),
+        ] {
+            let mut program = vec![0xA9, 0x41, 0x8D, switch, 0xC0];
+            for page in [0x04, 0x08, 0x20, 0x40] {
+                program.extend([0x8D, 0x00, page, 0x8D, 0x7D, 0xC0]);
+            }
+            load_program(&mut card, 0x6000, &program);
+            card.cpu.reset_pc(0x6000);
+            for code in codes {
+                wait_trap(&mut card);
+                assert_eq!(card.trap_code(), code);
+                card.host_read(0x04, 2).unwrap();
+                assert_eq!((card.trap_code(), card.trap_addr()), (0x20, 0xC07D));
+                card.host_write(0x0C, 1, 0x00).unwrap();
+                assert!(!card.suspended());
+            }
         }
 
         // Step 8: motor off — STA/LDA $C0E8 trap $28/$28, then the host
