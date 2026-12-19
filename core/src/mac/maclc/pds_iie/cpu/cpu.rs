@@ -80,6 +80,10 @@ pub struct Cpu<TBus: Bus6502> {
     pub cycles: Ticks,
     pub wait_for_int: bool,
 
+    /// The IRQ line before the last bus cycle.  The CPU decides with it whether
+    /// an interrupt comes next: a later one waits for one more instruction.
+    irq_sample: bool,
+
     /// Halted by STP until reset.
     stopped: bool,
 
@@ -138,6 +142,7 @@ where
             regs: RegisterFile::new(),
             cycles: 0,
             wait_for_int: false,
+            irq_sample: false,
             stopped: false,
             suspended: false,
             unfinished: None,
@@ -341,7 +346,10 @@ where
             self.wake_up("NMI")?;
             return Ok(Some(Activity::Interrupt(self.intvec_nmi)));
         }
-        if self.bus.get_int() {
+        if self.wait_for_int {
+            self.irq_sample = self.bus.get_int();
+        }
+        if self.irq_sample {
             self.wake_up("INT")?;
             if !self.regs.test_flag(Flag::I) {
                 return Ok(Some(Activity::Interrupt(self.intvec_int)));
@@ -394,6 +402,7 @@ where
             return Ok(self.log.values[pos]);
         }
 
+        self.irq_sample = self.bus.get_int();
         let val = access(&mut self.bus);
         self.run_bus(1)?;
         self.log.values[pos] = val;
