@@ -88,10 +88,15 @@ Snow can also write changes back to a floppy image's source file automatically,
 as the emulated system writes to it. With writeback enabled for a drive, you do
 not need to remember 'Save image...' - the source file is automatically saved.
 
-Writeback is only supported for MOOF images, since MOOF is the only format
-Snow can write. For other formats, Snow can offer to convert the image to a
-sibling MOOF on load (see [Behavior on floppy load](#behavior-on-floppy-load)
-below).
+Writeback is supported for MOOF, DiskCopy 4.2, raw and 2IMG images. A
+DiskCopy 4.2, raw or 2IMG image holds the sectors of the disk: Snow reads them
+back from the disk to write it. A disk on which a sector can't be read, such as
+a copy-protected disk, can't be written back to such an image. A raw or 2IMG
+image has no room for the tags of the sectors: they are lost. For other
+formats, Snow can offer to convert the image to a sibling MOOF on load (see
+[Behavior on floppy load](#behavior-on-floppy-load) below).
+
+The UniDisk 3.5 of the Apple IIe Card writes back its DiskCopy 4.2, raw and 2IMG images too.
 
 ### Enabling writeback for a drive
 
@@ -99,7 +104,7 @@ When writeback is on for a drive, the floppy icon in the menubar shows
 <span class="material-symbols-rounded">autorenew</span>. You can toggle writeback
 for the currently loaded image at any time via the 'Auto-save changes (writeback)'
 checkbox in the drive's submenu under 'Devices'. The option is disabled when
-the loaded image is not a MOOF.
+the loaded image can't be written back.
 
 ### Behavior on floppy load
 

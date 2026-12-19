@@ -115,14 +115,16 @@ The `floppy` crate holds what isn't tied to a drive:
   can save to it (`can_save()`), and saves floppy data to it (`save()`). A save writes a
   temporary file next to the image, then renames it over the image, so a crash in the middle
   leaves the old image whole. An image reached through a symbolic link is saved in the file the
-  link points to, and the link stays; the image keeps its permissions. Only a `MoofFile` saves,
-  and only when no track holds flux transitions.
+  link points to, and the link stays; the image keeps its permissions. A `MoofFile` saves bits,
+  encoding sectors, and only when no track holds flux transitions. A `Dc42File`, `RawFile` or
+  `TwoImgFile` saves sectors, decoding bits; it keeps what it read of its file's header to write
+  it again.
 
 | Format | Parsed from | Saved |
 | --- | --- | --- |
 | MOOF | Bit cells, or flux | Yes |
 | WOZ, A2R, PFI, PRI, Bitfile, fluxfox formats | Bit cells, or flux | No |
-| DiskCopy 4.2, raw, 2IMG (ProDOS order) | A `FloppySectorData`, encoded into tracks | No |
+| DiskCopy 4.2, raw, 2IMG (ProDOS order) | A `FloppySectorData` | Yes, from sectors |
 | DART | Sectors, encoded into tracks | No |
 
 ## The drives
@@ -153,8 +155,9 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
 
 - **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It takes a 400K or 800K
   disk of sectors from the manager, from a 2IMG image (whose header can lock the disk), a
-  DiskCopy 4.2 image, or a raw one. It reads the tags of a sector as zeros, and drops the tags the guest writes. The guest's
-  writes change the disk's sectors, but they are never saved: there is no writeback. The guest
+  DiskCopy 4.2 image, or a raw one. It reads the tags of a sector as zeros, and drops the tags the
+  guest writes. Each write sets the disk's `dirty` and `written`. It has no motor to stop: a
+  writeback is due a second after the last write, or when the disk leaves the drive. The guest
   ejects the disk with the CONTROL command; the manager then keeps it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
@@ -167,8 +170,9 @@ The disk of neither is in save states: the user inserts it again after loading a
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a
-disk, save it, or turn its writeback on or off. It never holds a disk. Before it loads a MOOF
-image that isn't write-protected, it decides on writeback, as the user chose in Floppy >
+disk, save it, or turn its writeback on or off. It never holds a disk. Before it loads an image
+that isn't write-protected into a drive that writes, it decides on writeback for an image of a
+format Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy >
 Writeback (ask, always, never), and asks for it with the load (`LoadFloppy`). For an image it
 can't write back, it can offer to save a MOOF copy next to the image and load that instead
 (Floppy > Convert to MOOF).

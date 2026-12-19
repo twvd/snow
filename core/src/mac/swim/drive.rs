@@ -1102,11 +1102,52 @@ mod tests {
         assert!(drv.status().writeback_enabled);
     }
 
+    /// A 400K MOOF image whose track 0 holds flux transitions, one every 4 µs
+    fn flux_400k() -> Vec<u8> {
+        let mut file = b"MOOF\xFF\n\r\n\0\0\0\0".to_vec();
+        // INFO: version 1, a 400K disk, 4 µs bit cells
+        file.extend(b"INFO");
+        file.extend(60u32.to_le_bytes());
+        let mut info = vec![0; 60];
+        info[..5].copy_from_slice(&[1, 1, 0, 0, 16]);
+        file.extend(info);
+        // FLUX: track 0 side 0 is entry 0, no other track has flux
+        file.extend(b"FLUX");
+        file.extend(160u32.to_le_bytes());
+        let mut flux = vec![255; 160];
+        flux[0] = 0;
+        file.extend(flux);
+        // TRKS: entry 0 is 200 transitions in block 3
+        file.extend(b"TRKS");
+        file.extend((1280u32 + 512).to_le_bytes());
+        let mut trks = vec![0; 1280];
+        trks[..8].copy_from_slice(&[3, 0, 1, 0, 200, 0, 0, 0]);
+        file.extend(trks);
+        assert_eq!(file.len(), 3 * 512);
+        file.extend([32; 200]);
+        file.resize(4 * 512, 0);
+
+        let mut crc = !0u32;
+        for &byte in &file[12..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        file[8..12].copy_from_slice(&(!crc).to_le_bytes());
+        file
+    }
+
     #[test]
     fn a_disk_that_cant_be_written_back_loads_without_writeback() {
-        let dir = TestDir::new("loadraw");
-        let path = dir.0.join("disk.dsk");
-        std::fs::write(&path, vec![0x5A; FloppyType::Mac800K.get_logical_size()]).unwrap();
+        // Snow can't write flux tracks
+        let dir = TestDir::new("loadflux");
+        let path = dir.0.join("flux.moof");
+        std::fs::write(&path, flux_400k()).unwrap();
         let mut manager = FloppyManager::default();
         let mut drv = drive(0, DriveType::GCR800K);
         let e = manager

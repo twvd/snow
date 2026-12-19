@@ -5,6 +5,7 @@
 //! from then on. The object knows the file's path and format, and saves floppy data back to the
 //! file, for the formats Snow can write.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -12,8 +13,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::bits525::DskOrder;
 use crate::loaders::{
-    Autodetect, Diskcopy42, FloppyImageLoader, FloppyImageSaver, ImageType, Moof, RawImage, TwoImg,
-    Woz,
+    Autodetect, Dc42Header, Diskcopy42, FloppyImageLoader, FloppyImageSaver, ImageType, Moof,
+    RawImage, TwoImg, Woz,
 };
 use crate::{Floppy525BitData, FloppyBitData, FloppySectorData};
 
@@ -43,6 +44,16 @@ pub enum FloppyDataRef<'a> {
     Bits(&'a FloppyBitData),
     /// The data of the sectors
     Sectors(&'a FloppySectorData),
+}
+
+impl<'a> FloppyDataRef<'a> {
+    /// The data as sectors: bits are decoded. Fails if a sector can't be read.
+    fn to_sectors(self) -> Result<Cow<'a, FloppySectorData>> {
+        Ok(match self {
+            Self::Bits(bits) => Cow::Owned(bits.decode()?),
+            Self::Sectors(sectors) => Cow::Borrowed(sectors),
+        })
+    }
 }
 
 /// An image file in use: the object that stands for one file on the host
@@ -105,9 +116,12 @@ impl ImageFile for MoofFile {
     }
 }
 
-/// A DiskCopy 4.2 image: the data and tags of every sector, after a header
+/// A DiskCopy 4.2 image: the data and tags of every sector, after a header. A save keeps the
+/// disk name of the header, and sets its type bytes from the disk (see `Dc42Header::new()`).
 pub struct Dc42File {
     path: PathBuf,
+    /// The header of the file
+    header: Dc42Header,
 }
 
 impl ImageFile for Dc42File {
@@ -118,9 +132,21 @@ impl ImageFile for Dc42File {
     fn format(&self) -> ImageType {
         ImageType::DC42
     }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    fn save(&mut self, data: FloppyDataRef) -> Result<()> {
+        let sectors = data.to_sectors()?;
+        let header = Dc42Header::new(&sectors, Some(&self.header));
+        write_atomically(&self.path, |f| Diskcopy42::write(&sectors, &header, f))?;
+        self.header = header;
+        Ok(())
+    }
 }
 
-/// A raw image: the data of every sector, and nothing else
+/// A raw image: the data of every sector, and nothing else. A save loses the tags.
 pub struct RawFile {
     path: PathBuf,
 }
@@ -133,11 +159,40 @@ impl ImageFile for RawFile {
     fn format(&self) -> ImageType {
         ImageType::Raw
     }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    fn save(&mut self, data: FloppyDataRef) -> Result<()> {
+        let sectors = data.to_sectors()?;
+        write_atomically(&self.path, |f| RawImage::write(&sectors, f))
+    }
 }
 
-/// A 2IMG image: the data of every sector of a 3.5" disk, after a header that can lock it
+/// A 2IMG image: the data of every sector of a 3.5" disk, after a header that can lock it. A
+/// save keeps the header and what follows the data, and loses the tags.
 pub struct TwoImgFile {
     path: PathBuf,
+    /// What the file holds before the data
+    header: Vec<u8>,
+    /// What the file holds after the data: a comment and the creator's data, if any
+    trailer: Vec<u8>,
+}
+
+impl TwoImgFile {
+    /// The file `path`, whose bytes are `bytes`, and the sectors it holds
+    fn parse(path: PathBuf, bytes: &[u8]) -> Result<(FloppySectorData, Self)> {
+        let filename = path.file_name().and_then(|s| s.to_str());
+        let img = TwoImg::parse(bytes)?;
+        let sectors = img.to_sectors(filename)?;
+        let file = Self {
+            header: img.header.to_vec(),
+            trailer: img.trailer.to_vec(),
+            path,
+        };
+        Ok((sectors, file))
+    }
 }
 
 impl ImageFile for TwoImgFile {
@@ -147,6 +202,21 @@ impl ImageFile for TwoImgFile {
 
     fn format(&self) -> ImageType {
         ImageType::TwoImg
+    }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    fn save(&mut self, data: FloppyDataRef) -> Result<()> {
+        let sectors = data.to_sectors()?;
+        let mut header = self.header.clone();
+        TwoImg::update_header(&mut header, sectors.data.len());
+        write_atomically(&self.path, |f| {
+            TwoImg::write(&sectors, &header, &self.trailer, f)
+        })?;
+        self.header = header;
+        Ok(())
     }
 }
 
@@ -183,18 +253,21 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
                 Box::new(MoofFile { path, savable }),
             )
         }
-        ImageType::DC42 => (
-            FloppyData::Sectors(Diskcopy42::parse(&bytes, filename)?.0),
-            Box::new(Dc42File { path }),
-        ),
+        ImageType::DC42 => {
+            let (sectors, header) = Diskcopy42::parse(&bytes, filename)?;
+            (
+                FloppyData::Sectors(sectors),
+                Box::new(Dc42File { path, header }),
+            )
+        }
         ImageType::Raw => (
             FloppyData::Sectors(RawImage::parse(&bytes, filename)?),
             Box::new(RawFile { path }),
         ),
-        ImageType::TwoImg => (
-            FloppyData::Sectors(TwoImg::parse(&bytes)?.to_sectors(filename)?),
-            Box::new(TwoImgFile { path }),
-        ),
+        ImageType::TwoImg => {
+            let (sectors, file) = TwoImgFile::parse(path, &bytes)?;
+            (FloppyData::Sectors(sectors), Box::new(file))
+        }
         format => (
             FloppyData::Bits(Box::new(Autodetect::load(&bytes, filename)?)),
             Box::new(ReadOnlyFile { path, format }),
@@ -214,15 +287,11 @@ pub fn load_block_image(path: &Path) -> Result<(FloppySectorData, Box<dyn ImageF
     let filename = path.file_name().and_then(|s| s.to_str());
     let path = path.to_path_buf();
     Ok(if TwoImg::detect(&bytes) {
-        (
-            TwoImg::parse(&bytes)?.to_sectors(filename)?,
-            Box::new(TwoImgFile { path }),
-        )
+        let (sectors, file) = TwoImgFile::parse(path, &bytes)?;
+        (sectors, Box::new(file))
     } else if Diskcopy42::detect(&bytes) {
-        (
-            Diskcopy42::parse(&bytes, filename)?.0,
-            Box::new(Dc42File { path }),
-        )
+        let (sectors, header) = Diskcopy42::parse(&bytes, filename)?;
+        (sectors, Box::new(Dc42File { path, header }))
     } else {
         (
             RawImage::parse(&bytes, filename)?,
@@ -394,8 +463,18 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    /// Floppy data with sectors whose data is their number, encoded into bits
+    fn numbered(floppy_type: FloppyType) -> (FloppySectorData, FloppyBitData) {
+        let data: Vec<u8> = (0..floppy_type.get_logical_size())
+            .map(|i| (i / 512) as u8)
+            .collect();
+        let sectors = FloppySectorData::new(&data, "Disk").unwrap();
+        let bits = sectors.encode().unwrap();
+        (sectors, bits)
+    }
+
     #[test]
-    fn a_raw_image_gives_sectors_and_isnt_saved() {
+    fn a_raw_image_gives_sectors_and_saves_them() {
         let dir = TestDir::new("raw");
         let path = dir.0.join("disk.dsk");
         std::fs::write(&path, vec![0x5A; FloppyType::Mac800K.get_logical_size()]).unwrap();
@@ -407,8 +486,75 @@ mod tests {
         assert_eq!(sectors.floppy_type, FloppyType::Mac800K);
         assert_eq!(sectors.title, "disk.dsk");
         assert_eq!(file.format(), ImageType::Raw);
-        assert!(!file.can_save());
-        assert!(file.save(FloppyDataRef::Sectors(&sectors)).is_err());
+        assert!(file.can_save());
+
+        // Saved from the bits of a drive: decoded
+        let (numbered, bits) = numbered(FloppyType::Mac800K);
+        file.save(FloppyDataRef::Bits(&bits)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), numbered.data);
+    }
+
+    #[test]
+    fn a_dc42_image_keeps_its_name_when_saved() {
+        let dir = TestDir::new("dc42");
+        let path = dir.0.join("disk.dc42");
+        let (mut sectors, _) = numbered(FloppyType::Mac400K);
+        sectors.title = "Its name".to_owned();
+        let header = Dc42Header::new(&sectors, None);
+        let mut bytes = vec![];
+        Diskcopy42::write(&sectors, &header, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let (_, mut file) = load(&path).unwrap();
+        assert_eq!(file.format(), ImageType::DC42);
+        assert!(file.can_save());
+        let (other, bits) = numbered(FloppyType::Mac800K);
+        file.save(FloppyDataRef::Bits(&bits)).unwrap();
+        let (data, _) = load(&path).unwrap();
+        let FloppyData::Sectors(saved) = data else {
+            panic!("Not sectors");
+        };
+        assert_eq!(saved.title, "Its name");
+        assert_eq!(saved.floppy_type, FloppyType::Mac800K);
+        assert_eq!(saved.data, other.data);
+    }
+
+    #[test]
+    fn a_2img_image_keeps_its_header_when_saved() {
+        let dir = TestDir::new("2img");
+        let path = dir.0.join("disk.2mg");
+        let len = FloppyType::Mac800K.get_logical_size();
+        let mut bytes = vec![0; 64 + len];
+        bytes[0..4].copy_from_slice(b"2IMG");
+        bytes[4..8].copy_from_slice(b"Test");
+        bytes[0x0C] = TwoImg::FORMAT_PRODOS as u8;
+        bytes[0x18] = 64;
+        bytes[0x1C..0x20].copy_from_slice(&(len as u32).to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (_, mut file) = load_block_image(&path).unwrap();
+        assert_eq!(file.format(), ImageType::TwoImg);
+        assert!(file.can_save());
+        let (sectors, _) = numbered(FloppyType::Mac800K);
+        file.save(FloppyDataRef::Sectors(&sectors)).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[4..8], b"Test");
+        assert_eq!(&saved[64..], &sectors.data[..]);
+    }
+
+    #[test]
+    fn a_disk_with_a_sector_that_cant_be_read_isnt_saved() {
+        let dir = TestDir::new("unreadable");
+        let path = dir.0.join("disk.img");
+        let (sectors, mut bits) = numbered(FloppyType::Mac400K);
+        std::fs::write(&path, &sectors.data).unwrap();
+        let (_, mut file) = load(&path).unwrap();
+        for i in 2000..2008 {
+            let bit = bits.get_track_bit(0, 3, i);
+            bits.set_track_bit(0, 3, i, !bit);
+        }
+        assert!(file.save(FloppyDataRef::Bits(&bits)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), sectors.data);
     }
 
     #[test]
