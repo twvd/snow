@@ -577,7 +577,9 @@ IIe Startup uses this to change `$21` safely: it clears bit 3, writes `$21`, rea
 The 65C02 is in reset while `$20` bit 7 is 0. But a 65C02 only notices the reset when it does a
 cycle: [HW]
 
-- If the 65C02 runs freely, clearing the bit and setting it again at once restarts it.
+- If the 65C02 runs freely, clearing the bit and setting it again at once restarts it. This needs
+  bit 3 to stay set. If bit 3 is cleared with the same write, the 65C02 first stops at a bus cycle,
+  as in the next case.
 - If it is stopped at a bus cycle, clearing and setting the bit does nothing. With an ack while the
   bit is 0, the 65C02 does the cycle that it needs to notice.
 

@@ -78,7 +78,7 @@
 //! | `$19`  | as written                  | read-trap answer (resumes)     |
 //! | `$1C`  | Slinky address              | same                           |
 //! | `$20`  | control reg 2 / 3           | same (bit 7 = run, 5 = IRQ,    |
-//! |        |                             | 4 = motor, 3 = run/hold)       |
+//! |        |                             | 4 = motor, 3 = free run)       |
 //!
 //! The trap-code table, the `$0D`/`$20` bit meanings and the memory map
 //! are validated by the self-test; the remaining provisional pieces are
@@ -330,6 +330,8 @@ enum TrapKind {
     C8Switch,
     /// Slot 6 motor switch (`$C0E8` off / `$C0E9` on, read or write)
     Motor { on: bool },
+    /// Any other access, while `$20` bit 3 is clear
+    Step,
 }
 
 impl TrapKind {
@@ -401,6 +403,7 @@ impl TrapKind {
                     0x28
                 }
             }
+            Self::Step => 0x01,
         };
         base | hi
     }
@@ -414,13 +417,16 @@ struct Trap {
     /// The address as the host sees it in `$04` (slot traps carry the
     /// compacted form).
     addr: u16,
-    /// The IIe address that trapped — the retry for a trapped read
-    /// matches on this, not on the reported form.
-    raw_addr: u16,
-    /// Data written by a trapped write (0 for a trapped read).
+    /// The byte written or, for a read, what is on the 65C02's bus
     data: u8,
-    /// The trapped access was a write.
-    write: bool,
+}
+
+impl Trap {
+    /// A display store taken with the motor bit set (an odd display code):
+    /// the read of its address releases it, not an ack.
+    fn is_motor_on_store(&self) -> bool {
+        self.code & 0x01 != 0 && self.code & 0x06 != 0
+    }
 }
 
 /// The Apple IIe soft switches: the state the 65C02 itself sets by
@@ -558,7 +564,7 @@ struct HostRegs {
     ctrl: u8,
     /// The `$20` control register: bit 7 run, bit 5 IRQ to the 65C02,
     /// bit 4 the host's motor state (display traps report odd codes),
-    /// bit 3 "normal run" (allows the reset vector fetch to complete).
+    /// bit 3 free run: while it is clear, every bus cycle traps.
     ctrl2: u8,
     /// The `$21` control register (host register `$20` low byte): the
     /// **display-trap enable mask** (§4.3 of the spec) — bit 7 hi-res
@@ -586,18 +592,9 @@ struct BusState {
     // --- Traps and run control
     /// The latched trap; the 65C02 is suspended while this is set.
     trap: Option<Trap>,
-    /// A resumed trapped read: the address and the value (from the host's
-    /// data-out register) to return when the re-executed instruction
-    /// re-reads it.
-    retry: Option<(u16, u8)>,
-    /// The reset-vector-fetch trap is pending: latched on the run edge
-    /// while `$20` bit 3 is clear, completed when the host sets bit 3
-    /// and acks.
-    pending_boot: bool,
-    /// `$20` bit 3 went clear while the CPU was running: the 65C02 is
-    /// held at its next instruction, without latching a trap.  Released
-    /// when bit 3 is set again.  [INF]
-    hold: bool,
+    /// The host's answer to the read that the 65C02 is stopped at, if it
+    /// gave one: the 65C02 gets it instead of what is on its bus.
+    answer: Option<u8>,
 
     // --- Interrupts
     /// An NMI/IRQ is being taken: the vector fetch (`$FFFA`–`$FFFF`)
@@ -1210,9 +1207,6 @@ impl BusState {
     /// 7:6 and, for display stores, the `$20` bit 4 motor state.
     fn latch(&mut self, kind: TrapKind, addr: u16, data: u8, write: bool) {
         if self.trap.is_none() {
-            // A new trap supersedes any pending retry answer (the
-            // retry is scoped to the instruction being re-executed).
-            self.retry = None;
             let reported = match kind {
                 TrapKind::SlotIo => (((addr >> 4) & 0x07) << 4) | (addr & 0x000F),
                 _ => addr,
@@ -1220,53 +1214,36 @@ impl BusState {
             self.trap = Some(Trap {
                 code: kind.code(write, self.host.ctrl, self.host.ctrl2),
                 addr: reported,
-                raw_addr: addr,
                 data,
-                write,
             });
         }
     }
 
+    /// The trap of a bus cycle that has no trap of its own: none while the
+    /// 65C02 runs freely.
+    fn step_trap(&self) -> Option<TrapKind> {
+        (self.host.ctrl2 & 0x08 == 0).then_some(TrapKind::Step)
+    }
+
     /// A 65C02 bus read, with the trap check.
     fn read(&mut self, addr: u16) -> u8 {
-        // A re-executed instruction re-reads the trapped address:
-        // answer it from the retry latch.  The answer is kept for the
-        // whole instruction — INC/DEC and the other read-modify-write
-        // instructions read the operand twice, and both reads must be
-        // answered (the slot 7 memory-card probe does
-        // `DEC $BFF8,X` on a trapped address).  The
-        // card clears the latch when the instruction completes (tick)
-        // or a new trap latches.
-        if let Some((a, v)) = self.retry
-            && a == addr
-        {
-            return v;
-        }
-
         // The C8-space selection applies in hardware even to trapped
-        // accesses (see `c8_select`).  The retry path above returns
-        // before this: the re-executed instruction already applied the
-        // side effects on its first (trapping) pass, and `$CFFF`
-        // deselection is idempotent anyway.
+        // accesses (see `c8_select`).
         self.c8_select(addr);
 
-        let v = if let Some(kind) = self.trap_kind(addr, false) {
-            // The access still takes effect where the Gemini applies it
-            // in hardware: the read-sensitive display switches.
-            if matches!(addr, 0xC000..=0xC0FF) {
-                self.io_read(addr);
-            }
-            self.latch(kind, addr, 0, false);
-            0xFF
-        } else {
-            match addr {
-                0x0000..=0xBFFF => self.ram_read(addr),
-                // The soft-switch window; the rest of the ROM image
-                // ($C100+) reads through rom_read.
-                0xC000..=0xC0FF => self.io_read(addr),
-                0xC100..=0xFFFF => self.rom_read(addr),
-            }
+        // A trapped access still takes effect, and the 65C02 gets what is
+        // on the bus unless the host gives another answer.
+        let trap = self.trap_kind(addr, false).or_else(|| self.step_trap());
+        let v = match addr {
+            0x0000..=0xBFFF => self.ram_read(addr),
+            // The soft-switch window; the rest of the ROM image
+            // ($C100+) reads through rom_read.
+            0xC000..=0xC0FF => self.io_read(addr),
+            0xC100..=0xFFFF => self.rom_read(addr),
         };
+        if let Some(kind) = trap {
+            self.latch(kind, addr, v, false);
+        }
 
         // The 65C02's own accesses to its devices, and which physical
         // bank the ROM/RAM window served (deduplicated per (address,
@@ -1395,6 +1372,9 @@ impl BusState {
             self.last_io = Some((1, addr, val));
             log::debug!("IIe Card io write {:04X} <- {:02X}", addr, val);
         }
+        if let Some(kind) = self.step_trap() {
+            self.latch(kind, addr, val, true);
+        }
     }
 
     /// The packed video-switch byte for the host register `$08` (the
@@ -1440,7 +1420,7 @@ impl BusState {
         self.sw = SoftSwitches::default();
         self.motor_on = false;
         self.trap = None;
-        self.retry = None;
+        self.answer = None;
         self.kbd = 0;
         self.kbd_strobe = false;
         self.paddle = [None; 4];
@@ -1450,7 +1430,6 @@ impl BusState {
         self.irq = false;
         self.nmi = false;
         self.int_bank = false;
-        self.hold = false;
     }
 }
 
@@ -1525,6 +1504,10 @@ impl Bus6502 for PdsIIeBus {
             );
             s.int_bank = on;
         }
+    }
+
+    fn resumed_read(&mut self, val: u8) -> u8 {
+        self.state.borrow_mut().answer.take().unwrap_or(val)
     }
 
     /// The 65C02 addresses 16 bits.
@@ -1786,17 +1769,9 @@ impl PdsIIeCard {
             v = v << 8 | u32::from(self.host_read_byte(offset.wrapping_add(i as u16))?);
         }
 
-        // A display trap taken with the motor bit set (an odd display
-        // code) is released by the read of its address, not by an ack:
-        // the driver's motor-on handlers read `$04` to mark the cell
-        // dirty and never ack (code_5 0x1F5E, 0x2106), and the
-        // self-test reads `$04` and then waits for the next store's
-        // code before its ack (Conf 1000 0x148).
         if (offset..offset + len as u16).contains(&0x05) {
             let mut s = self.cpu.bus.state.borrow_mut();
-            if s.trap
-                .is_some_and(|t| t.code & 0x01 != 0 && t.code & 0x06 != 0)
-            {
+            if s.trap.is_some_and(|t| t.is_motor_on_store()) {
                 s.trap = None;
             }
         }
@@ -1887,46 +1862,8 @@ impl PdsIIeCard {
         match reg {
             0x0C => {
                 if hi {
-                    // $0C high byte: the trap ack/resume.  Release the
-                    // trapped CPU; a trapped read re-executes and
-                    // consumes the data-out value.
-                    let mut s = self.cpu.bus.state.borrow_mut();
-                    if s.pending_boot {
-                        if s.host.ctrl2 & 0x08 != 0 {
-                            // $20 bit 3 set: the fetch completes and the
-                            // CPU boots.
-                            s.pending_boot = false;
-                            s.trap = None;
-                            drop(s);
-                            self.cpu.reset();
-                            return Some(());
-                        }
-                        // Bit 3 not set yet: keep the fetch trapped (the
-                        // CPU was never reset at the run edge, so a
-                        // normal ack would let it run from a stale PC).
-                        return Some(());
-                    }
-                    // An odd display trap waits for the read of its
-                    // address instead (see `host_read`).
-                    if s.trap
-                        .is_some_and(|t| t.code & 0x01 != 0 && t.code & 0x06 != 0)
-                    {
-                        return Some(());
-                    }
-                    if let Some(t) = s.trap.take()
-                        && !t.write
-                    {
-                        // A game button read acked without an answer
-                        // reads the game port's button [INF]: the app
-                        // only answers $FF, when the Mac modifier is
-                        // down (code_5 0x1BB8, 0x1BE0), and otherwise
-                        // acks, which returned the stale $19.
-                        let val = match t.raw_addr {
-                            0xC061..=0xC063 => s.io_read(t.raw_addr),
-                            _ => self.data_out,
-                        };
-                        s.retry = Some((t.raw_addr, val));
-                    }
+                    // $0C high byte: the trap ack/resume.
+                    self.release(None);
                 } else {
                     // $0D low byte: the control register.
                     let mut s = self.cpu.bus.state.borrow_mut();
@@ -1955,17 +1892,9 @@ impl PdsIIeCard {
                     }
                 } else {
                     self.data_out = val;
-                    // The answer completes a trapped read: the CPU
-                    // resumes and the re-executed access consumes it
-                    // (the driver's read handlers write $19 without a
-                    // separate ack).
-                    let mut s = self.cpu.bus.state.borrow_mut();
-                    if let Some(t) = s.trap
-                        && !t.write
-                    {
-                        s.retry = Some((t.raw_addr, val));
-                        s.trap = None;
-                    }
+                    // The answer completes the trap: the driver's read
+                    // handlers write $19 without a separate ack.
+                    self.release(Some(val));
                 }
             }
             0x1C => {
@@ -1979,57 +1908,22 @@ impl PdsIIeCard {
                 if hi {
                     self.ctrl2_idle = 0;
                     let mut s = self.cpu.bus.state.borrow_mut();
-                    let running = s.host.ctrl2 & 0x80 != 0;
-                    let held = running && s.host.ctrl2 & 0x08 == 0;
-                    s.host.ctrl2 = val;
-                    if !running && val & 0x80 != 0 {
-                        // The 0→1 edge of bit 7: reset the IIe state
-                        // and start the 65C02.  While bit 3 is clear
-                        // the reset vector fetch traps first (address
-                        // $FFFC); the host sets bit 3 and acks to let
-                        // the fetch complete.
-                        s.soft_reset();
-                        // Start a fresh full instruction trace per boot.
-                        #[cfg(feature = "iie-debug")]
-                        {
-                            self.trace_file = std::env::var_os("SNOW_IIE_TRACE")
-                                .and_then(|p| std::fs::File::create(p).ok());
-                        }
-                        if val & 0x08 != 0 {
-                            drop(s);
-                            self.cpu.reset();
-                        } else {
-                            s.pending_boot = true;
-                            // The code is made up: the self-test and the
-                            // driver check only the address ($FFFC).
-                            s.trap = Some(Trap {
-                                code: 0x21 | ((s.host.ctrl & 0x03) << 6),
-                                addr: 0xFFFC,
-                                raw_addr: 0xFFFC,
-                                data: 0,
-                                write: false,
-                            });
-                        }
-                    } else if running && val & 0x80 == 0 {
-                        // Stopping the 65C02 resets the IIe state too
-                        // [INF]: "Restart IIe" (code_5 0x450) stops it,
-                        // reads $08 into the driver's switch copy, then
-                        // starts it, so $08 must read $00 by then. With
-                        // the switches of the previous run (TEXT on), the
-                        // banner came out lo-res.
-                        s.soft_reset();
-                    } else if running && val & 0x80 != 0 {
-                        // Still running: bit 3 = CPU run/hold [INF]:
-                        // clear holds the 65C02 at its next bus cycle
-                        // (the driver brackets every `$21` rewrite with
-                        // it, code_5 0x81A); set releases it.  A trap
-                        // latched before the hold stays pending.
-                        if held && val & 0x08 != 0 {
-                            s.hold = false;
-                        } else if !held && val & 0x08 == 0 {
-                            s.hold = true;
-                        }
+                    // Start a fresh full instruction trace per boot.
+                    #[cfg(feature = "iie-debug")]
+                    if s.host.ctrl2 & 0x80 == 0 && val & 0x80 != 0 {
+                        self.trace_file = std::env::var_os("SNOW_IIE_TRACE")
+                            .and_then(|p| std::fs::File::create(p).ok());
                     }
+                    s.host.ctrl2 = val;
+                    if let Some(kind) = s.step_trap()
+                        && val & 0x80 == 0
+                    {
+                        // The 65C02 stops at its next bus cycle, before it
+                        // can notice the reset (measured on a real card).
+                        s.latch(kind, self.cpu.regs.pc, 0, false);
+                    }
+                    drop(s);
+                    self.reset_65c02();
                 } else {
                     let mut s = self.cpu.bus.state.borrow_mut();
                     s.host.ctrl3 = val;
@@ -2038,6 +1932,32 @@ impl PdsIIeCard {
             _ => return None,
         }
         Some(())
+    }
+
+    /// Lets the 65C02 go on after the bus cycle that trapped.  If that was a
+    /// read, the 65C02 gets `answer`, or without one what is on its bus.
+    fn release(&mut self, answer: Option<u8>) {
+        let mut s = self.cpu.bus.state.borrow_mut();
+        if s.trap.is_none_or(|t| t.is_motor_on_store()) {
+            return;
+        }
+        s.trap = None;
+        s.answer = answer;
+        drop(s);
+        self.reset_65c02();
+    }
+
+    /// Resets the 65C02 and the IIe's switches if `$20` bit 7 is clear.  Like
+    /// any 65C02 it needs a clock cycle for that: while it is stopped in a
+    /// trap, nothing happens until the host releases it (measured on a real
+    /// card).
+    fn reset_65c02(&mut self) {
+        let mut s = self.cpu.bus.state.borrow_mut();
+        if s.host.ctrl2 & 0x80 == 0 && s.trap.is_none() {
+            s.soft_reset();
+            drop(s);
+            self.cpu.reset();
+        }
     }
 
     /// The card-RAM bases of the two Slinky lanes, per `$0D` bit 3: the
@@ -2128,7 +2048,6 @@ impl PdsIIeCard {
             s.host.ctrl = 0;
             s.host.ctrl2 = 0x00;
             s.host.ctrl3 = 0;
-            s.pending_boot = false;
         }
         self.key_code = 0;
         self.data_out = 0;
@@ -2205,6 +2124,10 @@ impl PdsIIeCard {
         s.irq = s.host.ctrl2 & 0x20 != 0;
         // Stopped until control register 2 bit 7 is set.
         let run = s.host.ctrl2 & 0x80 != 0;
+        if !run && let Some(kind) = s.step_trap() {
+            // In reset the 65C02 still does bus cycles, and they trap too.
+            s.latch(kind, self.cpu.regs.pc, 0, false);
+        }
         let fast = s.sw.c02b & 0x04 != 0;
         // The speaker kept its level since the previous tick.
         if s.sw.speaker {
@@ -2243,28 +2166,13 @@ impl PdsIIeCard {
                 });
                 (s.trap.is_some(), s.int_bank, trace)
             };
-            // `$20` bit 3 hold [INF]: while held the CPU makes no bus
-            // cycles.  Nothing is latched: the driver saves the `$01`
-            // it reads during the hold and dispatches it afterwards
-            // as a pending trap (code_5 0x82C, 0x175E), so a hold
-            // with no trap pending must read 0.
-            let held = self.cpu.bus.state.borrow().hold;
-            if !held {
-                // One CPU cycle's worth of host time was charged on the
-                // loop entry; charge the rest of the instruction's cycles
-                // (step() returns the count; 0 while suspended).
-                let cyc = self.cpu.step()?;
-                self.clock_acc -= cyc.saturating_sub(1) as i64 * C16M_HZ;
-                if cyc > 0 {
-                    // An instruction completed: a trapped-read answer
-                    // (retry) is scoped to the re-executed instruction
-                    // only — RMW instructions read the trapped address
-                    // twice before finishing, so it cannot be consumed
-                    // on first use.  Clear it at the instruction
-                    // boundary (the next opcode fetch).
-                    let mut s = self.cpu.bus.state.borrow_mut();
-                    s.retry = None;
-                }
+            // One CPU cycle's worth of host time was charged on the loop
+            // entry; charge the rest of the cycles (step() returns the
+            // count; 0 while suspended).
+            let cyc = self.cpu.step()?;
+            self.clock_acc -= cyc.saturating_sub(1) as i64 * C16M_HZ;
+            #[cfg(feature = "iie-debug")]
+            {
                 // An instruction actually executed: record it in the
                 // trace ring and dump the ring on a BRK (a firmware
                 // crash or a deliberate call into the monitor) or on
@@ -2273,6 +2181,7 @@ impl PdsIIeCard {
                 #[cfg(feature = "iie-debug")]
                 if let Some((pc, op, a, x, y, sp)) = prev.2
                     && cyc > 0
+                    && !self.cpu.is_unfinished()
                 {
                     // The full instruction stream, for offline analysis.
                     if let Some(f) = self.trace_file.as_mut() {
@@ -2506,11 +2415,11 @@ mod tests {
     #[test]
     fn display_write_traps_and_updates_ram() {
         let mut card = PdsIIeCard::new();
-        // LDA #$41 / STA $0400 / JMP $1006
+        // LDA #$41 / STA $0400 / JMP $1005
         load_program(
             &mut card,
             0x1000,
-            &[0xA9, 0x41, 0x8D, 0x00, 0x04, 0x4C, 0x06, 0x10],
+            &[0xA9, 0x41, 0x8D, 0x00, 0x04, 0x4C, 0x05, 0x10],
         );
         run_program(&mut card, 0x1000);
         // $21 = 0x20: text page 1 stores trap (everything else is
@@ -2527,11 +2436,11 @@ mod tests {
             assert_eq!(s.ram[MAIN_RAM + 0x0400], 0x41); // RAM updated
         }
 
-        // Ack through $0C: the CPU halts before the JMP.
+        // Ack through $0C: the CPU goes on to the JMP loop.
         card.host_write(0x0C, 1, 0x00).unwrap();
         assert!(!card.suspended());
-        card.run(16).unwrap();
-        assert_eq!(card.cpu.regs.pc, 0x1006);
+        run(&mut card, 2);
+        assert_eq!(card.cpu.regs.pc, 0x1005);
     }
 
     #[test]
@@ -2764,28 +2673,114 @@ mod tests {
         }
     }
 
+    /// While `$20` bit 3 is clear, the 65C02 stops at every bus cycle with
+    /// code `$01`, and an ack runs one cycle (measured on a real card).
     #[test]
-    fn ctrl2_bit3_holds_and_releases_the_cpu() {
+    fn ctrl2_bit3_clear_steps_by_bus_cycle() {
         let mut card = PdsIIeCard::new();
-        // NOP / NOP / JMP $1000 (a 3-instruction loop)
-        load_program(&mut card, 0x1000, &[0xEA, 0xEA, 0x4C, 0x00, 0x10]);
+        // LDA $12 / STA $13 / JMP $1000
+        load_program(&mut card, 0x1000, &[0xA5, 0x12, 0x85, 0x13, 0x4C, 0, 0x10]);
+        load_program(&mut card, 0x0012, &[0x77]);
         run_program(&mut card, 0x1000);
         run(&mut card, 2);
-
-        // $20 bit 3 clear while running: held at the next
-        // instruction, with no trap reported ($01 reads 0).
-        card.host_write(0x20, 1, 0x80).unwrap();
-        run(&mut card, 4);
-        assert_eq!(card.trap_code(), 0);
-        let held_pc = card.cpu.regs.pc;
-        run(&mut card, 4);
-        assert_eq!(card.cpu.regs.pc, held_pc); // still held
-
-        // Bit 3 set again: released, no ack.
-        card.host_write(0x20, 1, 0x88).unwrap();
         assert!(!card.suspended());
+
+        card.host_write(0x20, 1, 0x80).unwrap();
+        let mut seen = vec![];
+        for _ in 0..18 {
+            run(&mut card, 2);
+            assert_eq!(card.trap_code(), 0x01);
+            seen.push((card.trap_addr(), card.host_read(0x0C, 1).unwrap() as u8));
+            card.host_write(0x0C, 1, 0).unwrap();
+        }
+        let start = seen.iter().position(|&(addr, _)| addr == 0x1000).unwrap();
+        let cycles = [
+            (0x1000, 0xA5),
+            (0x1001, 0x12),
+            (0x0012, 0x77),
+            (0x1002, 0x85),
+            (0x1003, 0x13),
+            (0x0013, 0x77),
+            (0x1004, 0x4C),
+            (0x1005, 0x00),
+            (0x1006, 0x10),
+        ];
+        assert_eq!(seen[start..start + 9], cycles);
+
+        // Bit 3 set again: the cycle it stopped at still needs an ack
+        run(&mut card, 2);
+        card.host_write(0x20, 1, 0x88).unwrap();
+        run(&mut card, 2);
+        assert_eq!(card.trap_code(), 0x01);
+        card.host_write(0x0C, 1, 0).unwrap();
+        let cycles = card.cpu.cycles;
+        run(&mut card, 4);
+        assert!(!card.suspended());
+        assert!(card.cpu.cycles > cycles + 10);
+    }
+
+    /// Started with `$20` bit 3 clear, the 65C02 shows its reset sequence:
+    /// three reads, three of the stack, the vector (measured on a real card).
+    #[test]
+    fn reset_sequence_shows_by_bus_cycle() {
+        let mut card = PdsIIeCard::new();
+        card.load_firmware(0x3FFC, &[0x62, 0x7A]).unwrap(); // main, $FFFC
+        // In reset, with bit 3 clear: stopped in a trap
         run(&mut card, 1);
-        assert_ne!(card.cpu.regs.pc, held_pc); // advancing again
+        assert_eq!(card.host_read(0x01, 1).unwrap(), 0x01);
+
+        hw16(&mut card, 0x20, 0x0800);
+        card.host_write(0x0C, 1, 0).unwrap();
+        run(&mut card, 1);
+        assert_eq!(card.host_read(0x01, 1).unwrap(), 0x00);
+
+        hw16(&mut card, 0x20, 0x8000);
+        let mut seen = vec![];
+        for _ in 0..8 {
+            run(&mut card, 1);
+            assert_eq!(card.trap_code(), 0x01);
+            seen.push(card.trap_addr());
+            card.host_write(0x0C, 1, 0).unwrap();
+        }
+        let expected = [0, 0, 0, 0x0100, 0x01FF, 0x01FE, 0xFFFC, 0xFFFD];
+        assert_eq!(seen, expected);
+        run(&mut card, 1);
+        assert_eq!(card.trap_addr(), 0x7A62);
+    }
+
+    /// A reset takes effect with a cycle of the 65C02: while it is stopped in
+    /// a trap, `$20` bit 7 can go off and on without one (measured on a real
+    /// card).
+    #[test]
+    fn reset_needs_a_bus_cycle() {
+        let mut card = PdsIIeCard::new();
+        card.load_firmware(0x3FFC, &[0x00, 0x10]).unwrap(); // main, $FFFC
+        // INX / LDA $C0F0 / JMP $1004
+        let program = [0xE8, 0xAD, 0xF0, 0xC0, 0x4C, 0x04, 0x10];
+        load_program(&mut card, 0x1000, &program);
+        card.host_write(0x20, 1, 0x88).unwrap();
+
+        // The register X counts the starts
+        run(&mut card, 30);
+        assert_eq!((card.suspended(), card.cpu.regs.x), (true, 1));
+        card.host_write(0x20, 1, 0x08).unwrap();
+        card.host_write(0x20, 1, 0x88).unwrap();
+        card.host_write(0x0C, 1, 0).unwrap();
+        run(&mut card, 30);
+        assert_eq!((card.suspended(), card.cpu.regs.x), (false, 1));
+
+        // Running freely
+        card.host_write(0x20, 1, 0x08).unwrap();
+        card.host_write(0x20, 1, 0x88).unwrap();
+        run(&mut card, 30);
+        assert_eq!((card.suspended(), card.cpu.regs.x), (true, 2));
+
+        // Stopped, with an ack in between
+        card.host_write(0x20, 1, 0x08).unwrap();
+        card.host_write(0x0C, 1, 0).unwrap();
+        card.host_write(0x20, 1, 0x88).unwrap();
+        run(&mut card, 30);
+        assert_eq!((card.suspended(), card.cpu.regs.x), (true, 3));
     }
 
     /// The IIe is in front once it has run with the host writing `$20` for
@@ -2878,6 +2873,44 @@ mod tests {
             run(&mut card, 8);
             assert_eq!(card.cpu.regs.pc, 0x1003);
             assert_eq!(card.cpu.regs.c as u8 & 0x80, if pressed { 0x80 } else { 0 });
+        }
+    }
+
+    /// `$20` = `$00` also stops a running 65C02 at a bus cycle, so it takes an
+    /// ack to reset it.
+    #[test]
+    fn a_stop_at_bus_cycles_delays_the_reset() {
+        for (off, ack, restarts) in [
+            (0x08, false, true),
+            (0x08, true, true),
+            (0x00, false, false),
+            (0x00, true, true),
+        ] {
+            let mut card = PdsIIeCard::new();
+            // INC $1800, then a loop.  The reset vector points to it.
+            load_program(&mut card, 0x1000, &[0xEE, 0x00, 0x18, 0x4C, 0x03, 0x10]);
+            run_program(&mut card, 0x1000);
+            let starts = |card: &PdsIIeCard| card.cpu.bus.state.borrow().ram[MAIN_RAM + 0x1800];
+            {
+                let mut s = card.cpu.bus.state.borrow_mut();
+                s.ram[FW_MAIN + 0x3FFC..FW_MAIN + 0x3FFE].copy_from_slice(&[0x00, 0x10]);
+            }
+            card.run(1000).unwrap();
+            let before = starts(&card);
+
+            card.host_write(0x20, 1, off).unwrap();
+            if ack {
+                card.host_write(0x0C, 1, 0).unwrap();
+            }
+            card.run(1000).unwrap();
+            card.host_write(0x20, 1, 0x88).unwrap();
+            card.host_write(0x0C, 1, 0).unwrap();
+            card.run(1000).unwrap();
+            assert_eq!(
+                starts(&card) - before,
+                u8::from(restarts),
+                "off {off:02X}, ack {ack}"
+            );
         }
     }
 
@@ -3020,7 +3053,7 @@ mod tests {
     }
 
     #[test]
-    fn trapped_read_retries_with_data_out() {
+    fn trapped_read_gets_the_answer() {
         let mut card = PdsIIeCard::new();
         // LDA $C05C (trapped option-panel speed read) / JMP $1003
         load_program(&mut card, 0x1000, &[0xAD, 0x5C, 0xC0, 0x4C, 0x03, 0x10]);
@@ -3038,46 +3071,58 @@ mod tests {
         for _ in 0..4 {
             card.run(16).unwrap();
         }
-        // The LDA re-executed and consumed the data-out value.
+        // The LDA got the data-out value.
         assert_eq!(card.cpu.regs.c as u8, 0x04);
         assert_eq!(card.cpu.regs.pc, 0x1003);
-        // The retry latch is consumed.
-        assert!(card.cpu.bus.state.borrow().retry.is_none());
     }
 
-    /// A trapped read inside a read-modify-write instruction: the
-    /// answer must also cover the instruction's *second* operand read
-    /// (the slot 7 memory-card probe does `DEC $BFF8,X` on a trapped
-    /// address).  The retry latch is cleared at
-    /// the instruction boundary, not on first use.
+    /// The card traps bus cycles, not instructions (measured on a real card):
+    /// INC traps for its read, its second read and its write, and uses the
+    /// answer to the first read.
     #[test]
-    fn trapped_read_covers_the_whole_rmw_instruction() {
+    fn rmw_traps_at_each_access() {
         let mut card = PdsIIeCard::new();
-        // INC $C078 (mailbox read + write, both trapped) / JMP $1003
+        // INC $C078 / JMP $1003
         load_program(&mut card, 0x1000, &[0xEE, 0x78, 0xC0, 0x4C, 0x03, 0x10]);
         run_program(&mut card, 0x1000);
 
-        // The operand read traps; the host answers $41.
+        for answer in [0x41, 0x51] {
+            run(&mut card, 12);
+            assert_eq!((card.trap_code(), card.trap_addr()), (0x21, 0xC078));
+            card.host_write(0x19, 1, answer).unwrap();
+        }
         run(&mut card, 12);
-        assert!(card.suspended());
-        assert_eq!(card.trap_addr(), 0xC078);
-        card.host_write(0x19, 1, 0x41).unwrap();
-        assert!(!card.suspended());
-
-        // The re-run: the first read takes the answer, the 65C02
-        // re-read takes it again, and the writeback traps with the
-        // incremented value — no second read trap.
-        run(&mut card, 12);
-        assert!(card.suspended());
-        assert_eq!(card.trap_addr(), 0xC078);
+        assert_eq!((card.trap_code(), card.trap_addr()), (0x20, 0xC078));
         assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x42);
-        card.host_write(0x0C, 1, 0x00).unwrap(); // ack the write
+        card.host_write(0x0C, 1, 0x00).unwrap();
 
-        // The instruction completed: the retry latch is cleared and
-        // the program advanced.
         run(&mut card, 8);
+        assert!(!card.suspended());
         assert_eq!(card.cpu.regs.pc, 0x1003);
-        assert!(card.cpu.bus.state.borrow().retry.is_none());
+    }
+
+    /// An instruction that stops in a trap takes no more cycles, and pushes
+    /// nothing twice.
+    #[test]
+    fn instructions_do_their_side_effects_once() {
+        let mut card = PdsIIeCard::new();
+        // PHA / LDA $C0F0 / PHA / JMP $1005
+        let program = [0x48, 0xAD, 0xF0, 0xC0, 0x48, 0x4C, 0x05, 0x10];
+        load_program(&mut card, 0x1000, &program);
+        run_program(&mut card, 0x1000);
+        let cycles = card.cpu.cycles;
+        run(&mut card, 12);
+        assert_eq!(card.trap_addr(), 0x0070);
+        // PHA, and the LDA up to its last cycle
+        assert_eq!(card.cpu.cycles - cycles, 3 + 4);
+        card.host_write(0x19, 1, 0x5A).unwrap();
+        card.cpu.step().unwrap();
+        assert_eq!(card.cpu.cycles - cycles, 3 + 4);
+        assert_eq!(card.cpu.regs.c as u8, 0x5A);
+        card.cpu.step().unwrap();
+        assert_eq!(card.cpu.regs.s, 0x01FD);
+        let s = card.cpu.bus.state.borrow();
+        assert_eq!(s.ram[0x01FE], 0x5A);
     }
 
     #[test]
@@ -3177,13 +3222,15 @@ mod tests {
 
         // The $20 bit 7 0→1 edge boots the CPU at the reset vector of
         // ROM image 0.
+        hw16(&mut card, 0x20, 0x0800);
+        card.host_write(0x0C, 1, 0).unwrap();
         hw16(&mut card, 0x20, 0x8800);
-        assert_eq!(card.cpu.regs.pc, 0x7A62);
         card.run(16).unwrap();
+        assert_eq!(card.cpu.regs.pc, 0x7A62);
         assert!(card.cpu.cycles > 0);
 
         // Clearing bit 7 stops it again.
-        hw16(&mut card, 0x20, 0x0000);
+        hw16(&mut card, 0x20, 0x0800);
         let cycles = card.cpu.cycles;
         for _ in 0..10 {
             card.run(16).unwrap();
@@ -3270,7 +3317,6 @@ mod tests {
         // image's $FFFC → $2000; $21 = 0x20 so the text store traps.
         hw16(&mut card, 0x20, 0x8800);
         card.host_write(0x21, 1, 0x20).unwrap();
-        assert_eq!(card.cpu.regs.pc, 0x2000);
         run(&mut card, 12);
         assert!(card.suspended());
         assert_eq!(card.trap_code(), 0x02); // display store (text p1, main)
@@ -3711,15 +3757,18 @@ mod tests {
         }
         card.host_write(0x0D, 1, 0x00).unwrap();
 
-        // Step 3: $21=$FC, $20=$80 — the reset vector fetch traps with
-        // the address $FFFC; $20=$88 + ack boots the CPU at $2000.
+        // Step 3: $21=$FC, $20=$80 — acks up to the reset vector fetch at
+        // $FFFC; $20=$88 + ack boots the CPU at $2000.
         card.host_write(0x21, 1, 0xFC).unwrap();
         card.host_write(0x20, 1, 0x80).unwrap();
-        assert!(card.suspended());
-        assert_eq!(card.trap_addr(), 0xFFFC);
+        wait_trap(&mut card);
+        while card.trap_addr() != 0xFFFC {
+            card.host_write(0x0C, 1, 0x00).unwrap();
+            wait_trap(&mut card);
+        }
         card.host_write(0x20, 1, 0x88).unwrap();
         card.host_write(0x0C, 1, 0x00).unwrap();
-        assert!(!card.suspended());
+        card.cpu.step().unwrap();
         assert_eq!(card.cpu.regs.pc, 0x2000);
 
         // Step 4: with $0D=3 the mailbox traps carry the code bits 7:6 —
@@ -4010,10 +4059,9 @@ mod tests {
         // The real self-test re-boots the 65C02 between steps, which
         // resets the soft switches: the set program left
         // 80STORE+PAGE2+HIRES on, and with the correct bank rule the
-        // CPU would fetch this shim from aux RAM.  $00 stops the card;
-        // the $88 run edge with bit 3 set soft-resets the switches and
-        // boots at the step-2 vector ($2000).
-        card.host_write(0x20, 1, 0x00).unwrap();
+        // CPU would fetch this shim from aux RAM.  $08 resets the card;
+        // $88 boots at the step-2 vector ($2000).
+        card.host_write(0x20, 1, 0x08).unwrap();
         card.host_write(0x20, 1, 0x88).unwrap();
         load_program(
             &mut card,
