@@ -328,9 +328,8 @@ enum TrapKind {
     /// (A, X, Y, P, S) and `$C07D` the service-call number.  Writes
     /// deliver the data via `$0C`, reads are answered via `$19`.
     Mailbox,
-    /// `$CFFF` C8-space deselect (any access: clears INTC8ROM and the
-    /// selected slot)
-    C8Switch,
+    /// `$CFFF` (any access: clears INTC8ROM), with the selected slot
+    C8Switch { slot: u8 },
     /// Slot 6 motor switch (`$C0E8` off / `$C0E9` on, read or write)
     Motor { on: bool },
     /// Any other access, while `$20` bit 3 is clear
@@ -348,7 +347,6 @@ impl TrapKind {
             0xC070..=0xC07F => Self::Mailbox,
             0xC0E8 => Self::Motor { on: false },
             0xC0E9 => Self::Motor { on: true },
-            0xCFFF => Self::C8Switch,
             _ => Self::SlotIo,
         }
     }
@@ -362,6 +360,8 @@ impl TrapKind {
     /// - `$20`/`$21` the `$C0xx` switch writes/reads (data via `$0C`,
     ///   answers via `$19`).
     /// - `$08`/`$09` slot I/O write/read.
+    /// - `$10`–`$1F` access to `$CFFF`: bit 0 is set for a read, bits 3:1
+    ///   are the number of the chosen slot, in reverse order.
     /// - `$38`/`$28` motor on/off (read or write).
     fn code(self, write: bool, ctrl: u8, ctrl2: u8) -> u8 {
         let hi = (ctrl & 0x03) << 6;
@@ -386,13 +386,16 @@ impl TrapKind {
             | Self::Annunciator
             | Self::Strobe
             | Self::GamePort
-            | Self::Mailbox
-            | Self::C8Switch => {
+            | Self::Mailbox => {
                 if write {
                     0x20
                 } else {
                     0x21
                 }
+            }
+            Self::C8Switch { slot } => {
+                // The slot's three bits are in reverse order
+                0x10 | (slot.reverse_bits() >> 5) << 1 | !write as u8
             }
             Self::SlotIo => {
                 if write {
@@ -465,7 +468,7 @@ struct SoftSwitches {
     /// access).
     intc8rom: bool,
     /// The slot whose `$C8xx` image shows at `$C800`–`$CFFF` (selected
-    /// by any `$Cn00`–`$CnFF` access with INTCXROM off; 0 = none).
+    /// by any `$Cn00`–`$CnFF` access with INTCXROM off; 0 before that).
     cnxx_slot: u8,
 
     // --- Display ($C050-$C05F)
@@ -699,10 +702,8 @@ impl BusState {
             // Display switches, annunciators, the host-service cells
             // ($C070–$C07F: PDLTRIG, the $C072 $5A handshake, the
             // $C078–$C07C register mailbox, $C07D the service-call
-            // number), the motor and the C8 switch.
-            0xC040..=0xC05F | 0xC070..=0xC07F | 0xC0E8..=0xC0E9 | 0xCFFF => {
-                Some(TrapKind::of(addr))
-            }
+            // number) and the motor.
+            0xC040..=0xC05F | 0xC070..=0xC07F | 0xC0E8..=0xC0E9 => Some(TrapKind::of(addr)),
             // The buttons and paddles, while `$21` bit 1 is set: the host
             // answers the buttons from the Mac's modifier keys.  "Restart
             // IIe" answers `$C061` with `$FF` once, so RESET sees Open-Apple
@@ -710,6 +711,9 @@ impl BusState {
             0xC060..=0xC067 if self.host.ctrl3 & 0x02 != 0 => Some(TrapKind::GamePort),
             // Slot 1–7 hardware (except the slot-6 IWM)
             0xC090..=0xC0DF | 0xC0F0..=0xC0FF => Some(TrapKind::SlotIo),
+            0xCFFF => Some(TrapKind::C8Switch {
+                slot: self.sw.cnxx_slot,
+            }),
             _ => None,
         }
     }
@@ -801,9 +805,7 @@ impl BusState {
         match addr {
             0xC100..=0xC2FF | 0xC400..=0xC7FF if !self.sw.intcxrom => 1,
             0xC300..=0xC3FF if !self.sw.intc3rom => 1,
-            0xC800..=0xCFFF if !self.sw.intcxrom && !self.sw.intc8rom && self.sw.cnxx_slot != 0 => {
-                2
-            }
+            0xC800..=0xCFFF if !self.sw.intcxrom && !self.sw.intc8rom => 2,
             0xD000..=0xFFFF => {
                 if self.sw.lc_read && !self.is_nmi_page(addr) {
                     let aux = self.sw.altzp as u8;
@@ -866,17 +868,15 @@ impl BusState {
     }
 
     /// The `$CFFF`/`$Cnxx` side effects of a CPU access (spec §6.4): any
-    /// `$CFFF` access deselects the C8 space (INTC8ROM off, slot
-    /// cleared — the classic "read `$CFFF` to release the card ROM"),
-    /// and any `$Cn00`–`$CnFF` access with INTCXROM off selects slot n
-    /// (for slot 3 only with SLOTC3ROM on, i.e. INTC3ROM off).  A
-    /// `$C3xx` access with INTC3ROM on sets INTC8ROM instead — on the
-    /// real IIe this happens regardless of INTCXROM (Sather; MAME
-    /// `apple2e.cpp` `c300_int_r`).
+    /// `$Cn00`–`$CnFF` access with INTCXROM off selects slot n (for slot 3
+    /// only with SLOTC3ROM on, i.e. INTC3ROM off).  A `$C3xx` access with
+    /// INTC3ROM on sets INTC8ROM instead — on the real IIe this happens
+    /// regardless of INTCXROM (Sather; MAME `apple2e.cpp` `c300_int_r`).
+    /// `$CFFF` clears INTC8ROM.  Unlike on an Apple IIe, whose cards let go
+    /// of the space then, the slot stays selected (measured on a real card).
     fn c8_select(&mut self, addr: u16) {
         if addr == 0xCFFF {
             self.sw.intc8rom = false;
-            self.sw.cnxx_slot = 0;
         } else if matches!(addr, 0xC100..=0xC7FF) {
             let n = ((addr >> 8) & 0x0F) as u8;
             if n == 3 && self.sw.intc3rom {
@@ -889,17 +889,16 @@ impl BusState {
 
     /// The RAM index that serves a `$C800`–`$CFFF` access: the internal
     /// ROM image when INTCXROM or INTC8ROM is set, otherwise the
-    /// selected slot's `$C8xx` image.  With no slot selected the
-    /// model deliberately falls back to the internal ROM (MAME
-    /// returns the floating bus, which this model does not have; the
-    /// app answers the trapped `$CFFF` reads anyway).
+    /// selected slot's `$C8xx` image.  Before any slot is selected, that is
+    /// the image of a slot 0, at the base of the slot ROM bank (measured on
+    /// a real card).
     /// `base` is the active ROM bank.
     fn c8_index(&self, addr: u16, base: usize) -> usize {
-        let n = self.sw.cnxx_slot as usize;
-        if self.sw.intcxrom || self.sw.intc8rom || n == 0 {
+        if self.sw.intcxrom || self.sw.intc8rom {
             base + addr as usize - 0xC000
         } else {
-            FW_SLOT_ROMS + n * 0x800 + (addr as usize - 0xC800)
+            let slot = self.sw.cnxx_slot as usize;
+            FW_SLOT_ROMS + slot * 0x800 + (addr as usize - 0xC800)
         }
     }
 
@@ -922,8 +921,7 @@ impl BusState {
             }
             0xC300..=0xC3FF if !self.sw.intc3rom => self.ram[FW_SLOT_ROMS + addr as usize - 0xC000],
             // The C8 space: the internal ROM image when INTCXROM or
-            // INTC8ROM is set (or no slot has been selected), otherwise
-            // the selected slot's `$C8xx` image (slot n at bank
+            // INTC8ROM is set, otherwise the selected slot's `$C8xx` image (slot n at bank
             // `$C800`+n·`$800` — slot 6 = the 5.25" Disk II code).
             0xC800..=0xCFFF => self.ram[self.c8_index(addr, base)],
             // The LC window: bank 1 = 12K (`$D000`–`$FFFF`), bank 2 =
@@ -1176,8 +1174,6 @@ impl BusState {
                 let active = self.disk.active(self.motor_on);
                 self.disk.iwm_access(addr, true, val, active);
             }
-            // `$CFFF` writes just deselect the C8 space (see
-            // `c8_select`, applied before the trap in `write`).
             _ => {}
         }
     }
@@ -3414,6 +3410,63 @@ mod tests {
         assert!(!s.nmi);
     }
 
+    /// What `$C800` shows, and the codes of the `$CFFF` traps (measured on a
+    /// real card).
+    #[test]
+    fn c8_space_as_on_a_real_card() {
+        let mut card = PdsIIeCard::new();
+        card.load_firmware(0x0800, &[0x13]).unwrap();
+        for slot in 0..=7 {
+            let image = [0x50 + slot as u8];
+            card.load_firmware(0xC000 + slot * 0x800, &image).unwrap();
+        }
+        let mut s = card.cpu.bus.state.borrow_mut();
+        s.host.ctrl2 = 0x88;
+
+        s.write(0xC006, 0);
+        s.write(0xC00B, 0);
+        let cfff = |s: &mut BusState, write: bool| {
+            if write {
+                s.write(0xCFFF, 0);
+            } else {
+                s.read(0xCFFF);
+            }
+            s.trap.take().unwrap().code
+        };
+        assert_eq!(cfff(&mut s, false), 0x11);
+        assert_eq!(s.read(0xC800), 0x50); // "slot 0"
+        s.read(0xC1A0);
+        assert_eq!(s.read(0xC800), 0x51);
+        s.read(0xC4A0);
+        assert_eq!(s.read(0xC800), 0x54);
+        s.read(0xC3A0);
+        assert_eq!(s.read(0xC800), 0x53);
+        assert_eq!(cfff(&mut s, true), 0x1C);
+        assert_eq!(s.read(0xC800), 0x53);
+        s.write(0xC4A0, 0);
+        assert_eq!(s.read(0xC800), 0x54);
+
+        // The internal firmware, from $C3xx to $CFFF
+        s.write(0xC00A, 0);
+        s.read(0xC3A0);
+        assert_eq!(s.read(0xC800), 0x13);
+        s.read(0xC4A0);
+        assert_eq!(s.read(0xC800), 0x13);
+        s.write(0xC00B, 0);
+        assert_eq!(s.read(0xC800), 0x13);
+        assert_eq!(cfff(&mut s, true), 0x12);
+        assert_eq!(s.read(0xC800), 0x54);
+
+        // And with INTCXROM, where the slots' pages select nothing
+        s.read(0xC6A0);
+        s.write(0xC007, 0);
+        assert_eq!(s.read(0xC800), 0x13);
+        s.read(0xC2A0);
+        s.write(0xC006, 0);
+        assert_eq!(s.read(0xC800), 0x56);
+        assert_eq!(cfff(&mut s, false), 0x17);
+    }
+
     /// Until the RTI, an NMI handler has the pages `$D0` and `$FF` of the
     /// alternate firmware over the bank in place, whatever it does with
     /// `$C028` and `$C029` (measured on a real card).
@@ -3583,104 +3636,6 @@ mod tests {
             card.run(16).unwrap();
         }
         panic!("the 65C02 never trapped");
-    }
-
-    /// The C8 space follows the selected slot (spec §6.4, MAME
-    /// `apple2e.cpp`): any `$Cn00`–`$CnFF` access with INTCXROM off
-    /// selects slot n's `$C8xx` image, any `$CFFF` access deselects
-    /// (back to the internal ROM, and clearing INTC8ROM), and a
-    /// `$C3xx` access with INTC3ROM on sets INTC8ROM (internal C8).
-    /// Also: `$C02B` bit 5 enables C8-space writes into the served
-    /// image, and `$C02B` bit 4 + ALTZP moves only the zero page.
-    #[test]
-    fn c8_space_follows_the_selected_slot() {
-        let mut card = PdsIIeCard::new();
-        // Internal ROM's C8 pages: $C800 = $AA.
-        card.load_firmware(0x0800, &[0xAA]).unwrap();
-        // Slot 2/5/7 `$C8xx` images: $C800 = $22/$55/$77.
-        card.load_firmware(0xC000 + 2 * 0x800, &[0x22]).unwrap();
-        card.load_firmware(0xC000 + 5 * 0x800, &[0x55]).unwrap();
-        card.load_firmware(0xC000 + 7 * 0x800, &[0x77]).unwrap();
-
-        // Part 1: LDA $C500 (select slot 5) / LDA $C800 / STA $40 /
-        // LDA $C200 (select slot 2) / LDA $C800 / STA $41 /
-        // LDA #$20 / STA $C02B (bit 5: C8 writes) /
-        // LDA #$EE / STA $C900 (lands in slot 2's image) /
-        // LDA #$10 / STA $C02B (bit 4) / STA $C009 (ALTZP on) /
-        // LDA #$5B / STA $0000 (second zero page) /
-        // LDA #$5A / STA $0100 (the stack stays on the ALTZP side) /
-        // JMP $1035.
-        let prog = [
-            0xAD, 0x00, 0xC5, 0xAD, 0x00, 0xC8, 0x85, 0x40, 0xAD, 0x00, 0xC2, 0xAD, 0x00, 0xC8,
-            0x85, 0x41, 0xA9, 0x20, 0x8D, 0x2B, 0xC0, 0xA9, 0xEE, 0x8D, 0x00, 0xC9, 0xA9, 0x10,
-            0x8D, 0x2B, 0xC0, 0x8D, 0x09, 0xC0, 0xA9, 0x5B, 0x85, 0x00, 0xA9, 0x5A, 0x8D, 0x00,
-            0x01, 0x4C, 0x2B, 0x10,
-        ];
-        load_program(&mut card, 0x1000, &prog);
-        run_program(&mut card, 0x1000);
-        run(&mut card, 300);
-        {
-            let s = card.cpu.bus.state.borrow();
-            assert_eq!(s.ram[MAIN_RAM + 0x40], 0x55);
-            assert_eq!(s.ram[MAIN_RAM + 0x41], 0x22);
-            // The C8 write went into slot 2's image (offset $100).
-            assert_eq!(s.ram[FW_SLOT_ROMS + 2 * 0x800 + 0x100], 0xEE);
-            // The second zero page took $0000; the stack page stays on
-            // the normal ALTZP side (the old `addr < 0x0200` rule
-            // indexed past the 256 KB RAM here).
-            assert_eq!(s.ram[AUX2_ZP], 0x5B);
-            assert_eq!(s.ram[AUX_RAM + 0x100], 0x5A);
-        }
-
-        // Part 2: clear `$C02B` bit 4 and ALTZP (each part is
-        // self-contained), then LDA $CFFF (deselect — the read traps,
-        // the host answers 0) / LDA $C800 / STA $42 → the internal ROM
-        // ($AA).
-        let prog2 = [
-            0xA9, 0x00, 0x8D, 0x2B, 0xC0, 0x8D, 0x08, 0xC0, 0xAD, 0xFF, 0xCF, 0xAD, 0x00, 0xC8,
-            0x85, 0x42, 0x4C, 0x10, 0x10,
-        ];
-        load_program(&mut card, 0x1000, &prog2);
-        run_program(&mut card, 0x1000);
-        wait_trap(&mut card);
-        card.host_write(0x19, 1, 0x00).unwrap();
-        run(&mut card, 100);
-        {
-            let s = card.cpu.bus.state.borrow();
-            assert_eq!(s.ram[MAIN_RAM + 0x42], 0xAA);
-        }
-
-        // Part 3: STA $C00A (INTC3ROM on) / LDA $C300 (sets INTC8ROM —
-        // even with INTCXROM on, the IIe rule) / LDA $C800 / STA $43 →
-        // internal ROM.
-        let prog3 = [
-            0xA9, 0x00, 0x8D, 0x2B, 0xC0, 0x8D, 0x08, 0xC0, 0x8D, 0x07, 0xC0, 0x8D, 0x0A, 0xC0,
-            0xAD, 0x00, 0xC3, 0xAD, 0x00, 0xC8, 0x85, 0x43, 0x4C, 0x16, 0x10,
-        ];
-        load_program(&mut card, 0x1000, &prog3);
-        run_program(&mut card, 0x1000);
-        run(&mut card, 100);
-        {
-            let s = card.cpu.bus.state.borrow();
-            assert_eq!(s.ram[MAIN_RAM + 0x43], 0xAA);
-        }
-
-        // Part 4: clear INTCXROM too (part 3 left it on), then
-        // LDA $CFFF (clear INTC8ROM — traps again) / LDA $C700
-        // (select slot 7) / LDA $C800 / STA $44 → slot 7.
-        let prog4 = [
-            0xA9, 0x00, 0x8D, 0x2B, 0xC0, 0x8D, 0x08, 0xC0, 0x8D, 0x06, 0xC0, 0xAD, 0xFF, 0xCF,
-            0xAD, 0x00, 0xC7, 0xAD, 0x00, 0xC8, 0x85, 0x44, 0x4C, 0x16, 0x10,
-        ];
-        load_program(&mut card, 0x1000, &prog4);
-        run_program(&mut card, 0x1000);
-        wait_trap(&mut card);
-        card.host_write(0x19, 1, 0x00).unwrap();
-        run(&mut card, 100);
-        {
-            let s = card.cpu.bus.state.borrow();
-            assert_eq!(s.ram[MAIN_RAM + 0x44], 0x77);
-        }
     }
 
     /// The ROM's internal-firmware thunk at `$FBB4` (`BIT $C015 /
