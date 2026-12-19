@@ -189,28 +189,56 @@ pub struct FloppyActivity {
     pub stopped: bool,
 }
 
+/// What a drive may do with the disk of an image file it loads
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FloppyAccessMode {
+    /// The drive records nothing on the disk
+    WriteProtected,
+    /// The drive writes to the disk, and the writes stay in the emulator
+    NoWriteback,
+    /// The drive writes to the disk, and the writes go back to its image file
+    Writeback,
+}
+
+impl FloppyAccessMode {
+    /// The mode of a load that only says whether the disk is write-protected
+    pub fn from_read_only(read_only: bool) -> Self {
+        if read_only {
+            Self::WriteProtected
+        } else {
+            Self::NoWriteback
+        }
+    }
+}
+
 /// Does the file work for the floppy drives: loads image files into disks, puts disks in
 /// drives, and writes their writes back to their files
 #[derive(Default)]
 pub struct FloppyManager {}
 
 impl FloppyManager {
-    /// Puts the disk of the image file `path` in a drive, write-protected if `write_protected`
-    /// asks for it
+    /// Puts the disk of the image file `path` in a drive, with the access `mode`. A refused
+    /// load leaves the drive as it was. A disk whose image can't be written back goes in
+    /// without writeback, with an error that says so.
     pub fn load(
         &mut self,
         info: &FloppyInfo,
         drive: &mut dyn FloppyFunction,
         path: &Path,
-        write_protected: bool,
+        mode: FloppyAccessMode,
     ) -> Result<()> {
+        let write_protected = mode == FloppyAccessMode::WriteProtected;
+        let writeback = mode == FloppyAccessMode::Writeback;
         let Some(form) = info.form else {
             // A drive that loads its own files
+            if writeback {
+                bail!("This drive has no writeback");
+            }
             return drive.load(path, write_protected);
         };
         let cannot_load = |e: Error| anyhow!("Cannot load image '{}': {:?}", path.display(), e);
         let (data, image) = files::load(path).map_err(cannot_load)?;
-        let disk = match form {
+        let mut disk = match form {
             FloppyForm::Bits => {
                 let bits = data.into_bits().map_err(cannot_load)?;
                 AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(
@@ -220,7 +248,10 @@ impl FloppyManager {
                 )))
             }
         };
-        self.insert(drive, disk)
+        // A refused writeback is reported once the disk is in
+        let writeback = disk.as_mut().set_writeback(writeback);
+        self.insert(drive, disk)?;
+        writeback
     }
 
     /// Puts a disk in a drive. A disk already there is ejected first.

@@ -19,6 +19,7 @@ use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::debuggable::DebuggableProperties;
 #[cfg(feature = "printer")]
 use snow_core::devices::PrinterConfig;
+use snow_core::devices::floppy_manager::FloppyAccessMode;
 use snow_core::devices::{
     Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo,
     FloppyStatus, FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
@@ -882,18 +883,18 @@ impl EmulatorState {
         }
     }
 
-    /// Loads a floppy image from the specified path.
-    pub fn load_floppy(&self, bus: &str, slot: &str, path: &Path, wp: bool) {
+    /// Loads a floppy image from the specified path, with the access `mode`
+    pub fn load_floppy(&self, bus: &str, slot: &str, path: &Path, mode: FloppyAccessMode) {
         let Some(ref sender) = self.cmdsender else {
             return;
         };
 
         sender
-            .send(EmulatorCommand::LoadMedia(
+            .send(EmulatorCommand::LoadFloppy(
                 bus.to_string(),
                 slot.to_string(),
                 path.to_path_buf(),
-                wp,
+                mode,
             ))
             .unwrap();
     }

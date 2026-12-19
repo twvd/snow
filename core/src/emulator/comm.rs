@@ -10,6 +10,7 @@ use crate::cpu_m68k::bus::InspectView;
 use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use crate::cpu_m68k::regs::{Register, RegisterFile};
 use crate::debuggable::DebuggableProperties;
+use crate::devices::floppy_manager::FloppyAccessMode;
 use crate::devices::{Bus, DeviceConfig, EthernetLinkType, FunctionStatus, NatConfig};
 use crate::emulator::MouseMode;
 use crate::keymap::KeyEvent;
@@ -42,6 +43,8 @@ pub enum EmulatorCommand {
     /// hard disk that takes another image while the machine runs. The last argument asks for
     /// the image to be write-protected, for a floppy drive that can write.
     LoadMedia(String, String, PathBuf, bool),
+    /// Loads the image in a file in the floppy drive in a slot, with this access mode
+    LoadFloppy(String, String, PathBuf, FloppyAccessMode),
     /// Ejects the disk of the drive in a slot, or takes the image out of a hard disk that can't
     /// be removed while the machine runs
     EjectMedia(String, String),
