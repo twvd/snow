@@ -3655,6 +3655,27 @@ mod tests {
         }
     }
 
+    /// The 65C02 looks at the IRQ line before the last cycle of an
+    /// instruction.  One that comes while that cycle is stopped in a trap waits
+    /// for the next instruction (measured on a real card).
+    #[test]
+    fn irq_in_a_trap_waits_for_one_instruction() {
+        let mut card = PdsIIeCard::new();
+        card.load_firmware(0x3FFE, &[0x00, 0x20]).unwrap();
+        load_program(&mut card, 0x2000, &[0x4C, 0x00, 0x20]);
+        // CLI / STA $C07D / NOP / NOP / JMP $1006
+        let program = [0x58, 0x8D, 0x7D, 0xC0, 0xEA, 0xEA, 0x4C, 0x06, 0x10];
+        load_program(&mut card, 0x1000, &program);
+        run_program(&mut card, 0x1000);
+        wait_trap(&mut card);
+        card.host_write(0x20, 1, 0xA8).unwrap();
+        card.host_write(0x0C, 1, 0x00).unwrap();
+        run(&mut card, 20);
+        assert_eq!(card.cpu.regs.pc, 0x2000);
+        let s = card.cpu.bus.state.borrow();
+        assert_eq!(s.ram[0x01FE..=0x01FF], [0x05, 0x10]);
+    }
+
     #[test]
     fn screen_holes_do_not_trap() {
         let mut card = PdsIIeCard::new();
