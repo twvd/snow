@@ -14,7 +14,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::bus::access::{Bus68040, BusAccess, BusResponse, bus_access_long};
+use crate::bus::access::{Bus68040, BusAccess, BusResponse, CpuBus, bus_access_long};
 use crate::bus::native_clock::{C16M_FREQUENCY, DeviceCycle, NativeClock};
 use crate::bus::{
     Address, Bus, BusMember, InspectRun, InspectableBus, IrqSource, inspect_read_bytes,
@@ -62,19 +62,6 @@ const CPU_ID_ADDR: Address = 0x5FFF_FFFC;
 /// Swing of the Apple IIe Card's speaker in the sound output, full scale = 1:
 /// as on the LC, a guess
 const IIE_SPEAKER_GAIN: f32 = 0.5;
-
-/// Extra wait states, in C16M ticks, of an access to the registers of the Apple
-/// IIe Card other than the Slinky, for the self-test of IIe Startup. It reads
-/// $04, sets $20, then acks a trap with $0C, and expects the ack to clear the next
-/// code, $20. If the ack comes before the 65C02 has produced that code, the code
-/// stays and the test sees it where it wants $28, and reports the card as
-/// defective, problem #4. The test passes from 2 ticks on the 14" monitor and 4
-/// on the 12", where the Mac also has its 560x384 mode to set; this has 1 more.
-/// It's a host speed race that real machines have too: IIe Startup 2.2.2d1 was
-/// made for the 33 MHz LC 575 "to resolve an issue at startup", and all it does
-/// to this is ignore the result of the test. The real wait states of the card
-/// are not known, and the Slinky is left fast, for its RAM and display traffic.
-const IIE_CONTROL_WAITS: Ticks = 5;
 
 /// Period of the 60.15 Hz interrupt of PrimeTime on VIA 1 CA1, in VIA ticks
 const TICK60_PERIOD: Ticks = 13024;
@@ -801,16 +788,25 @@ impl Lc475Bus {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
         };
-        let slinky = (0x10..0x12).contains(&(acc.addr & 0xFFFF));
-        let card_waits = if self.pds.card().is_some() && !slinky {
-            IIE_CONTROL_WAITS
-        } else {
-            0
-        };
-        let w = self
-            .native_clock
-            .scale_dev16_waits(w, IO_BUS_WAITS + card_waits);
+        let waits = self.slot_waits(&acc).max(IO_BUS_WAITS);
+        let w = self.native_clock.scale_dev16_waits(w, waits);
         bus_access_long(acc, w, self, Self::slot_read, Self::slot_write)
+    }
+
+    /// Wait states, in C16M ticks, that the card in the slot asks for, for the
+    /// one or two cycles that PrimeTime makes of an access
+    fn slot_waits(&self, acc: &BusAccess<Bus68040>) -> Ticks {
+        let end = acc.addr + acc.size.min(4 - (acc.addr & 3));
+        let mut ns = 0;
+        let mut a = acc.addr;
+        while a < end {
+            let step = (2 - (a & 1)).min(end - a);
+            ns += self.pds.access_time(a, step, self.slot_map32(), acc.write);
+            a += step;
+        }
+        (ns * C16M_FREQUENCY)
+            .div_ceil(1_000_000_000)
+            .saturating_sub(Bus68040::CYCLE)
     }
 
     fn slot_read(&mut self, addr: Address, len: u32) -> Option<u32> {

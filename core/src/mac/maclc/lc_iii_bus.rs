@@ -468,6 +468,16 @@ impl LcIIIBus {
         self.pseudovia.b().fc3()
     }
 
+    /// Wait states of a cycle of the processor-direct slot: the card may ask for
+    /// a longer one than the machine's
+    fn pds_waits(&self, acc: &BusAccess<Bus68020>, waits: Ticks) -> Ticks {
+        let len = acc.size.min(2 - (acc.addr & 1));
+        let time = self
+            .pds
+            .access_time(acc.addr, len, self.pds_map32(), acc.write);
+        self.native_clock.wait_states::<Bus68020>(time).max(waits)
+    }
+
     /// Width in bytes and wait states of the port answering a region.
     ///
     /// The Sonora has a 32-bit RAM and ROM and a 16-bit video RAM. The I/O
@@ -900,12 +910,11 @@ impl Bus<Address, Byte> for LcIIIBus {
                 },
                 Self::ignore_write,
             ),
-            Some(region @ Region::Pds) => self.cycle(
-                acc,
-                self.port(&region, acc.write),
-                Self::pds_read,
-                Self::pds_write,
-            ),
+            Some(region @ Region::Pds) => {
+                let (width, waits) = self.port(&region, acc.write);
+                let waits = self.pds_waits(&acc, waits);
+                self.cycle(acc, (width, waits), Self::pds_read, Self::pds_write)
+            }
             None => BusResponse::BusError,
         };
 

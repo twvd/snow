@@ -172,6 +172,12 @@ impl NativeClock<true> {
     pub fn scale_dev16_waits(&self, w: WaitTicks, extra: Ticks) -> WaitTicks {
         w + (extra * self.cpu_freq).div_ceil(C16M_FREQUENCY)
     }
+
+    /// Wait states of a bus cycle that lasts `ns` nanoseconds, to the nearest
+    /// CPU tick
+    pub fn wait_states<C: CpuBus>(&self, ns: Ticks) -> Ticks {
+        ((ns * self.cpu_freq + 500_000_000) / 1_000_000_000).saturating_sub(C::CYCLE)
+    }
 }
 
 impl<const C16M: bool> NativeClock<C16M> {

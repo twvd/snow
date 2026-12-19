@@ -459,6 +459,16 @@ impl LcIBus {
         self.pseudovia.b().fc3()
     }
 
+    /// Wait states of a cycle of the processor-direct slot: the card may ask for
+    /// a longer one than the machine's
+    fn pds_waits(&self, acc: &BusAccess<Bus68020>, waits: Ticks) -> Ticks {
+        let len = acc.size.min(2 - (acc.addr & 1));
+        let time = self
+            .pds
+            .access_time(acc.addr, len, self.pds_map32(), acc.write);
+        self.native_clock.wait_states::<Bus68020>(time).max(waits)
+    }
+
     /// Width in bytes and wait states of the port answering a region.
     ///
     /// The RAM and video RAM data buses of the V8 are 16-bit, the ROM is
@@ -921,12 +931,11 @@ impl Bus<Address, Byte> for LcIBus {
                     move |s, _, len, val| s.vram_write(offset, len, val),
                 )
             }
-            Some(region @ Region::Pds) => self.cycle(
-                acc,
-                self.port(&region, acc.write),
-                Self::pds_read,
-                Self::pds_write,
-            ),
+            Some(region @ Region::Pds) => {
+                let (width, waits) = self.port(&region, acc.write);
+                let waits = self.pds_waits(&acc, waits);
+                self.cycle(acc, (width, waits), Self::pds_read, Self::pds_write)
+            }
             None => BusResponse::BusError,
         };
 
@@ -1221,8 +1230,9 @@ mod tests {
         let card = Box::new(PdsIIeCard::new());
         bus.pds.attach("0", MadeDevice::Pds(card)).unwrap();
 
-        // The card is a 16-bit port
-        let ack = |data| BusResponse::ack(2, data, IO_WAITS);
+        // The card is a 16-bit port. 615 ns are 10 cycles of the CPU, and 3 is
+        // a cycle without wait states.
+        let ack = |data| BusResponse::ack(2, data, 7);
 
         let mut read = |addr| bus.access(BusAccess::<Bus68020>::read(addr, 1, 0)).unwrap();
         // The trap code, with no trap pending
