@@ -491,8 +491,7 @@ impl LcIIIBus {
             Region::Vram(_) if write => (2, sonora::VRAM_WRITE_WAITS),
             Region::Vram(_) => (2, sonora::VRAM_READ_WAITS),
             Region::CpuId(_) => (4, IO_WAITS),
-            // The Apple IIe Card is a 16-bit port (its declaration ROM
-            // sits on the odd bytes, byte lanes 1+3).
+            // The Apple IIe Card is a 16-bit port
             Region::Pds => (2, IO_WAITS),
         }
     }
@@ -1236,8 +1235,8 @@ mod tests {
         }
 
         write(&mut bus, PORT_B, 1 << 3);
-        let top = Some(u32::from(DECL_ROM[0]));
-        for addr in [0xFEFF_FFFF, 0xFE0F_FFFF, 0xFEE0_03FF, 0xE0E0_03FF] {
+        let top = Some(u32::from(DECL_ROM[127]));
+        for addr in [0xFEFF_FFFF, 0xFE0F_FFFF, 0xFEE0_007F, 0xE0E0_007F] {
             assert_eq!(read(&mut bus, addr), top, "{addr:08X}");
         }
         // Writes don't reach the registers
