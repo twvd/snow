@@ -111,7 +111,7 @@ impl Dc42Header {
     ///   volume, or else the one the file had ($22 for a new file);
     /// - the format byte of an MFM disk is $22;
     /// - the bytes after the tags are those the file had, none for a new file.
-    fn new(sectors: &FloppySectorData, kept: Option<&Self>) -> Self {
+    pub fn new(sectors: &FloppySectorData, kept: Option<&Self>) -> Self {
         let encoding = match sectors.floppy_type {
             FloppyType::Mac400K => Dc42Encoding::GcrClvSsDd,
             FloppyType::Mac800K => Dc42Encoding::GcrClvDsDd,
@@ -247,16 +247,14 @@ impl Diskcopy42 {
         Ok((sectors, header))
     }
 
-    /// Writes a DiskCopy 4.2 image of `sectors`, with the header `kept` of the file they came
-    /// from, or as a new file. The header follows the rules of `Dc42Header::new()`. A GCR disk
-    /// has the tags of its sectors, zeroes if it has none; an MFM disk has none, as DiskCopy
-    /// makes them. Returns the header written.
+    /// Writes a DiskCopy 4.2 image of `sectors`, with `header` (see `Dc42Header::new()`). A GCR
+    /// disk has the tags of its sectors, zeroes if it has none; an MFM disk has none, as
+    /// DiskCopy makes them.
     pub fn write(
         sectors: &FloppySectorData,
-        kept: Option<&Dc42Header>,
+        header: &Dc42Header,
         w: &mut impl std::io::Write,
-    ) -> Result<Dc42Header> {
-        let header = Dc42Header::new(sectors, kept);
+    ) -> Result<()> {
         let mut tags = sectors.tags.clone();
         let tag_size = match sectors.floppy_type {
             FloppyType::Mac400K | FloppyType::Mac800K => {
@@ -278,7 +276,7 @@ impl Diskcopy42 {
         raw.write(&mut cursor)?;
         w.write_all(cursor.get_ref())?;
         w.write_all(&header.trailer)?;
-        Ok(header)
+        Ok(())
     }
 }
 
@@ -312,9 +310,15 @@ mod tests {
 
     /// A DiskCopy 4.2 image of `sectors`, as a new file
     fn image(sectors: &FloppySectorData) -> Vec<u8> {
+        write(sectors, None).0
+    }
+
+    /// A DiskCopy 4.2 image of `sectors`, with the header `kept`, and the header written
+    fn write(sectors: &FloppySectorData, kept: Option<&Dc42Header>) -> (Vec<u8>, Dc42Header) {
+        let header = Dc42Header::new(sectors, kept);
         let mut out = vec![];
-        Diskcopy42::write(sectors, None, &mut out).unwrap();
-        out
+        Diskcopy42::write(sectors, &header, &mut out).unwrap();
+        (out, header)
     }
 
     /// The encoding and format bytes of an image
@@ -343,9 +347,7 @@ mod tests {
         let mut file = image(&sectors);
         file.extend([0x1A; 100]);
         let (read, header) = Diskcopy42::parse(&file, None).unwrap();
-        let mut out = vec![];
-        Diskcopy42::write(&read, Some(&header), &mut out).unwrap();
-        assert_eq!(out, file);
+        assert_eq!(write(&read, Some(&header)).0, file);
     }
 
     #[test]
@@ -356,9 +358,7 @@ mod tests {
         file[0] = 63;
         file[1..64].fill(0x8F);
         let (read, header) = Diskcopy42::parse(&file, None).unwrap();
-        let mut out = vec![];
-        Diskcopy42::write(&read, Some(&header), &mut out).unwrap();
-        assert_eq!(out, file);
+        assert_eq!(write(&read, Some(&header)).0, file);
     }
 
     #[test]
@@ -380,20 +380,18 @@ mod tests {
 
         // A ProDOS volume: $24, then kept for a disk with no volume known
         sectors.data[1024 + 4] = 0xF5;
-        let mut out = vec![];
-        kept = Diskcopy42::write(&sectors, Some(&kept), &mut out).unwrap();
+        let out;
+        (out, kept) = write(&sectors, Some(&kept));
         assert_eq!(type_bytes(&out), [0x01, 0x24]);
         sectors.data[1024 + 4] = 0;
         sectors.data[1024] = 0x12;
-        out.clear();
-        kept = Diskcopy42::write(&sectors, Some(&kept), &mut out).unwrap();
+        let out;
+        (out, kept) = write(&sectors, Some(&kept));
         assert_eq!(type_bytes(&out), [0x01, 0x24]);
 
         // An HFS volume: $22
         sectors.data[1024..1026].copy_from_slice(b"BD");
-        out.clear();
-        Diskcopy42::write(&sectors, Some(&kept), &mut out).unwrap();
-        assert_eq!(type_bytes(&out), [0x01, 0x22]);
+        assert_eq!(type_bytes(&write(&sectors, Some(&kept)).0), [0x01, 0x22]);
     }
 
     #[test]
@@ -402,9 +400,7 @@ mod tests {
         let sectors = FloppySectorData::new(&vec![0; 819200], "").unwrap();
         let (_, kept) = Diskcopy42::parse(&image(&sectors), None).unwrap();
         let sectors = FloppySectorData::new(&vec![0; 409600], "").unwrap();
-        let mut out = vec![];
-        Diskcopy42::write(&sectors, Some(&kept), &mut out).unwrap();
-        assert_eq!(type_bytes(&out), [0x00, 0x02]);
+        assert_eq!(type_bytes(&write(&sectors, Some(&kept)).0), [0x00, 0x02]);
     }
 
     #[test]
@@ -413,8 +409,6 @@ mod tests {
         let mut file = image(&sectors);
         file[0x51] = 0x12;
         let (sectors, kept) = Diskcopy42::parse(&file, None).unwrap();
-        let mut out = vec![];
-        Diskcopy42::write(&sectors, Some(&kept), &mut out).unwrap();
-        assert_eq!(type_bytes(&out), [0x00, 0x12]);
+        assert_eq!(type_bytes(&write(&sectors, Some(&kept)).0), [0x00, 0x12]);
     }
 }

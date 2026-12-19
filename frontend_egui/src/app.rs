@@ -2565,8 +2565,6 @@ impl SnowGui {
                                 "Floppy images are mounted write-protected. The file \
                                  dialog starts with write-protect checked.",
                             );
-                    }
-                    if mac_images {
                         let mut wb = d.writeback_enabled;
                         let resp = ui.add_enabled(
                             d.writeback_supported,
@@ -2577,11 +2575,15 @@ impl SnowGui {
                                 "When enabled, the image is written back to its source file.",
                             );
                         } else {
-                            resp.on_hover_text("Writeback only supported for MOOF files");
+                            resp.on_disabled_hover_text(
+                                "Needs a floppy from a MOOF, DiskCopy 4.2, raw or 2IMG file",
+                            );
                         }
                         if wb != d.writeback_enabled {
                             self.emu.set_floppy_writeback(bus, slot, wb);
                         }
+                    }
+                    if mac_images {
                         ui.separator();
                         if ui
                             .add_enabled(!d.ejected && d.dirty, egui::Button::new("Save image..."))
@@ -2975,7 +2977,7 @@ impl SnowGui {
                 "Load MOOF image instead?",
                 format!(
                     "A MOOF version of this image was found alongside it:\n\n{}\n\n\
-                     MOOF supports writing back to the source file and is preferred.\n\
+                     MOOF keeps the floppy's tracks exactly as they are, and is preferred.\n\
                      Load it instead?",
                     moof.display()
                 ),
@@ -3111,19 +3113,18 @@ impl SnowGui {
         wp: bool,
         writeback: WritebackRequest,
     ) -> LoadFloppyParams {
-        // No writeback for a write-protected disk, or a format Snow can't write back. Only a
-        // Mac drive writes back.
-        let writeback =
-            if wp || images != FloppyImages::Mac || !Self::floppy_writeback_possible(path) {
-                Some(false)
-            } else {
-                match (writeback, self.settings.writeback_mode) {
-                    (_, PromptChoice::Always) => Some(true),
-                    (_, PromptChoice::Never) => Some(false),
-                    (WritebackRequest::Settings, PromptChoice::Ask) => None,
-                    (WritebackRequest::SettingsNoQuestion, PromptChoice::Ask) => Some(false),
-                }
-            };
+        // No writeback for a write-protected disk, or a format Snow can't write back. A drive
+        // that never writes loads its disks write-protected.
+        let writeback = if wp || !Self::floppy_writeback_possible(path) {
+            Some(false)
+        } else {
+            match (writeback, self.settings.writeback_mode) {
+                (_, PromptChoice::Always) => Some(true),
+                (_, PromptChoice::Never) => Some(false),
+                (WritebackRequest::Settings, PromptChoice::Ask) => None,
+                (WritebackRequest::SettingsNoQuestion, PromptChoice::Ask) => Some(false),
+            }
+        };
         LoadFloppyParams {
             bus: bus.to_string(),
             slot: slot.to_string(),
