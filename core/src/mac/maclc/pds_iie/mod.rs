@@ -655,44 +655,33 @@ impl BusState {
     fn trap_kind(&self, addr: u16, write: bool) -> Option<TrapKind> {
         let screen_hole = (addr & 0x0078) == 0x0078;
         match addr {
-            // Display area stores (writes only), gated on the `$21`
-            // enable mask: bit 7 hi-res p1, 6 hi-res p2, 5 text p1,
-            // 4 text p2, 3 aux text, 2 aux hi-res — where "aux" is
-            // the bank the store actually lands in (the Technical
-            // Note's "only what's on screen" rules come from the host
-            // programming this mask, spec §13).  The code carries
-            // the aux bank, the page and the mode, and `$20` bit 4
-            // (motor) as bit 0 — the host's driver only marks those
-            // cells dirty and redraws them at motor-off.  Only the screen holes
-            // are exempt.  The self-test's `$21=$FC` enables every
-            // area.
+            // Display area stores (writes only), except the screen holes,
+            // gated on the `$21` enable mask: bit 7 hi-res p1, 6 hi-res p2,
+            // 5 text p1, 4 text p2.  A store that lands in aux also needs
+            // bit 3 for text, or 2 for hi-res (measured on a real card).
             0x0400..=0x0BFF | 0x2000..=0x5FFF if write => {
                 if screen_hole {
                     return None;
                 }
                 let aux = self.aux_side(addr, true);
-                let text_range = addr < 0x2000;
-                let page2 = if text_range {
-                    addr >= 0x0800
-                } else {
-                    addr >= 0x4000
+                let hires = addr >= 0x2000;
+                let page2 = matches!(addr, 0x0800..=0x0BFF | 0x4000..=0x5FFF);
+                let page_bit = match (hires, page2) {
+                    (true, false) => 0x80,
+                    (true, true) => 0x40,
+                    (false, false) => 0x20,
+                    (false, true) => 0x10,
                 };
-                let bit = match (text_range, page2, aux) {
-                    (true, false, false) => 5,  // text page 1
-                    (true, true, false) => 4,   // text page 2
-                    (false, false, false) => 7, // hi-res page 1
-                    (false, true, false) => 6,  // hi-res page 2
-                    (true, _, true) => 3,       // aux text/lo-res
-                    (false, _, true) => 2,      // aux hi-res
+                let aux_bit = match (aux, hires) {
+                    (false, _) => 0,
+                    (true, false) => 0x08,
+                    (true, true) => 0x04,
                 };
-                if self.host.ctrl3 & (1 << bit) == 0 {
+                let needed = page_bit | aux_bit;
+                if self.host.ctrl3 & needed != needed {
                     return None;
                 }
-                Some(TrapKind::Display {
-                    aux,
-                    page2,
-                    hires: !text_range,
-                })
+                Some(TrapKind::Display { aux, page2, hires })
             }
             // 80STORE / 80COL / ALTCHARSET writes
             0xC000..=0xC001 | 0xC00C..=0xC00F if write => Some(TrapKind::SoftSwitch),
@@ -2384,9 +2373,8 @@ mod tests {
         assert!(!card.suspended());
         assert_eq!(card.cpu.regs.pc, 0x1008);
 
-        // Aux landing: with RAMWRT aux the $0400 store lands in aux,
-        // so the gate bit is 3 (aux text), not 5 — the model must key
-        // on the bank the store actually lands in.
+        // With RAMWRT on, the $0400 store lands in aux: it needs bit 3
+        // (aux text) as well as bit 5.
         load_program(
             &mut card,
             0x1000,
@@ -2395,7 +2383,14 @@ mod tests {
             ],
         );
         run_program(&mut card, 0x1000);
-        card.host_write(0x21, 1, 0x08).unwrap();
+        for ctrl3 in [0x08, 0x20] {
+            card.host_write(0x21, 1, ctrl3).unwrap();
+            card.cpu.reset_pc(0x1000);
+            run(&mut card, 16);
+            assert!(!card.suspended());
+        }
+        card.host_write(0x21, 1, 0x28).unwrap();
+        card.cpu.reset_pc(0x1000);
         run(&mut card, 16);
         assert!(card.suspended());
         assert_eq!(card.trap_code(), 0x0A); // text + aux
