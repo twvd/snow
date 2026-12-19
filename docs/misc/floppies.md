@@ -130,12 +130,13 @@ The `floppy` crate holds what isn't tied to a drive:
   flux transitions of a track read from a flux image. It also holds the disk's type
   (`FloppyType`: 400K, 800K, 720K, 1.44MB), its title, its metadata and a write-protect flag.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
-  (`formatted_type()`, from track 0). A double-density disk is formatted as GCR on one side
-  (400K) or both (800K), as the format byte of its sectors says, or as 720K MFM, whatever type
-  it came as: a SuperDrive formats it in either mode, and the guest can reformat a disk of one
-  type into another. It checks each sector as a drive does, and fails if one can't be read, as
-  on a track of copy protection. The decoders are in `macformat.rs` (GCR) and `mfmformat.rs`
-  (MFM).
+  (`formatted_type()`, from track 0). A two-sided double-density disk, 800K or 720K, is
+  formatted as GCR on one side (400K) or both (800K), as the format byte of its sectors says,
+  or as 720K MFM, whatever type it came as: a SuperDrive formats it in either mode, and the
+  guest can reformat a disk of one type into another. A 400K disk has one side: the upper head
+  of a two-sided drive finds nothing there, as on a real one-sided disk, and reads noise.
+  `decode()` checks each sector as a drive does, and fails if one can't be read, as on a track
+  of copy protection. The decoders are in `macformat.rs` (GCR) and `mfmformat.rs` (MFM).
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
   order, with the tags of a GCR disk, its type, its title, and whether its image says it is
   write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,

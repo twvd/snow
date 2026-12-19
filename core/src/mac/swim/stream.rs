@@ -214,10 +214,16 @@ impl FloppyStream {
     /// Gets the head that reads and writes, from the level of the SEL line
     #[inline]
     pub fn head(&self, sel: bool) -> usize {
-        if !self.double_sided || !sel || self.floppy().is_none_or(|f| f.get_side_count() == 1) {
-            0
-        } else {
-            1
+        if !self.double_sided || !sel { 0 } else { 1 }
+    }
+
+    /// The disk has a side under the head `head`. A one-sided disk has nothing under the upper
+    /// head of a two-sided drive, as a real one-sided disk has no medium on that side: the head
+    /// reads noise, and records nothing.
+    fn has_side(&self, head: usize) -> bool {
+        match &self.disk {
+            Disk::Mac(Some(disk)) => head < disk.data.get_side_count(),
+            Disk::Mac(None) | Disk::Apple525 { .. } => false,
         }
     }
 
@@ -230,8 +236,10 @@ impl FloppyStream {
     #[inline]
     pub fn track_type(&self, head: usize) -> TrackType {
         match &self.disk {
-            Disk::Mac(Some(disk)) => disk.data.get_track_type(head, self.track),
-            Disk::Mac(None) | Disk::Apple525 { .. } => TrackType::Bitstream,
+            Disk::Mac(Some(disk)) if self.has_side(head) => {
+                disk.data.get_track_type(head, self.track)
+            }
+            Disk::Mac(_) | Disk::Apple525 { .. } => TrackType::Bitstream,
         }
     }
 
@@ -244,6 +252,7 @@ impl FloppyStream {
     /// Gets the physical disk bit currently under a head
     pub(crate) fn head_bit(&self, head: usize) -> bool {
         let floppy = match &self.disk {
+            Disk::Mac(Some(_)) if !self.has_side(head) => return self.weak_bit(),
             Disk::Mac(Some(disk)) => &disk.data,
             Disk::Mac(None) => return false,
             // No bit with no disk, or no track there
@@ -283,6 +292,13 @@ impl FloppyStream {
                 return bit;
             }
         };
+        // Nothing under this head: the disk turns, and the head reads noise
+        if !self.has_side(head) {
+            if let TrackLength::Bits(tracklen) = floppy.get_track_length(0, self.track) {
+                self.track_position = (self.track_position + 1) % tracklen;
+            }
+            return self.weak_bit();
+        }
         let TrackLength::Bits(tracklen) = floppy.get_track_length(head, self.track) else {
             unreachable!()
         };
@@ -296,9 +312,12 @@ impl FloppyStream {
     }
 
     /// Writes a bit to the current track position. Nothing is recorded on a write-protected
-    /// disk. A 5.25" drive doesn't write.
+    /// disk, nor on a side the disk doesn't have. A 5.25" drive doesn't write.
     #[inline]
     pub fn write_bit(&mut self, head: usize, bit: bool) {
+        if !self.has_side(head) {
+            return;
+        }
         if self.turn_cells != 0 {
             self.reformat(head);
         }

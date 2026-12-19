@@ -932,6 +932,7 @@ impl SwimBusDevice for FloppyDrive {
 mod tests {
     use super::*;
     use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+    use snow_floppy::TrackType;
     use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
     use std::path::{Path, PathBuf};
 
@@ -1008,6 +1009,81 @@ mod tests {
             panic!("Not a disk of bits");
         };
         *disk
+    }
+
+    #[test]
+    fn a_one_sided_disk_has_nothing_on_its_other_side() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        let disk = FloppyDisk::bits(FloppyBitData::new(FloppyType::Mac400K, ""), None, false);
+        drv.disk_insert(disk);
+        assert_eq!(drv.stream.head(true), 1);
+
+        // Nothing is recorded there, and side 0 stays as it was
+        let side0 = drv.stream.floppy().unwrap().get_track_bit(0, 4, 0);
+        drv.stream.write_bit(1, !side0);
+        assert_eq!(drv.stream.floppy().unwrap().get_track_bit(0, 4, 0), side0);
+        assert!(!drv.status().dirty);
+        // The disk turns under the head, which reads noise
+        for _ in 0..100 {
+            drv.stream.next_bit(1);
+        }
+    }
+
+    /// A 400K MOOF image whose track 0 holds flux transitions, one every 4 µs
+    fn flux_400k() -> Vec<u8> {
+        let mut file = b"MOOF\xFF\n\r\n\0\0\0\0".to_vec();
+        // INFO: version 1, a 400K disk, 4 µs bit cells
+        file.extend(b"INFO");
+        file.extend(60u32.to_le_bytes());
+        let mut info = vec![0; 60];
+        info[..5].copy_from_slice(&[1, 1, 0, 0, 16]);
+        file.extend(info);
+        // FLUX: track 0 side 0 is entry 0, no other track has flux
+        file.extend(b"FLUX");
+        file.extend(160u32.to_le_bytes());
+        let mut flux = vec![255; 160];
+        flux[0] = 0;
+        file.extend(flux);
+        // TRKS: entry 0 is 200 transitions in block 3
+        file.extend(b"TRKS");
+        file.extend((1280u32 + 512).to_le_bytes());
+        let mut trks = vec![0; 1280];
+        trks[..8].copy_from_slice(&[3, 0, 1, 0, 200, 0, 0, 0]);
+        file.extend(trks);
+        assert_eq!(file.len(), 3 * 512);
+        file.extend([32; 200]);
+        file.resize(4 * 512, 0);
+
+        let mut crc = !0u32;
+        for &byte in &file[12..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        file[8..12].copy_from_slice(&(!crc).to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn a_one_sided_flux_disk_turns_under_the_other_head() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data = Moof::load(&flux_400k(), None).unwrap();
+        assert_eq!(data.get_track_type(0, 0), TrackType::Flux);
+        drv.disk_insert(FloppyDisk::bits(data, None, false));
+        drv.stream.track = 0;
+
+        // The head with no side reads noise, and the flux track stays where it was
+        assert_eq!(drv.stream.track_type(1), TrackType::Bitstream);
+        let position = drv.stream.track_position;
+        for _ in 0..100 {
+            drv.stream.next_bit(1);
+        }
+        assert_eq!(drv.stream.track_position, position);
     }
 
     #[test]
@@ -1599,46 +1675,6 @@ mod tests {
             )
             .unwrap();
         assert!(drv.status().writeback_enabled);
-    }
-
-    /// A 400K MOOF image whose track 0 holds flux transitions, one every 4 µs
-    fn flux_400k() -> Vec<u8> {
-        let mut file = b"MOOF\xFF\n\r\n\0\0\0\0".to_vec();
-        // INFO: version 1, a 400K disk, 4 µs bit cells
-        file.extend(b"INFO");
-        file.extend(60u32.to_le_bytes());
-        let mut info = vec![0; 60];
-        info[..5].copy_from_slice(&[1, 1, 0, 0, 16]);
-        file.extend(info);
-        // FLUX: track 0 side 0 is entry 0, no other track has flux
-        file.extend(b"FLUX");
-        file.extend(160u32.to_le_bytes());
-        let mut flux = vec![255; 160];
-        flux[0] = 0;
-        file.extend(flux);
-        // TRKS: entry 0 is 200 transitions in block 3
-        file.extend(b"TRKS");
-        file.extend((1280u32 + 512).to_le_bytes());
-        let mut trks = vec![0; 1280];
-        trks[..8].copy_from_slice(&[3, 0, 1, 0, 200, 0, 0, 0]);
-        file.extend(trks);
-        assert_eq!(file.len(), 3 * 512);
-        file.extend([32; 200]);
-        file.resize(4 * 512, 0);
-
-        let mut crc = !0u32;
-        for &byte in &file[12..] {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        file[8..12].copy_from_slice(&(!crc).to_le_bytes());
-        file
     }
 
     #[test]
