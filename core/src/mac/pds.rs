@@ -25,6 +25,12 @@ pub(crate) trait PdsSlot: Send + DeviceOps + Debuggable {
     /// One write cycle of the CPU, as `read`
     fn write(&mut self, addr: Address, size: u32, map32: bool, val: u32) -> Option<()>;
 
+    /// How long the card makes one cycle of the CPU last, in nanoseconds, with the parameters of
+    /// `read` or `write`. 0 by default: the cycle is as short as the machine makes it.
+    fn access_time(&self, _addr: Address, _size: u32, _map32: bool, _write: bool) -> Ticks {
+        0
+    }
+
     /// Called by the machine to specify the tick rate, once, when the bus attaches the card and
     /// before any other method. `tick_rate` is the number of ticks in one second, for the ticks
     /// that `tick()` counts. Nothing by default.
@@ -84,6 +90,13 @@ impl Pds {
     /// One write cycle of the CPU for the card, as `read`
     pub(crate) fn write(&mut self, addr: Address, size: u32, map32: bool, val: u32) -> Option<()> {
         self.card.as_mut()?.write(addr, size, map32, val)
+    }
+
+    /// How long the card makes a cycle last, in nanoseconds. 0 for an empty slot.
+    pub(crate) fn access_time(&self, addr: Address, size: u32, map32: bool, write: bool) -> Ticks {
+        self.card
+            .as_ref()
+            .map_or(0, |card| card.access_time(addr, size, map32, write))
     }
 
     pub(crate) fn tick(

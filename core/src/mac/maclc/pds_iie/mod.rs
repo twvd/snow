@@ -2000,6 +2000,23 @@ impl PdsSlot for PdsIIeCard {
         self.host_write(Self::register(addr)?, size, val)
     }
 
+    /// Measured on a real card in an LC III. The other Macs are assumed to
+    /// wait as long. The registers that aren't in the list weren't measured.
+    fn access_time(&self, addr: u32, size: u32, map32: bool, write: bool) -> Ticks {
+        if map32 {
+            // The ROM is 8 bits wide
+            return if write { 0 } else { 465 * Ticks::from(size) };
+        }
+        match (Self::register(addr), write) {
+            (Some(0x10 | 0x11), false) => 930,
+            (Some(0x10 | 0x11), true) => 1470,
+            (Some(0x0C | 0x1C | 0x20), false) => 335,
+            (Some(_), false) => 615,
+            (Some(_), true) => 735,
+            (None, _) => 0,
+        }
+    }
+
     /// The card's interrupt to the Mac isn't modelled.
     fn irqs(&self) -> u8 {
         0
@@ -2932,6 +2949,23 @@ mod tests {
                 "off {off:02X}, ack {ack}"
             );
         }
+    }
+
+    /// The length of a cycle depends on the register, and on the size for the
+    /// 8-bit ROM.
+    #[test]
+    fn access_times() {
+        let card = PdsIIeCard::new();
+        let time =
+            |reg: u32, size, map32, write| card.access_time(0xFEE0_0000 | reg, size, map32, write);
+        assert_eq!(time(0x01, 1, false, false), 615);
+        assert_eq!(time(0x1C, 2, false, false), 335);
+        assert_eq!(time(0x10, 2, false, false), 930);
+        assert_eq!(time(0x11, 1, false, true), 1470);
+        assert_eq!(time(0x20, 2, false, true), 735);
+        assert_eq!(time(0x14, 2, false, false), 0);
+        assert_eq!(time(0x10, 1, true, false), 465);
+        assert_eq!(time(0x10, 2, true, false), 930);
     }
 
     /// The 65C02 runs at its clock rate however finely the host time is
