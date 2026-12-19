@@ -896,7 +896,7 @@ impl SwimBusDevice for FloppyDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devices::floppy_manager::FloppyManager;
+    use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
     use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
     use std::path::{Path, PathBuf};
 
@@ -1038,7 +1038,12 @@ mod tests {
         let mut manager = FloppyManager::default();
         let mut drv = drive(0, DriveType::GCR800K);
         manager
-            .load(&MAC_FLOPPY, &mut drv, path, write_protected)
+            .load(
+                &MAC_FLOPPY,
+                &mut drv,
+                path,
+                FloppyAccessMode::from_read_only(write_protected),
+            )
             .unwrap();
         (manager, drv)
     }
@@ -1066,10 +1071,43 @@ mod tests {
         let mut drv = drive(0, DriveType::GCR800K);
         let path = dir.0.join("none.moof");
         let e = manager
-            .load(&MAC_FLOPPY, &mut drv, &path, false)
+            .load(&MAC_FLOPPY, &mut drv, &path, FloppyAccessMode::NoWriteback)
             .unwrap_err();
         assert!(e.to_string().starts_with("Cannot load image"));
         assert!(drv.status().ejected);
+    }
+
+    #[test]
+    fn load_with_writeback_turns_it_on_for_the_new_disk_only() {
+        let dir = TestDir::new("loadwb");
+        let path = dir.moof();
+        let (mut manager, mut drv) = loaded(&path, false);
+        // A refused load leaves the disk in the drive as it was, writeback included
+        let none = dir.0.join("none.moof");
+        let e = manager.load(&MAC_FLOPPY, &mut drv, &none, FloppyAccessMode::Writeback);
+        assert!(e.is_err());
+        assert_eq!(drv.status().title, "disk");
+        assert!(!drv.status().writeback_enabled);
+
+        manager
+            .load(&MAC_FLOPPY, &mut drv, &path, FloppyAccessMode::Writeback)
+            .unwrap();
+        assert!(drv.status().writeback_enabled);
+    }
+
+    #[test]
+    fn a_disk_that_cant_be_written_back_loads_without_writeback() {
+        let dir = TestDir::new("loadraw");
+        let path = dir.0.join("disk.dsk");
+        std::fs::write(&path, vec![0x5A; FloppyType::Mac800K.get_logical_size()]).unwrap();
+        let mut manager = FloppyManager::default();
+        let mut drv = drive(0, DriveType::GCR800K);
+        let e = manager
+            .load(&MAC_FLOPPY, &mut drv, &path, FloppyAccessMode::Writeback)
+            .unwrap_err();
+        assert!(e.to_string().starts_with("Writeback unavailable"));
+        assert!(!drv.status().ejected);
+        assert!(!drv.status().writeback_enabled);
     }
 
     #[test]
