@@ -1129,14 +1129,21 @@ where
                     } else if rmw == Rmw::No || rmw == Rmw::IncDec || crosses_page {
                         // 6502/65C02 stores and INC/DEC (always), and
                         // RMW on a page crossing: dummy read.  The
-                        // NMOS reads the pre-fixup address, the 65C02
-                        // re-reads the last operand byte.
+                        // NMOS reads the pre-fixup address.  The 65C02
+                        // re-reads the last operand byte on a crossing,
+                        // and otherwise reads the address itself.  The
+                        // 65x02 suite has the operand in both cases, but
+                        // the 65C02 of a real Apple IIe Card doesn't: a
+                        // trapping address stops it for this read too.
                         match self.variant {
                             Variant::M6502 => {
                                 self.read_tick(wrong_addr.expect("indexed address"));
                             }
-                            Variant::M65C02 => {
+                            Variant::M65C02 if crosses_page => {
                                 self.read_tick(Address::from(self.regs.pc.wrapping_sub(1)));
+                            }
+                            Variant::M65C02 => {
+                                self.read_tick(address);
                             }
                             #[cfg(feature = "w65816")]
                             Variant::W65816 => unreachable!(),

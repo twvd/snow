@@ -3138,6 +3138,36 @@ mod tests {
         assert_eq!(card.cpu.regs.pc, 0x1003);
     }
 
+    /// The dummy read of an indexed store or INC is at the address itself if
+    /// the index crosses no page (measured on a real card).
+    #[test]
+    fn indexed_dummy_reads_trap() {
+        let read = (0x09, 0xC0F0);
+        let write = (0x08, 0xC0F0);
+        for (program, x, expected) in [
+            ([0xFE, 0xF0, 0xC0], 0x00, vec![read, read, read, write]), // INC $C0F0,X
+            ([0xDE, 0xF8, 0xBF], 0xF8, vec![read, read, write]),       // DEC $BFF8,X
+            ([0x9D, 0xF0, 0xC0], 0x00, vec![read, write]),             // STA $C0F0,X
+            ([0x9D, 0xF8, 0xBF], 0xF8, vec![write]),                   // STA $BFF8,X
+            ([0xBD, 0xF0, 0xC0], 0x00, vec![read]),                    // LDA $C0F0,X
+        ] {
+            let mut card = PdsIIeCard::new();
+            load_program(&mut card, 0x1000, &program);
+            load_program(&mut card, 0x1003, &[0x4C, 0x03, 0x10]);
+            run_program(&mut card, 0x1000);
+            card.cpu.regs.x = x;
+            let mut traps = vec![];
+            for _ in 0..6 {
+                run(&mut card, 12);
+                if card.suspended() {
+                    traps.push((card.trap_code(), card.trap_addr()));
+                    card.host_write(0x19, 1, 0x41).unwrap();
+                }
+            }
+            assert_eq!(traps, expected, "{program:02X?}");
+        }
+    }
+
     /// An instruction that stops in a trap takes no more cycles, and pushes
     /// nothing twice.
     #[test]

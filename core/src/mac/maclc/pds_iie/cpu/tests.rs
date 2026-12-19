@@ -59,6 +59,10 @@ fn checks(variant: Variant, opcode: u8) -> Check {
         // captures of real 65C02s do.  The suite has it between the
         // pointer bytes for JMP (a), and at PC+1 for JMP (a,x).
         (Variant::M65C02, 0x6C | 0x7C) => Check::NoTrace,
+        // STA/STZ abs,X, STA abs,Y and INC/DEC abs,X: without a page
+        // crossing, the core makes its dummy read at the address itself, as
+        // the 65C02 of a real Apple IIe Card does.  The suite has it at PC+2.
+        (Variant::M65C02, 0x99 | 0x9D | 0x9E | 0xDE | 0xFE) => Check::NoTrace,
         // The suite's WAI and STP files are empty.
         (Variant::M65C02, 0xCB | 0xDB) => Check::Skip,
         // JSL and JSR (a,X) read their last operand byte late, like JSR.
