@@ -316,8 +316,11 @@ enum TrapKind {
     DisplaySwitch,
     /// `$C058`–`$C05F` annunciators (read or write)
     Annunciator,
-    /// `$C061`–`$C063` game button reads (`$21` bit 1)
-    Button,
+    /// `$C040`–`$C04F`, a strobe of the IIe's game connector that the card
+    /// doesn't have
+    Strobe,
+    /// `$C060`–`$C067` buttons and paddles (`$21` bit 1)
+    GamePort,
     /// Slot I/O (`$C090`–`$C0DF`, `$C0F0`–`$C0FF`)
     SlotIo,
     /// `$C070`–`$C07F` — the host-service cells: PDLTRIG, the `$C072`
@@ -338,9 +341,10 @@ impl TrapKind {
     /// The trap kind for a given trapped address.
     fn of(addr: u16) -> Self {
         match addr {
+            0xC040..=0xC04F => Self::Strobe,
             0xC050..=0xC057 => Self::DisplaySwitch,
             0xC058..=0xC05F => Self::Annunciator,
-            0xC061..=0xC063 => Self::Button,
+            0xC060..=0xC067 => Self::GamePort,
             0xC070..=0xC07F => Self::Mailbox,
             0xC0E8 => Self::Motor { on: false },
             0xC0E9 => Self::Motor { on: true },
@@ -357,7 +361,7 @@ impl TrapKind {
     ///   `+$20` page 2, `+$01` while `$20` bit 4 (motor) is set.
     /// - `$20`/`$21` the `$C0xx` switch writes/reads (data via `$0C`,
     ///   answers via `$19`).
-    /// - `$08`/`$09` slot I/O write/read, compacted address.
+    /// - `$08`/`$09` slot I/O write/read.
     /// - `$38`/`$28` motor on/off (read or write).
     fn code(self, write: bool, ctrl: u8, ctrl2: u8) -> u8 {
         let hi = (ctrl & 0x03) << 6;
@@ -380,7 +384,8 @@ impl TrapKind {
             Self::SoftSwitch => 0x20,
             Self::DisplaySwitch
             | Self::Annunciator
-            | Self::Button
+            | Self::Strobe
+            | Self::GamePort
             | Self::Mailbox
             | Self::C8Switch => {
                 if write {
@@ -414,8 +419,7 @@ impl TrapKind {
 struct Trap {
     /// The trap code (see [`TrapKind::code`]).
     code: u8,
-    /// The address as the host sees it in `$04` (slot traps carry the
-    /// compacted form).
+    /// The IIe address, as the host sees it in `$04`
     addr: u16,
     /// The byte written or, for a read, what is on the 65C02's bus
     data: u8,
@@ -559,7 +563,7 @@ impl Default for SoftSwitches {
 struct HostRegs {
     /// The `$0D` control register: bit 7 AKD (any key down, read at
     /// `$C010`), bit 6 VBL (read at `$C019`), bit 4 ROM write enable,
-    /// bit 3 Slinky upper-128K select, bit 2 aux memory disable,
+    /// bit 3 Slinky upper-128K select, bit 2 upper aux for the 65C02,
     /// bits 1:0 echoed in the trap code's bits 7:6.
     ctrl: u8,
     /// The `$20` control register: bit 7 run, bit 5 IRQ to the 65C02,
@@ -569,7 +573,7 @@ struct HostRegs {
     /// The `$21` control register (host register `$20` low byte): the
     /// **display-trap enable mask** (§4.3 of the spec) — bit 7 hi-res
     /// page 1, 6 hi-res page 2, 5 text page 1, 4 text page 2, 3 aux
-    /// text, 2 aux hi-res; bits 1:0 preserved but unused.
+    /// text, 2 aux hi-res; bit 1 enables the traps of `$C060`-`$C067`.
     ctrl3: u8,
 }
 
@@ -624,8 +628,8 @@ struct BusState {
     /// game port, as on a IIe without a joystick, so its read stays at
     /// 255. Games such as Lode Runner then choose the keyboard.
     paddle: [Option<u32>; 4],
-    /// Open-Apple / closed-Apple / shift button inputs (bit 7 read).
-    btn: [bool; 3],
+    /// The game port's button inputs (`$C061`, `$C062`)
+    btn: [bool; 2],
     /// The game port's state, set by the host. Unlike the timers, it
     /// survives a reset of the 65C02.
     game_port: GamePort,
@@ -702,15 +706,14 @@ impl BusState {
             // ($C070–$C07F: PDLTRIG, the $C072 $5A handshake, the
             // $C078–$C07C register mailbox, $C07D the service-call
             // number), the motor and the C8 switch.
-            0xC050..=0xC05F | 0xC070..=0xC07F | 0xC0E8..=0xC0E9 | 0xCFFF => {
+            0xC040..=0xC05F | 0xC070..=0xC07F | 0xC0E8..=0xC0E9 | 0xCFFF => {
                 Some(TrapKind::of(addr))
             }
-            // The game buttons, while `$21` bit 1 is set: the host
-            // answers from the Mac's modifier keys.  "Restart IIe"
-            // answers `$C061` with `$FF` once, so RESET sees Open-Apple
-            // down and cold-starts, then clears the bit (code_5 0x4C6,
-            // 0x1BB8).
-            0xC061..=0xC063 if !write && self.host.ctrl3 & 0x02 != 0 => Some(TrapKind::Button),
+            // The buttons and paddles, while `$21` bit 1 is set: the host
+            // answers the buttons from the Mac's modifier keys.  "Restart
+            // IIe" answers `$C061` with `$FF` once, so RESET sees Open-Apple
+            // down and cold-starts, then clears the bit.
+            0xC060..=0xC067 if self.host.ctrl3 & 0x02 != 0 => Some(TrapKind::GamePort),
             // Slot 1–7 hardware (except the slot-6 IWM)
             0xC090..=0xC0DF | 0xC0F0..=0xC0FF => Some(TrapKind::SlotIo),
             _ => None,
@@ -969,7 +972,9 @@ impl BusState {
         self.sw.lc_write = matches!(a & 0x03, 1 | 3);
     }
 
-    /// Reads the soft-switch window `$C000`–`$C0FF` (side effects!).
+    /// Reads the soft-switch window `$C000`–`$C0FF` (side effects!).  The
+    /// card has no floating bus: bits that nothing drives are those of the
+    /// last key code (measured on a real card).
     fn io_read(&mut self, addr: u16) -> u8 {
         let b7 = |v: bool| if v { 0x80 } else { 0x00 };
         match addr {
@@ -979,69 +984,67 @@ impl BusState {
             0xC000 => self.kbd | if self.kbd_strobe { 0x80 } else { 0 },
             0xC010 => {
                 self.kbd_strobe = false;
-                b7(self.host.ctrl & 0x80 != 0)
+                b7(self.host.ctrl & 0x80 != 0) | self.kbd
             }
             // The display switches are read-sensitive on the IIe: any
             // access (read or write) triggers the switch.  The card's
             // own firmware relies on it — the clear/scroll routine
             // flips PAGE2 with `BIT $C055` / `BIT $C054` around its
             // `STA ($28),Y` stores (main ROM `$CCD5`–`$CCE2`), which
-            // selects the aux or main bank for the store.  The read
-            // itself traps and the host answers it; the value returned
-            // here never reaches the CPU.
+            // selects the aux or main bank for the store.
             0xC050 => {
                 self.sw.text = false;
-                0
+                self.kbd
             }
             0xC051 => {
                 self.sw.text = true;
-                0
+                self.kbd
             }
             0xC052 => {
                 self.sw.mixed = false;
-                0
+                self.kbd
             }
             0xC053 => {
                 self.sw.mixed = true;
-                0
+                self.kbd
             }
             0xC054 => {
                 self.sw.page2 = false;
-                0
+                self.kbd
             }
             0xC055 => {
                 self.sw.page2 = true;
-                0
+                self.kbd
             }
             0xC056 => {
                 self.sw.hires = false;
-                0
+                self.kbd
             }
             0xC057 => {
                 self.sw.hires = true;
-                0
+                self.kbd
             }
             // Soft-switch state reads: bit 7 is the state, bits 0-6
             // the keyboard latch (the IIe returns it there — TN AIIE
             // #10).
-            0xC011 => b7(self.sw.lc_bank2) | self.kbd & 0x7F,
-            0xC012 => b7(self.sw.lc_read) | self.kbd & 0x7F,
-            0xC013 => b7(self.sw.ramrd) | self.kbd & 0x7F,
-            0xC014 => b7(self.sw.ramwrt) | self.kbd & 0x7F,
+            0xC011 => b7(self.sw.lc_bank2) | self.kbd,
+            0xC012 => b7(self.sw.lc_read) | self.kbd,
+            0xC013 => b7(self.sw.ramrd) | self.kbd,
+            0xC014 => b7(self.sw.ramwrt) | self.kbd,
             // Bit 7 = 1 when the internal ROM is selected (the
             // $FBB4 thunk saves it with BIT/PHP and the $C20A exit
             // restores it with PLP/BMI/STA $C006).
-            0xC015 => b7(self.sw.intcxrom) | self.kbd & 0x7F,
-            0xC016 => b7(self.sw.altzp) | self.kbd & 0x7F,
-            0xC017 => b7(!self.sw.intc3rom) | self.kbd & 0x7F,
-            0xC018 => b7(self.sw.store80) | self.kbd & 0x7F,
-            0xC019 => b7(self.host.ctrl & 0x40 != 0) | self.kbd & 0x7F,
-            0xC01A => b7(self.sw.text) | self.kbd & 0x7F,
-            0xC01B => b7(self.sw.mixed) | self.kbd & 0x7F,
-            0xC01C => b7(self.sw.page2) | self.kbd & 0x7F,
-            0xC01D => b7(self.sw.hires) | self.kbd & 0x7F,
-            0xC01E => b7(self.sw.altchar) | self.kbd & 0x7F,
-            0xC01F => b7(self.sw.col80) | self.kbd & 0x7F,
+            0xC015 => b7(self.sw.intcxrom) | self.kbd,
+            0xC016 => b7(self.sw.altzp) | self.kbd,
+            0xC017 => b7(!self.sw.intc3rom) | self.kbd,
+            0xC018 => b7(self.sw.store80) | self.kbd,
+            0xC019 => b7(self.host.ctrl & 0x40 != 0) | self.kbd,
+            0xC01A => b7(self.sw.text) | self.kbd,
+            0xC01B => b7(self.sw.mixed) | self.kbd,
+            0xC01C => b7(self.sw.page2) | self.kbd,
+            0xC01D => b7(self.sw.hires) | self.kbd,
+            0xC01E => b7(self.sw.altchar) | self.kbd,
+            0xC01F => b7(self.sw.col80) | self.kbd,
             // Firmware bank selects (any access switches; the IRQ
             // path's BIT $C028 returns to the main bank).
             0xC028 => {
@@ -1064,8 +1067,11 @@ impl BusState {
             }
             // Game I/O: the buttons when not trapped (`$21` bit 1
             // clear), and the paddles.
-            0xC061..=0xC063 => b7(self.btn[(addr - 0xC061) as usize]),
-            0xC064..=0xC067 => b7(self.paddle[(addr - 0xC064) as usize] != Some(0)),
+            0xC061..=0xC062 => b7(self.btn[(addr - 0xC061) as usize]) | self.kbd,
+            0xC064..=0xC067 => b7(self.paddle[(addr - 0xC064) as usize] != Some(0)) | self.kbd,
+            // The card's connector has no cassette input and no third
+            // button: both read 1 (measured on a real card).
+            0xC060 | 0xC063 => 0x80 | self.kbd,
             // Language card switches ($C08C/$C08D included: the Disk
             // II firmware reaches the IWM via `LDA $C08C,X` with
             // X=$60, i.e. $C0EC).
@@ -1106,8 +1112,6 @@ impl BusState {
                 self.disk.iwm_access(addr, false, 0, active);
                 self.disk.iwm_read(active)
             }
-            // Unused I/O reads return the last key pressed (no floating
-            // bus on the card — M.G., "Problematic Software").
             _ => self.kbd,
         }
     }
@@ -1201,19 +1205,13 @@ impl BusState {
     }
 
     /// Latches a trap (keeps the first one until the host resumes).
-    /// The reported address follows the driver's convention: slot
-    /// traps carry the compacted `(slot << 4) | register`, everything
-    /// else the IIe address.  The code carries `$0D` bits 1:0 in bits
-    /// 7:6 and, for display stores, the `$20` bit 4 motor state.
+    /// The code carries `$0D` bits 1:0 in bits 7:6 and, for display stores,
+    /// the `$20` bit 4 motor state.
     fn latch(&mut self, kind: TrapKind, addr: u16, data: u8, write: bool) {
         if self.trap.is_none() {
-            let reported = match kind {
-                TrapKind::SlotIo => (((addr >> 4) & 0x07) << 4) | (addr & 0x000F),
-                _ => addr,
-            };
             self.trap = Some(Trap {
                 code: kind.code(write, self.host.ctrl, self.host.ctrl2),
-                addr: reported,
+                addr,
                 data,
             });
         }
@@ -1421,11 +1419,11 @@ impl BusState {
         self.motor_on = false;
         self.trap = None;
         self.answer = None;
-        self.kbd = 0;
+        // The key code stays (measured on a real card)
         self.kbd_strobe = false;
         self.paddle = [None; 4];
         self.stick_kept = self.game_port.keep_stick;
-        self.btn = [self.game_port.buttons[0], self.game_port.buttons[1], false];
+        self.btn = self.game_port.buttons;
         self.disk.reset();
         self.irq = false;
         self.nmi = false;
@@ -1670,8 +1668,7 @@ impl AppleIIeCardFunction for PdsIIeCard {
         let mut s = self.cpu.bus.state.borrow_mut();
         s.game_port = port;
         s.stick_kept |= port.keep_stick;
-        s.btn[0] = port.buttons[0];
-        s.btn[1] = port.buttons[1];
+        s.btn = port.buttons;
     }
 }
 
@@ -2045,6 +2042,7 @@ impl PdsIIeCard {
                 s.ram.fill(0);
             }
             s.soft_reset();
+            s.kbd = 0;
             s.host.ctrl = 0;
             s.host.ctrl2 = 0x00;
             s.host.ctrl3 = 0;
@@ -2850,6 +2848,45 @@ mod tests {
         assert_eq!(card.cpu.regs.c as u8, 0x00);
     }
 
+    /// Which accesses to `$C000`–`$C0FF` trap, and what the others read with
+    /// the key `$41` (measured on a real card).
+    #[test]
+    fn io_page_as_on_a_real_card() {
+        let mut s = BusState {
+            kbd: 0x41,
+            host: HostRegs {
+                ctrl2: 0x88,
+                ..HostRegs::default()
+            },
+            ..BusState::default()
+        };
+        for (ctrl3, game_port) in [(0x00, false), (0x01, false), (0x02, true), (0xFC, false)] {
+            s.host.ctrl3 = ctrl3;
+            for addr in 0xC000..=0xC0FF_u16 {
+                let code = |write| s.trap_kind(addr, write).map(|k| k.code(write, 0, 0));
+                let (read, write) = match addr {
+                    0xC000..=0xC001 | 0xC00C..=0xC00F => (None, Some(0x20)),
+                    0xC040..=0xC05F | 0xC070..=0xC07F => (Some(0x21), Some(0x20)),
+                    0xC060..=0xC067 if game_port => (Some(0x21), Some(0x20)),
+                    0xC0E8 => (Some(0x28), Some(0x28)),
+                    0xC0E9 => (Some(0x38), Some(0x38)),
+                    0xC090..=0xC0DF | 0xC0F0..=0xC0FF => (Some(0x09), Some(0x08)),
+                    _ => (None, None),
+                };
+                assert_eq!((code(false), code(true)), (read, write), "{addr:04X}");
+            }
+        }
+        for addr in (0xC000..=0xC08F).filter(|&addr| addr != 0xC02B) {
+            let high = matches!(addr, 0xC011 | 0xC060 | 0xC063..=0xC067);
+            s.sw = SoftSwitches::default();
+            assert_eq!(
+                s.io_read(addr),
+                if high { 0xC1 } else { 0x41 },
+                "{addr:04X}"
+            );
+        }
+    }
+
     /// A button read acked without an answer reads the game port's
     /// button, not the last `$19` answer.
     #[test]
@@ -3112,7 +3149,7 @@ mod tests {
         run_program(&mut card, 0x1000);
         let cycles = card.cpu.cycles;
         run(&mut card, 12);
-        assert_eq!(card.trap_addr(), 0x0070);
+        assert_eq!(card.trap_addr(), 0xC0F0);
         // PHA, and the LDA up to its last cycle
         assert_eq!(card.cpu.cycles - cycles, 3 + 4);
         card.host_write(0x19, 1, 0x5A).unwrap();
@@ -3881,8 +3918,8 @@ mod tests {
         card.host_write(0x0C, 1, 0x00).unwrap();
 
         // Step 9: the self-test clears $21 (= 0) before the slot test,
-        // then slot I/O — STA/LDA $C0A0 trap $08/$09 with the
-        // compacted address $0020; the read's answer via $19.
+        // then slot I/O — STA/LDA $C0A0 trap $08/$09; the read's
+        // answer via $19.
         card.host_write(0x21, 1, 0x00).unwrap();
         load_program(
             &mut card,
@@ -3894,7 +3931,7 @@ mod tests {
         card.cpu.reset_pc(0x2000);
         wait_trap(&mut card);
         assert_eq!(card.trap_code(), 0x08);
-        assert_eq!(card.trap_addr(), 0x0020);
+        assert_eq!(card.trap_addr(), 0xC0A0);
         card.host_write(0x0C, 1, 0x00).unwrap();
         wait_trap(&mut card);
         assert_eq!(card.trap_code(), 0x09);
@@ -3920,16 +3957,16 @@ mod tests {
         wait_trap(&mut card); // LDA $C000 → key | strobe
         assert_eq!(card.host_read(0x0C, 1).unwrap(), 0xA0);
         card.host_write(0x0C, 1, 0x00).unwrap();
-        wait_trap(&mut card); // LDA $C010 → AKD, strobe cleared
-        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x80);
+        wait_trap(&mut card); // LDA $C010 → AKD | key, strobe cleared
+        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0xA0);
         assert_eq!(card.host_read(0x09, 1).unwrap() & 0x80, 0x00);
         card.host_write(0x0C, 1, 0x00).unwrap();
         card.host_write(0x0D, 1, 0x00).unwrap();
         wait_trap(&mut card); // LDA $C000 → key, strobe gone
         assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x20);
         card.host_write(0x0C, 1, 0x00).unwrap();
-        wait_trap(&mut card); // LDA $C010 → 0
-        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x00);
+        wait_trap(&mut card); // LDA $C010 → key
+        assert_eq!(card.host_read(0x0C, 1).unwrap(), 0x20);
         card.host_write(0x0C, 1, 0x00).unwrap();
 
         // Step 11: VBL — $C019 reflects $0D bit 6.
