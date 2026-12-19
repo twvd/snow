@@ -6,7 +6,7 @@
 //! file, for the formats Snow can write.
 
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -47,10 +47,14 @@ pub enum FloppyDataRef<'a> {
 }
 
 impl<'a> FloppyDataRef<'a> {
-    /// The data as sectors: bits are decoded. Fails if a sector can't be read.
+    /// The data as sectors: bits are decoded. Fails if a sector can't be read, as on a
+    /// copy-protected disk, which only a MOOF image holds.
     fn to_sectors(self) -> Result<Cow<'a, FloppySectorData>> {
         Ok(match self {
-            Self::Bits(bits) => Cow::Owned(bits.decode()?),
+            Self::Bits(bits) => Cow::Owned(
+                bits.decode()
+                    .context("Only a MOOF image can hold this disk")?,
+            ),
             Self::Sectors(sectors) => Cow::Borrowed(sectors),
         })
     }
@@ -120,8 +124,8 @@ impl ImageFile for MoofFile {
 /// disk name of the header, and sets its type bytes from the disk (see `Dc42Header::new()`).
 pub struct Dc42File {
     path: PathBuf,
-    /// The header of the file
-    header: Dc42Header,
+    /// The header of the file, None for a new file
+    header: Option<Dc42Header>,
 }
 
 impl ImageFile for Dc42File {
@@ -139,9 +143,9 @@ impl ImageFile for Dc42File {
 
     fn save(&mut self, data: FloppyDataRef) -> Result<()> {
         let sectors = data.to_sectors()?;
-        let header = Dc42Header::new(&sectors, Some(&self.header));
+        let header = Dc42Header::new(&sectors, self.header.as_ref());
         write_atomically(&self.path, |f| Diskcopy42::write(&sectors, &header, f))?;
-        self.header = header;
+        self.header = Some(header);
         Ok(())
     }
 }
@@ -255,6 +259,7 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
         }
         ImageType::DC42 => {
             let (sectors, header) = Diskcopy42::parse(&bytes, filename)?;
+            let header = Some(header);
             (
                 FloppyData::Sectors(sectors),
                 Box::new(Dc42File { path, header }),
@@ -275,6 +280,72 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
     })
 }
 
+/// Whether Snow can save the format of the image file `path`: its extension names such a format,
+/// or it has no extension and is a MOOF file, as [`create()`] makes one
+pub fn can_save_format(path: &Path) -> bool {
+    if let Some(ext) = path.extension() {
+        return crate::loaders::extension_has_saver(ext);
+    }
+    let mut signature = [0; 8];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .is_ok_and(|()| signature == *b"MOOF\xFF\n\r\n")
+}
+
+/// The formats Snow saves a disk to a new file in, with the extension a user picks each by
+pub const SAVE_FORMATS: [(ImageType, &str); 4] = [
+    (ImageType::MOOF, "moof"),
+    (ImageType::DC42, "dc42"),
+    (ImageType::Raw, "img"),
+    (ImageType::TwoImg, "2mg"),
+];
+
+/// Makes the object of a new image file `path`, of the format its extension names: one of
+/// [`SAVE_FORMATS`], by any extension of the format, or MOOF with no extension. Nothing is
+/// written until it saves.
+///
+/// Raw and DiskCopy 4.2 both claim .dsk: it names a raw image, as Mini vMac's and Apple II .dsk
+/// images are.
+pub fn create(path: &Path) -> Result<Box<dyn ImageFile>> {
+    let Some(ext) = path.extension() else {
+        return create_as(path, ImageType::MOOF);
+    };
+    let Some(format) = [
+        ImageType::MOOF,
+        ImageType::Raw,
+        ImageType::DC42,
+        ImageType::TwoImg,
+    ]
+    .into_iter()
+    .find(|format| {
+        format
+            .extensions()
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    }) else {
+        bail!("A floppy image is saved as .moof, .dc42, .img or .2mg");
+    };
+    create_as(path, format)
+}
+
+/// Makes the object of a new image file `path`, of the format `format`: one of [`SAVE_FORMATS`]
+fn create_as(path: &Path, format: ImageType) -> Result<Box<dyn ImageFile>> {
+    let path = path.to_path_buf();
+    Ok(match format {
+        ImageType::MOOF => Box::new(MoofFile {
+            path,
+            savable: true,
+        }),
+        ImageType::DC42 => Box::new(Dc42File { path, header: None }),
+        ImageType::Raw => Box::new(RawFile { path }),
+        _ => Box::new(TwoImgFile {
+            path,
+            header: TwoImg::make_header(),
+            trailer: vec![],
+        }),
+    })
+}
+
 /// Loads the image file `path` of a disk of blocks: a 2IMG or DiskCopy 4.2 image, or else a
 /// raw one
 ///
@@ -291,6 +362,7 @@ pub fn load_block_image(path: &Path) -> Result<(FloppySectorData, Box<dyn ImageF
         (sectors, Box::new(file))
     } else if Diskcopy42::detect(&bytes) {
         let (sectors, header) = Diskcopy42::parse(&bytes, filename)?;
+        let header = Some(header);
         (sectors, Box::new(Dc42File { path, header }))
     } else {
         (
@@ -583,6 +655,57 @@ mod tests {
 
         std::fs::write(&path, vec![0; 1000]).unwrap();
         assert!(load_525(&path).is_err());
+    }
+
+    #[test]
+    fn the_extension_picks_the_format_of_a_new_file() {
+        let dir = TestDir::new("create");
+        let (sectors, bits) = numbered(FloppyType::Mac800K);
+        for (name, format) in [
+            ("disk.moof", ImageType::MOOF),
+            ("disk.DC42", ImageType::DC42),
+            ("disk.dsk", ImageType::Raw),
+            ("disk.img", ImageType::Raw),
+            ("disk.po", ImageType::Raw),
+            ("disk.2mg", ImageType::TwoImg),
+        ] {
+            let path = dir.0.join(name);
+            let mut file = create(&path).unwrap();
+            assert_eq!(file.format(), format);
+            assert!(!path.exists());
+            file.save(FloppyDataRef::Bits(&bits)).unwrap();
+            let (data, file) = load(&path).unwrap();
+            assert_eq!(file.format(), format);
+            let saved = match data {
+                FloppyData::Sectors(saved) => saved.data,
+                FloppyData::Bits(bits) => bits.decode().unwrap().data,
+            };
+            assert_eq!(saved, sectors.data, "{name}");
+        }
+        assert!(create(&dir.0.join("disk.woz")).is_err());
+        assert_eq!(
+            create(&dir.0.join("disk")).unwrap().format(),
+            ImageType::MOOF
+        );
+    }
+
+    #[test]
+    fn a_moof_file_with_no_extension_is_a_format_snow_saves() {
+        let dir = TestDir::new("noextension");
+        let (_, bits) = numbered(FloppyType::Mac800K);
+        let path = dir.0.join("My Disk");
+        assert!(!can_save_format(&path));
+        create(&path)
+            .unwrap()
+            .save(FloppyDataRef::Bits(&bits))
+            .unwrap();
+        assert!(can_save_format(&path));
+
+        // Another file with no extension, and one too short for a signature
+        std::fs::write(&path, vec![0; 819200]).unwrap();
+        assert!(!can_save_format(&path));
+        std::fs::write(&path, b"MOOF").unwrap();
+        assert!(!can_save_format(&path));
     }
 
     #[test]

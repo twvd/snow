@@ -42,7 +42,7 @@ impl TwoImg {
         if !Self::detect(data) {
             bail!("Not a 2IMG image");
         }
-        let offset = le32(data, 0x18) as usize;
+        let offset = le32(data, DATA_OFFSET) as usize;
         let len = le32(data, 0x1C) as usize;
         let Some(sectors) = data.get(offset..offset + len) else {
             bail!("2IMG data out of bounds");
@@ -57,6 +57,18 @@ impl TwoImg {
             header: &data[..offset],
             trailer: &data[offset + len..],
         })
+    }
+
+    /// The header of a new 2IMG file of a ProDOS order disk, with no data
+    pub fn make_header() -> Vec<u8> {
+        let mut header = vec![0; HEADER_LEN];
+        header[0..4].copy_from_slice(b"2IMG");
+        header[4..8].copy_from_slice(b"SNOW");
+        header[0x08..0x0A].copy_from_slice(&(HEADER_LEN as u16).to_le_bytes());
+        header[0x0A..0x0C].copy_from_slice(&1u16.to_le_bytes());
+        set_le32(&mut header, 0x0C, Self::FORMAT_PRODOS);
+        set_le32(&mut header, DATA_OFFSET, HEADER_LEN as u32);
+        header
     }
 
     /// Updates `header`, the start of a 2IMG file, for data of `len` bytes: the block count,
@@ -213,6 +225,20 @@ mod tests {
         let mut out = vec![];
         TwoImg::write(&sectors, &header, img.trailer, &mut out).unwrap();
         assert!(!TwoImg::parse(&out).unwrap().locked);
+    }
+
+    #[test]
+    fn a_new_image_is_a_prodos_order_one() {
+        let sectors = FloppySectorData::new(&vec![3; 819200], "").unwrap();
+        let mut header = TwoImg::make_header();
+        TwoImg::update_header(&mut header, sectors.data.len());
+        let mut out = vec![];
+        TwoImg::write(&sectors, &header, &[], &mut out).unwrap();
+        let img = TwoImg::parse(&out).unwrap();
+        assert_eq!(img.format, TwoImg::FORMAT_PRODOS);
+        assert!(!img.locked);
+        assert_eq!(img.data, &sectors.data[..]);
+        assert!(img.trailer.is_empty());
     }
 
     #[test]

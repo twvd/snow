@@ -8,16 +8,15 @@
 //! puts disks in drives, and saves their writes to their files. It keeps the disk last ejected
 //! from each drive.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, anyhow, bail};
 use log::*;
 use serde::{Deserialize, Serialize};
 use snow_floppy::files::{self, FloppyDataRef, ImageFile};
-use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
+use snow_floppy::loaders::{Autodetect, FloppyImageLoader};
 use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, FloppySectorData, FloppyType};
 
 use super::{FloppyFunction, FloppyInfo};
@@ -92,6 +91,11 @@ impl<D> FloppyDisk<D> {
         }
         self.last_write = None;
         true
+    }
+
+    /// The path of the image file of the disk, if it has one
+    pub fn image_path(&self) -> Option<PathBuf> {
+        self.image.as_ref().map(|image| image.path().to_path_buf())
     }
 
     /// Writeback can be turned on: the disk has an image file that Snow can save to
@@ -216,43 +220,101 @@ impl FloppyDiskMut<'_> {
         with_disk!(self, disk => disk.writeback_due(stopped, force))
     }
 
-    /// The disk as the bits of a 3.5" disk: a disk of sectors is encoded. A 5.25" disk has
-    /// none.
-    pub fn bits(&self) -> Result<Cow<'_, FloppyBitData>> {
-        Ok(match self {
-            Self::Bits(disk) => Cow::Borrowed(&disk.data),
-            Self::Sectors(disk) => Cow::Owned(disk.data.encode()?),
-            Self::Bits525(_) => bail!("A 5.25\" disk can't be saved as a 3.5\" disk"),
-        })
-    }
-
     /// The image file of the disk, if it has one
     pub fn image(&self) -> Option<&dyn ImageFile> {
         with_disk!(self, disk => disk.image.as_deref())
     }
 
+    /// The parts of the disk a save works on. A 5.25" disk is never saved.
+    fn borrow_save_parts(&mut self) -> Result<SaveParts<'_>> {
+        Ok(match self {
+            Self::Bits(disk) => SaveParts {
+                image: &mut disk.image,
+                data: FloppyDataRef::Bits(&disk.data),
+                dirty: &mut disk.dirty,
+            },
+            Self::Sectors(disk) => SaveParts {
+                image: &mut disk.image,
+                data: FloppyDataRef::Sectors(&disk.data),
+                dirty: &mut disk.dirty,
+            },
+            Self::Bits525(_) => bail!("Snow doesn't write 5.25\" images"),
+        })
+    }
+
     /// Saves the disk to its image file. Its writes are then saved.
     pub fn save_to_image(&mut self) -> Result<()> {
-        let (image, data, dirty) = match self {
-            Self::Bits(disk) => (
-                &mut disk.image,
-                FloppyDataRef::Bits(&disk.data),
-                &mut disk.dirty,
-            ),
-            Self::Sectors(disk) => (
-                &mut disk.image,
-                FloppyDataRef::Sectors(&disk.data),
-                &mut disk.dirty,
-            ),
-            Self::Bits525(_) => bail!("Snow doesn't write 5.25\" images"),
-        };
-        image
+        let parts = self.borrow_save_parts()?;
+        parts
+            .image
             .as_mut()
             .context("The disk has no image file")?
-            .save(data)?;
-        *dirty = false;
+            .save(parts.data)?;
+        *parts.dirty = false;
         Ok(())
     }
+
+    /// Saves the disk to a new image file `path`, of the format its extension names (see
+    /// `files::create()`), which becomes the image file of the disk: its writes are then saved,
+    /// and the later ones, and its writebacks, go to the new file. The file it had stays as it
+    /// was. A disk with no image file, such as a blank disk, takes the name of the file as its
+    /// title, which the file holds too.
+    ///
+    /// Saved to its own file, the disk is written back to it, which keeps the rest of the file,
+    /// such as the name and trailer of a DiskCopy 4.2 file.
+    pub fn save_as(&mut self, path: &Path) -> Result<()> {
+        if self.image().is_some_and(|image| image.path() == path) {
+            return self.save_to_image();
+        }
+        let mut file = files::create(path)?;
+        let title = self.title().to_owned();
+        let had_file = self.image().is_some();
+        if !had_file {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.set_title(&name);
+        }
+        let saved = self.borrow_save_parts().and_then(|parts| {
+            file.save(parts.data)?;
+            *parts.image = Some(file);
+            *parts.dirty = false;
+            Ok(())
+        });
+        // A disk that isn't saved keeps its title
+        if saved.is_err() && !had_file {
+            self.set_title(&title);
+        }
+        saved
+    }
+
+    /// Saves a copy of the disk to a new image file `path`, of the format its extension names
+    /// (see `files::create()`). The disk keeps its own file, and its writes.
+    pub fn save_copy(&mut self, path: &Path) -> Result<()> {
+        let mut file = files::create(path)?;
+        file.save(self.borrow_save_parts()?.data)
+    }
+
+    /// Names the disk `title`, and its data, which a saved image holds
+    fn set_title(&mut self, title: &str) {
+        match self {
+            Self::Bits(disk) => disk.data.set_title(title),
+            Self::Sectors(disk) => disk.data.title = title.to_owned(),
+            Self::Bits525(_) => {}
+        }
+        with_disk!(self, disk => disk.title = title.to_owned());
+    }
+}
+
+/// The parts of a disk a save works on, borrowed together
+struct SaveParts<'a> {
+    /// The image file of the disk, if it has one
+    image: &'a mut Option<Box<dyn ImageFile>>,
+    /// The floppy data of the disk
+    data: FloppyDataRef<'a>,
+    /// The disk has writes that aren't saved
+    dirty: &'a mut bool,
 }
 
 /// The form of floppy data a drive works on
@@ -406,10 +468,17 @@ impl FloppyManager {
         ))))
     }
 
-    /// Saves the disk in a drive to a new MOOF image file, `path`
-    pub fn save(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
-        let disk = drive.disk_mut().context("No disk in the drive")?;
-        Moof::save_file(&*disk.bits()?, &path.to_string_lossy())
+    /// Saves the disk in a drive to a new image file `path` (see `FloppyDiskMut::save_as()`)
+    pub fn save_as(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
+        let mut disk = drive.disk_mut().context("No disk in the drive")?;
+        disk.save_as(path)
+    }
+
+    /// Saves a copy of the disk in a drive to a new image file `path` (see
+    /// `FloppyDiskMut::save_copy()`)
+    pub fn save_copy(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
+        let mut disk = drive.disk_mut().context("No disk in the drive")?;
+        disk.save_copy(path)
     }
 
     /// Writes the disk in a drive back to its image file, if a writeback is due
@@ -474,13 +543,20 @@ impl FloppyManager {
         })
     }
 
-    /// Saves the disk last ejected from the drive in a slot to a new MOOF image file, `path`
+    /// Saves the disk last ejected from the drive in a slot to a new image file `path`. A disk
+    /// with no file becomes the disk of the new file (see `FloppyDiskMut::save_as()`). For a disk
+    /// with a file, the new file is a copy (see `FloppyDiskMut::save_copy()`).
     pub fn save_last_ejected(&mut self, bus: &str, slot: &str, path: &Path) -> Result<()> {
         let disk = self
             .last_ejected
             .get_mut(&(bus.to_owned(), slot.to_owned()))
             .context("No disk was ejected from this drive")?;
-        Moof::save_file(&*disk.as_mut().bits()?, &path.to_string_lossy())
+        let mut disk = disk.as_mut();
+        if disk.image().is_some() {
+            disk.save_copy(path)
+        } else {
+            disk.save_as(path)
+        }
     }
 
     fn write_back_disk(disk: &mut FloppyDiskMut) -> Result<()> {
