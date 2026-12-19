@@ -1126,7 +1126,13 @@ pub(super) mod tests {
 
         let file = TestFile::new("disk.dsk", &vec![0; TRACKS * 16 * 256]);
         manager
-            .load(&info, &mut drive, &file.0, FloppyAccessMode::NoWriteback)
+            .load(
+                &info,
+                &mut drive,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
             .unwrap();
         let status = drive.status();
         assert!(!status.ejected);
@@ -1156,7 +1162,13 @@ pub(super) mod tests {
         let mut manager = FloppyManager::default();
         let mut drive = Drive5::new();
         let file = TestFile::new("short.dsk", &[0; 1000]);
-        let e = manager.load(&info, &mut drive, &file.0, FloppyAccessMode::NoWriteback);
+        let e = manager.load(
+            &info,
+            &mut drive,
+            &file.0,
+            FloppyAccessMode::NoWriteback,
+            &[],
+        );
         let e = format!("{:#}", e.unwrap_err());
         assert!(e.starts_with("Cannot load image"), "{e}");
         assert!(e.ends_with("not a 143 360-byte 16-sector DSK image"), "{e}");
@@ -1164,7 +1176,7 @@ pub(super) mod tests {
         let none = std::path::Path::new("/nowhere/none.dsk");
         assert!(
             manager
-                .load(&info, &mut drive, none, FloppyAccessMode::NoWriteback)
+                .load(&info, &mut drive, none, FloppyAccessMode::NoWriteback, &[])
                 .is_err()
         );
         assert!(drive.status().ejected);

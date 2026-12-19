@@ -1057,9 +1057,110 @@ mod tests {
                 &mut drv,
                 path,
                 FloppyAccessMode::from_read_only(write_protected),
+                &[],
             )
             .unwrap();
         (manager, drv)
+    }
+
+    /// The image file of the disk of a drive, as a file in use for the floppy manager
+    fn in_use(drv: &mut FloppyDrive) -> Vec<PathBuf> {
+        vec![
+            drv.disk_mut()
+                .unwrap()
+                .image()
+                .unwrap()
+                .path()
+                .to_path_buf(),
+        ]
+    }
+
+    #[test]
+    fn an_image_is_in_one_drive_only() {
+        let dir = TestDir::new("twice");
+        let path = dir.moof();
+        let mut manager = FloppyManager::default();
+        let mut one = drive(0, DriveType::GCR800K);
+        let mut two = drive(1, DriveType::GCR800K);
+        for one_wp in [false, true] {
+            manager
+                .load(
+                    &MAC_FLOPPY,
+                    &mut one,
+                    &path,
+                    FloppyAccessMode::from_read_only(one_wp),
+                    &[],
+                )
+                .unwrap();
+            for two_wp in [false, true] {
+                let e = manager.load(
+                    &MAC_FLOPPY,
+                    &mut two,
+                    &path,
+                    FloppyAccessMode::from_read_only(two_wp),
+                    &in_use(&mut one),
+                );
+                let e = e.unwrap_err().to_string();
+                assert_eq!(e, "This image is already in a drive");
+                assert!(two.status().ejected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_disk_isnt_saved_as_the_file_of_another_drive() {
+        let dir = TestDir::new("saveinuse");
+        let path = dir.moof();
+        let (mut manager, mut one) = loaded(&path, false);
+        let mut two = drive(1, DriveType::GCR800K);
+        manager
+            .insert_blank(&MAC_FLOPPY, &mut two, FloppyType::Mac800K)
+            .unwrap();
+        let e = manager.save_as(&mut two, &path, &in_use(&mut one));
+        assert_eq!(
+            e.unwrap_err().to_string(),
+            "This image is already in a drive"
+        );
+        assert_eq!(two.status().image, None);
+    }
+
+    #[test]
+    fn a_disk_back_in_another_drive_isnt_reinserted() {
+        let dir = TestDir::new("backagain");
+        let path = dir.moof();
+        let mut manager = FloppyManager::default();
+        let mut one = drive(0, DriveType::GCR800K);
+        let mut two = drive(1, DriveType::GCR800K);
+        manager
+            .load(
+                &MAC_FLOPPY,
+                &mut one,
+                &path,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+        one.eject();
+        manager
+            .take_ejected("SWIM", "1", &mut one)
+            .unwrap()
+            .1
+            .unwrap();
+        manager
+            .load(
+                &MAC_FLOPPY,
+                &mut two,
+                &path,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
+            .unwrap();
+
+        let e = manager.reinsert("SWIM", "1", &mut one, &in_use(&mut two));
+        assert!(e.is_err());
+        assert!(one.status().ejected);
+        // The disk is still the drive's last ejected disk
+        assert!(manager.has_last_ejected("SWIM", "1"));
     }
 
     #[test]
@@ -1085,7 +1186,13 @@ mod tests {
         let mut drv = drive(0, DriveType::GCR800K);
         let path = dir.0.join("none.moof");
         let e = manager
-            .load(&MAC_FLOPPY, &mut drv, &path, FloppyAccessMode::NoWriteback)
+            .load(
+                &MAC_FLOPPY,
+                &mut drv,
+                &path,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
             .unwrap_err();
         assert!(e.to_string().starts_with("Cannot load image"));
         assert!(drv.status().ejected);
@@ -1098,13 +1205,25 @@ mod tests {
         let (mut manager, mut drv) = loaded(&path, false);
         // A refused load leaves the disk in the drive as it was, writeback included
         let none = dir.0.join("none.moof");
-        let e = manager.load(&MAC_FLOPPY, &mut drv, &none, FloppyAccessMode::Writeback);
+        let e = manager.load(
+            &MAC_FLOPPY,
+            &mut drv,
+            &none,
+            FloppyAccessMode::Writeback,
+            &[],
+        );
         assert!(e.is_err());
         assert_eq!(drv.status().title, "disk");
         assert!(!drv.status().writeback_enabled);
 
         manager
-            .load(&MAC_FLOPPY, &mut drv, &path, FloppyAccessMode::Writeback)
+            .load(
+                &MAC_FLOPPY,
+                &mut drv,
+                &path,
+                FloppyAccessMode::Writeback,
+                &[],
+            )
             .unwrap();
         assert!(drv.status().writeback_enabled);
     }
@@ -1158,7 +1277,13 @@ mod tests {
         let mut manager = FloppyManager::default();
         let mut drv = drive(0, DriveType::GCR800K);
         let e = manager
-            .load(&MAC_FLOPPY, &mut drv, &path, FloppyAccessMode::Writeback)
+            .load(
+                &MAC_FLOPPY,
+                &mut drv,
+                &path,
+                FloppyAccessMode::Writeback,
+                &[],
+            )
             .unwrap_err();
         assert!(e.to_string().starts_with("Writeback unavailable"));
         assert!(!drv.status().ejected);
@@ -1286,7 +1411,7 @@ mod tests {
         let bit = flip_bit(&mut drv);
 
         let path = dir.0.join("saved.moof");
-        manager.save_as(&mut drv, &path).unwrap();
+        manager.save_as(&mut drv, &path, &[]).unwrap();
         assert_eq!(file_bit(&path), bit);
     }
 
@@ -1302,14 +1427,14 @@ mod tests {
 
         for name in ["saved.dc42", "saved.img", "saved.2mg"] {
             let path = dir.0.join(name);
-            manager.save_as(&mut drv, &path).unwrap();
+            manager.save_as(&mut drv, &path, &[]).unwrap();
             let (saved, _) = snow_floppy::files::load(&path).unwrap();
             let snow_floppy::files::FloppyData::Sectors(saved) = saved else {
                 panic!("Not sectors");
             };
             assert_eq!(saved.data, data, "{name}");
         }
-        let e = manager.save_as(&mut drv, &dir.0.join("saved.woz"));
+        let e = manager.save_as(&mut drv, &dir.0.join("saved.woz"), &[]);
         assert!(e.unwrap_err().to_string().contains(".moof, .dc42"));
     }
 
@@ -1330,7 +1455,7 @@ mod tests {
 
         // Saved as, the disk tracks its new file, and keeps its title
         let moved = dir.0.join("moved.moof");
-        manager.save_as(&mut drv, &moved).unwrap();
+        manager.save_as(&mut drv, &moved, &[]).unwrap();
         assert_eq!(file_bit(&moved), bit);
         assert_eq!(file_bit(&path), !bit);
         let status = drv.status();
@@ -1349,7 +1474,7 @@ mod tests {
         let data = vec![0; 819200];
         let sectors = snow_floppy::FloppySectorData::new(&data, "Disk").unwrap();
         drv.disk_insert(FloppyDisk::bits(sectors.encode().unwrap(), None, false));
-        manager.save_as(&mut drv, &path).unwrap();
+        manager.save_as(&mut drv, &path, &[]).unwrap();
         let name = b"Syst\x8Fme";
         let mut file = std::fs::read(&path).unwrap();
         file[..64].fill(0);
@@ -1358,7 +1483,7 @@ mod tests {
         std::fs::write(&path, &file).unwrap();
 
         let (mut manager, mut drv) = loaded(&path, false);
-        manager.save_as(&mut drv, &path).unwrap();
+        manager.save_as(&mut drv, &path, &[]).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), file);
         assert_eq!(drv.status().image.as_deref(), Some(path.as_path()));
     }
@@ -1373,7 +1498,7 @@ mod tests {
 
         // An unformatted disk has no sectors to save
         let e = manager
-            .save_as(&mut drv, &dir.0.join("blank.img"))
+            .save_as(&mut drv, &dir.0.join("blank.img"), &[])
             .unwrap_err();
         assert!(format!("{e:#}").starts_with("Only a MOOF image"), "{e:#}");
         assert!(!dir.0.join("blank.img").exists());
@@ -1382,7 +1507,7 @@ mod tests {
 
         // It takes the name of its file, in the file too
         let path = dir.0.join("blank.moof");
-        manager.save_as(&mut drv, &path).unwrap();
+        manager.save_as(&mut drv, &path, &[]).unwrap();
         let status = drv.status();
         assert!(!status.dirty);
         assert!(status.writeback_supported);
@@ -1527,7 +1652,7 @@ mod tests {
         drv.disk_insert(blank("blank", false));
         let bit = flip_bit(&mut drv);
         assert!(!manager.has_last_ejected("SWIM", "1"));
-        assert!(manager.reinsert("SWIM", "1", &mut drv).is_err());
+        assert!(manager.reinsert("SWIM", "1", &mut drv, &[]).is_err());
 
         drv.eject();
         manager
@@ -1542,7 +1667,7 @@ mod tests {
         assert_eq!(file_bit(&path), bit);
 
         // The disk itself comes back, once, as the disk of the file it was saved to
-        manager.reinsert("SWIM", "1", &mut drv).unwrap();
+        manager.reinsert("SWIM", "1", &mut drv, &[]).unwrap();
         assert_eq!(drv.status().title, "saved.moof");
         assert!(!drv.status().dirty);
         assert!(drv.status().writeback_supported);

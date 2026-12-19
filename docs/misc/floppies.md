@@ -58,6 +58,11 @@ for the requests of the frontend that concern a floppy drive. It:
   one only if the sizes in its header fit the image. For a 5.25" drive, it loads a 5.25" image
   with `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
   without writeback, or with writeback. A refused load leaves the drive as it was;
+- **refuses an image file in two drives**. Each drive would load its own copy of the file: the
+  writes to one copy would be lost when the other is written back, and the other drive wouldn't
+  see them. Two disks are of one file when their image files have the same path, links
+  followed. The emulator lists the image files of the disks in the other drives for each load,
+  re-insert and "Save as...": a disk isn't saved as the file of a disk in another drive;
 - **writes back** a disk, after each batch of instructions, and while the machine is paused, when
   its writeback is on, it has writes, and one of these comes first: its drive's motor stops
   (`FloppyFunction::take_activity()`), or a second passes after its last write, or after its

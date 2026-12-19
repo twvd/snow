@@ -45,6 +45,10 @@ and select 'Load image' to browse to the image you want to load.
 
 In the image browser you can view the metadata for the selected image on the right
 side. To mount an image as write-protected, check the 'Mount write-protected' box.
+
+An image can be in only one drive at a time: otherwise, what one drive writes,
+the other wouldn't see. For the same reason, 'Save as...' refuses the image of
+the floppy in another drive.
 For writable mounts, see [Automatic writeback](#automatic-writeback) below for
 how and when changes are written to the disk image.
 

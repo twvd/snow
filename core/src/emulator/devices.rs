@@ -350,8 +350,9 @@ impl Emulator {
         path: &Path,
         mode: FloppyAccessMode,
     ) -> Result<()> {
+        let in_use = self.list_floppies_in_use(bus, slot);
         self.with_floppy(bus, slot, |floppies, info, drive| {
-            floppies.load(info, drive, path, mode)
+            floppies.load(info, drive, path, mode, &in_use)
         })?
     }
 
@@ -391,6 +392,27 @@ impl Emulator {
             .map(|(info, drive)| f(&mut floppies, &info, drive));
         self.floppies = floppies;
         result
+    }
+
+    /// Lists the image files of the disks in the floppy drives, but for the drive in a slot
+    pub(super) fn list_floppies_in_use(&mut self, bus: &str, slot: &str) -> Vec<PathBuf> {
+        let buses = self.buses.clone();
+        let mut in_use = vec![];
+        for (other_bus, other_slot) in floppy_slots(&buses) {
+            if other_bus.id == bus && other_slot.id == slot {
+                continue;
+            }
+            let Ok((_, drive)) = self.get_floppy_with_info(&other_bus.id, &other_slot.id) else {
+                continue;
+            };
+            let Some(disk) = drive.disk_mut() else {
+                continue;
+            };
+            if let Some(image) = disk.image() {
+                in_use.push(image.path().to_path_buf());
+            }
+        }
+        in_use
     }
 
     /// The floppy drive in a slot, and what its model can do

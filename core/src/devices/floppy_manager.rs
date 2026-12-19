@@ -98,6 +98,13 @@ impl<D> FloppyDisk<D> {
         self.image.as_ref().map(|image| image.path().to_path_buf())
     }
 
+    /// The image file of the disk is the file `path`, links followed
+    pub fn uses_image(&self, path: &Path) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|image| follow_links(image.path()) == follow_links(path))
+    }
+
     /// Writeback can be turned on: the disk has an image file that Snow can save to
     pub fn can_write_back(&self) -> bool {
         self.image.as_ref().is_some_and(|image| image.can_save())
@@ -158,6 +165,11 @@ pub enum AnyFloppyDisk {
 impl AnyFloppyDisk {
     pub fn title(&self) -> &str {
         with_disk!(self, disk => &disk.title)
+    }
+
+    /// The image file of the disk, if it has one
+    pub fn image(&self) -> Option<&dyn ImageFile> {
+        with_disk!(self, disk => disk.image.as_deref())
     }
 
     /// The disk, to look at or change what goes with it
@@ -225,6 +237,11 @@ impl FloppyDiskMut<'_> {
         with_disk!(self, disk => disk.image.as_deref())
     }
 
+    /// The image file of the disk is the file `path`, links followed
+    pub fn uses_image(&self, path: &Path) -> bool {
+        with_disk!(self, disk => disk.uses_image(path))
+    }
+
     /// The parts of the disk a save works on. A 5.25" disk is never saved.
     fn borrow_save_parts(&mut self) -> Result<SaveParts<'_>> {
         Ok(match self {
@@ -263,7 +280,7 @@ impl FloppyDiskMut<'_> {
     /// Saved to its own file, the disk is written back to it, which keeps the rest of the file,
     /// such as the name and trailer of a DiskCopy 4.2 file.
     pub fn save_as(&mut self, path: &Path) -> Result<()> {
-        if self.image().is_some_and(|image| image.path() == path) {
+        if self.uses_image(path) {
             return self.save_to_image();
         }
         let mut file = files::create(path)?;
@@ -370,15 +387,17 @@ pub struct FloppyManager {
 }
 
 impl FloppyManager {
-    /// Puts the disk of the image file `path` in a drive, with the access `mode`. A refused
-    /// load leaves the drive as it was. A disk whose image can't be written back goes in
-    /// without writeback, with an error that says so.
+    /// Puts the disk of the image file `path` in a drive, with the access `mode`. `in_use` lists
+    /// the image files of the disks in the other drives: a disk of one of them is refused (see
+    /// `check_in_use()`). A refused load leaves the drive as it was. A disk whose image can't be
+    /// written back goes in without writeback, with an error that says so.
     pub fn load(
         &mut self,
         info: &FloppyInfo,
         drive: &mut dyn FloppyFunction,
         path: &Path,
         mode: FloppyAccessMode,
+        in_use: &[PathBuf],
     ) -> Result<()> {
         let write_protected = mode == FloppyAccessMode::WriteProtected;
         let writeback = mode == FloppyAccessMode::Writeback;
@@ -412,10 +431,24 @@ impl FloppyManager {
                 AnyFloppyDisk::Bits525(Box::new(FloppyDisk::new(data, Some(image), title, true)))
             }
         };
+        Self::check_in_use(path, in_use)?;
         // A refused writeback is reported once the disk is in
         let writeback = disk.as_mut().set_writeback(writeback);
         self.insert(drive, disk)?;
         writeback
+    }
+
+    /// Refuses the image file `path` if a disk in a drive uses it: `in_use` lists their files. If
+    /// it were loaded in another drive, each drive would have its own copy of the disk: the writes
+    /// to one would be lost when the other is written back, and the other wouldn't see them. If
+    /// another disk were saved to it, the disk in the drive would overwrite the save with its
+    /// writes.
+    fn check_in_use(path: &Path, in_use: &[PathBuf]) -> Result<()> {
+        let path = follow_links(path);
+        if in_use.iter().any(|other| follow_links(other) == path) {
+            bail!("This image is already in a drive");
+        }
+        Ok(())
     }
 
     /// Puts a disk in a drive. A disk already there is ejected first.
@@ -473,8 +506,16 @@ impl FloppyManager {
         ))))
     }
 
-    /// Saves the disk in a drive to a new image file `path` (see `FloppyDiskMut::save_as()`)
-    pub fn save_as(&mut self, drive: &mut dyn FloppyFunction, path: &Path) -> Result<()> {
+    /// Saves the disk in a drive to a new image file `path` (see `FloppyDiskMut::save_as()`).
+    /// `in_use` lists the image files of the disks in the other drives: one of them is
+    /// refused, as two disks would then write to one file.
+    pub fn save_as(
+        &mut self,
+        drive: &mut dyn FloppyFunction,
+        path: &Path,
+        in_use: &[PathBuf],
+    ) -> Result<()> {
+        Self::check_in_use(path, in_use)?;
         let mut disk = drive.disk_mut().context("No disk in the drive")?;
         disk.save_as(path)
     }
@@ -530,18 +571,27 @@ impl FloppyManager {
             .contains_key(&(bus.to_owned(), slot.to_owned()))
     }
 
-    /// Puts the disk last ejected from the drive in a slot back in it
+    /// Puts the disk last ejected from the drive in a slot back in it. `in_use` lists the image
+    /// files of the disks in the other drives, as for `load()`.
     pub fn reinsert(
         &mut self,
         bus: &str,
         slot: &str,
         drive: &mut dyn FloppyFunction,
+        in_use: &[PathBuf],
     ) -> Result<()> {
         let key = (bus.to_owned(), slot.to_owned());
         let disk = self
             .last_ejected
             .remove(&key)
             .context("No disk was ejected from this drive")?;
+        let checked = disk
+            .image()
+            .map_or(Ok(()), |image| Self::check_in_use(image.path(), in_use));
+        if let Err(e) = checked {
+            self.last_ejected.insert(key, disk);
+            return Err(e);
+        }
         drive.insert(disk).map_err(|(disk, e)| {
             self.last_ejected.insert(key, disk);
             e
@@ -575,4 +625,10 @@ impl FloppyManager {
         info!("Floppy: writeback saved '{}'", name);
         Ok(())
     }
+}
+
+/// The path `path` names, with its links followed, to compare two paths of one file. A path
+/// that can't be followed stays as it is.
+fn follow_links(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
