@@ -1235,7 +1235,13 @@ mod tests {
 
         let file = TestFile::new("disk.po", &vec![0; 1600 * 512]);
         manager
-            .load(&info, &mut unidisk, &file.0, FloppyAccessMode::NoWriteback)
+            .load(
+                &info,
+                &mut unidisk,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
             .unwrap();
         assert!(!status(&unidisk).ejected);
         assert!(status(&unidisk).title.ends_with("disk.po"));
@@ -1247,6 +1253,7 @@ mod tests {
                 &mut unidisk,
                 &file.0,
                 FloppyAccessMode::WriteProtected,
+                &[],
             )
             .unwrap();
         assert!(unidisk.write_protected());
@@ -1255,11 +1262,23 @@ mod tests {
         assert!(status(&unidisk).ejected);
 
         let short = TestFile::new("short.po", &[0; 1000]);
-        let e = manager.load(&info, &mut unidisk, &short.0, FloppyAccessMode::NoWriteback);
+        let e = manager.load(
+            &info,
+            &mut unidisk,
+            &short.0,
+            FloppyAccessMode::NoWriteback,
+            &[],
+        );
         assert!(e.unwrap_err().to_string().starts_with("Cannot load image"));
         // A 1.44MB disk has sectors, but not the UniDisk's
         let big = TestFile::new("big.po", &vec![0; 2880 * 512]);
-        let e = manager.load(&info, &mut unidisk, &big.0, FloppyAccessMode::NoWriteback);
+        let e = manager.load(
+            &info,
+            &mut unidisk,
+            &big.0,
+            FloppyAccessMode::NoWriteback,
+            &[],
+        );
         let e = e.unwrap_err().to_string();
         assert!(e.starts_with("Cannot insert UniDisk 3.5 image"), "{e}");
         assert!(status(&unidisk).ejected);
@@ -1279,7 +1298,13 @@ mod tests {
         let mut unidisk = UniDisk::new();
         let file = TestFile::new("writeback.po", &vec![0; 1600 * 512]);
         manager
-            .load(&info, &mut unidisk, &file.0, FloppyAccessMode::NoWriteback)
+            .load(
+                &info,
+                &mut unidisk,
+                &file.0,
+                FloppyAccessMode::NoWriteback,
+                &[],
+            )
             .unwrap();
         assert!(status(&unidisk).writeback_supported);
         unidisk.disk_mut().unwrap().set_writeback(true).unwrap();

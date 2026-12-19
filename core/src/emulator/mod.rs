@@ -1595,8 +1595,9 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::ReinsertFloppy(bus, slot) => {
+                        let in_use = self.list_floppies_in_use(&bus, &slot);
                         let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.reinsert(&bus, &slot, drive)
+                            floppies.reinsert(&bus, &slot, drive, &in_use)
                         });
                         if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
@@ -1604,8 +1605,9 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::SaveFloppy(bus, slot, filename) => {
+                        let in_use = self.list_floppies_in_use(&bus, &slot);
                         let result = self.with_floppy(&bus, &slot, |floppies, _, drive| {
-                            floppies.save_as(drive, &filename)
+                            floppies.save_as(drive, &filename, &in_use)
                         });
                         self.report_floppy_save(result.and_then(|r| r), &filename);
                         self.status_update()?;
