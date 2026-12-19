@@ -837,15 +837,21 @@ impl Lc475Bus {
         Some(())
     }
 
-    /// One cycle of a card, at the address on the CPU's bus, which the 68040
-    /// always gives in the 32-bit map: without a card nothing answers, which
-    /// is a bus error, as the Slot Manager expects.
+    /// One cycle of a card, at the address on the CPU's bus: without a card
+    /// nothing answers, which is a bus error, as the Slot Manager expects.
     fn slot_port_read(&mut self, addr: Address, len: u32) -> Option<u32> {
-        self.pds.read(addr, len, true)
+        self.pds.read(addr, len, self.slot_map32())
     }
 
     fn slot_port_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
-        self.pds.write(addr, len, true, val)
+        self.pds.write(addr, len, self.slot_map32(), val)
+    }
+
+    /// The level of the slot's /FC3 line, which says the memory map to a
+    /// card. It is VIA 2 PB3 (Guide to the Macintosh Family Hardware), which
+    /// software sets: the 68040 puts 32-bit addresses on its bus in both maps.
+    fn slot_map32(&self) -> bool {
+        self.via2.pb().vfc3()
     }
 
     /// SLOTE_IRQ from a card (schematic: its own pin on PrimeTime)
@@ -1514,14 +1520,27 @@ mod tests {
         Lc475Bus::new(&machine, &[]).unwrap()
     }
 
+    /// VIA 2 PB3 drives /FC3, which selects what the Apple IIe Card shows:
+    /// its declaration ROM, or its registers where A23-A20 = $E. Measured on
+    /// a real LC 475.
     #[test]
-    fn iie_card_answers_in_the_slot() {
+    fn iie_card_follows_fc3() {
         let mut bus = bus();
         let card = Box::new(PdsIIeCard::new());
         bus.pds.attach("0", MadeDevice::Pds(card)).unwrap();
+        // All of port B is outputs, as the Mac ROM sets it
+        bus.io_write_byte(0x5000_2400, 0xFF);
+
+        bus.io_write_byte(0x5000_2000, 1 << 3);
         // The declaration ROM ends at the top of the slot, on the odd bytes
         assert_eq!(bus.slot_read(0xFEFF_FFFF, 1), Some(u32::from(DECL_ROM[0])));
         assert_eq!(bus.slot_read(0xFEFF_FFFE, 1), Some(0xFF));
+        assert_eq!(bus.slot_write(0xFEE0_0000, 2, 0), Some(()));
+
+        bus.io_write_byte(0x5000_2000, 0);
+        assert_eq!(bus.slot_read(0xFEE0_0001, 1), Some(0));
+        assert_eq!(bus.slot_read(0xFEE0_0014, 1), None);
+        assert_eq!(bus.slot_read(0xFEFF_FFFF, 1), None);
     }
 
     #[test]

@@ -97,14 +97,17 @@ does.
 
 | Mac model | Ranges the machine gives the slot | `map32` |
 | --- | --- | --- |
-| LC, LC II | The card's ranges of the table above, and `$FC 0000` to `$FF FFFF` in the 24-bit map | What `/FC3` says |
-| LC III, LC 475 | The card's ranges of the table above | Always: their chips decode 32-bit addresses only |
+| LC, LC II | The card's ranges of the table above | What `/FC3` says |
+| LC III, LC 475 | `$FE00 0000` to `$FEFF FFFF` and `$E000 0000` to `$EFFF FFFF`: their chips decode 32-bit addresses only | What `/FC3` says |
 | SE/30 | The standard and super slot spaces of `$9`, `$A` and `$B` | Always: the 68030 puts 32-bit physical addresses on its bus |
 
-The LC's range at `$FC 0000` is outside the convention: the Apple IIe Card answers there too, and
-its software uses it (its Startup INIT's base, `$50FC 0000` in the 32-bit map, lands there). The
-LC Developer Note lists `$F0 0000` to `$FF FFFF` as I/O space and doesn't mention it. A card that
-doesn't decode it returns None there.
+**Software sets `/FC3`**, on all of them: it is bit 3 of port B of VIA 2, or of the gate array's
+register that takes its place. The system software of the LC changes it when it switches memory
+maps. On the LC III and the LC 475 only the Apple IIe Card's software does, because the card shows
+its registers only while the line is low ([apple-iie-card.md](apple-iie-card.md#3-the-slot)).
+
+A cycle that a card doesn't answer is a bus error. In an empty slot, the LC, LC II and LC III read
+open bus, and the LC 475 gives a bus error.
 
 The SE/30's slot has three pseudo-slots, `$9`, `$A` and `$B`, each with its own interrupt line
 (Designing Cards and Drivers for the Macintosh Family, 3rd ed., ch. 15). Snow gives the card all

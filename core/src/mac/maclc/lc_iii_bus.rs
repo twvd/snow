@@ -445,25 +445,27 @@ impl LcIIIBus {
     }
 
     /// One cycle of the card in the processor-direct slot, at the address on
-    /// the CPU's bus: when nothing answers, the slot reads open bus and
-    /// ignores writes.
+    /// the CPU's bus. A cycle that the card doesn't answer is a bus error. An
+    /// empty slot reads open bus and ignores writes.
     fn pds_read(&mut self, addr: Address, len: u32) -> Option<u32> {
-        let open_bus = u32::MAX >> (32 - 8 * len);
-        Some(
-            self.pds
-                .read(addr, len, self.pds_map32())
-                .unwrap_or(open_bus),
-        )
+        if self.pds.card().is_none() {
+            return Some(u32::MAX >> (32 - 8 * len));
+        }
+        self.pds.read(addr, len, self.pds_map32())
     }
 
     fn pds_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
-        self.pds.write(addr, len, self.pds_map32(), val);
-        Some(())
+        if self.pds.card().is_none() {
+            return Some(());
+        }
+        self.pds.write(addr, len, self.pds_map32(), val)
     }
 
-    /// Whether a cycle of the slot uses the 32-bit memory map. The Sonora decodes 32-bit addresses only: the 24-bit map is made by the MMU.
+    /// The level of the slot's /FC3 line, which says the memory map to a
+    /// card. Software sets it: the Sonora decodes 32-bit addresses only, and
+    /// the MMU makes the 24-bit map.
     fn pds_map32(&self) -> bool {
-        true
+        self.pseudovia.b().fc3()
     }
 
     /// Width in bytes and wait states of the port answering a region.
@@ -1154,7 +1156,7 @@ impl Debuggable for LcIIIBus {
 mod tests {
     use super::*;
     use crate::devices::MadeDevice;
-    use crate::mac::maclc::pds_iie::PdsIIeCard;
+    use crate::mac::maclc::pds_iie::{DECL_ROM, PdsIIeCard};
 
     /// Seconds counted by the Egret, which is clocked like the VIA, while the
     /// bus runs for a second less `less` cycles
@@ -1182,12 +1184,11 @@ mod tests {
         assert_eq!(clock_seconds(None, 20), 0);
     }
 
-    /// The LC III's 24-bit MMU table maps the 24-bit $E0 0000 to
-    /// $FE00 0000 and $FC 0000 (the IIe app's $50FC 0000 base) to
-    /// $FEE0 0000: both reach the register block, and the declaration
-    /// ROM sits at the top of each 1 MB.
+    /// Bit 3 of data register B drives /FC3, which selects what the Apple
+    /// IIe Card shows: its declaration ROM everywhere in the slot, or its
+    /// registers where A23-A20 = $E. Measured on a real LC III.
     #[test]
-    fn iie_card_lciii_slot_aliases() {
+    fn iie_card_follows_fc3() {
         let rom = vec![0; 1024 * 1024];
         let machine = MachineConfig {
             mouse_mode: MouseMode::Disabled,
@@ -1196,26 +1197,43 @@ mod tests {
         let mut bus = LcIIIBus::new(&machine, &[]).unwrap();
         let card = Box::new(PdsIIeCard::new());
         bus.pds.attach("0", MadeDevice::Pds(card)).unwrap();
-        fn read(bus: &mut LcIIIBus, addr: Address) -> u32 {
+        fn read(bus: &mut LcIIIBus, addr: Address) -> Option<u32> {
             match bus.access(BusAccess::<Bus68020>::read(addr, 1, 0)).unwrap() {
-                BusResponse::Ack { data, .. } => data,
-                r => panic!("{addr:08X}: {r:?}"),
+                BusResponse::Ack { data, .. } => Some(data),
+                _ => None,
             }
         }
-
-        let _ = bus
-            .access(BusAccess::<Bus68020>::write(0xFE00_0018, 1, 0x41, 0))
-            .unwrap();
-        for base in [0xFE00_0000, 0xFEE0_0000, 0xEEE0_0000] {
-            assert_eq!(read(&mut bus, base + 0x18), 0xC1, "registers at {base:08X}");
+        fn write(bus: &mut LcIIIBus, addr: Address, val: u32) {
+            let _ = bus
+                .access(BusAccess::<Bus68020>::write(addr, 1, val, 0))
+                .unwrap();
         }
-        // The declaration ROM's last byte (byte lane 3), at the top of
-        // each 1 MB.
-        let top = read(&mut bus, 0xFEFF_FFFF);
-        assert_eq!(read(&mut bus, 0xFE0F_FFFF), top);
-        assert_eq!(read(&mut bus, 0xFEEF_FFFF), top);
-        // $50FC 0000 is not the PDS on the LC III.
-        assert_ne!(read(&mut bus, 0x50FC_0018), 0xC1);
+        const PORT_B: Address = 0x50F2_6000;
+
+        write(&mut bus, PORT_B, 0);
+        write(&mut bus, 0xFEE0_0019, 0x41);
+        for base in [0xFEE0_0000, 0xFEE0_0040, 0xFEEF_FF80, 0xE0E0_0000] {
+            assert_eq!(read(&mut bus, base + 0x19), Some(0x41), "{base:08X}");
+        }
+        for addr in [
+            0xFE00_0019,
+            0xFEF0_0019,
+            0xE000_0019,
+            0xFEE0_0014,
+            0xFEE0_003C,
+        ] {
+            assert_eq!(read(&mut bus, addr), None, "{addr:08X}");
+        }
+
+        write(&mut bus, PORT_B, 1 << 3);
+        let top = Some(u32::from(DECL_ROM[0]));
+        for addr in [0xFEFF_FFFF, 0xFE0F_FFFF, 0xFEE0_03FF, 0xE0E0_03FF] {
+            assert_eq!(read(&mut bus, addr), top, "{addr:08X}");
+        }
+        // Writes don't reach the registers
+        write(&mut bus, 0xFEE0_0019, 0x42);
+        write(&mut bus, PORT_B, 0);
+        assert_eq!(read(&mut bus, 0xFEE0_0019), Some(0x41));
     }
 
     /// A card in the slot reads and writes the RAM by itself at its tick

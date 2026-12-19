@@ -55,12 +55,12 @@
 //!
 //! # Host register block
 //!
-//! Sixteen-bit big-endian registers at offsets `$00`–`$20` at the bottom
-//! of every 1 MB of the card's PDS slot space (the card decodes A19-A0).
-//! The card is a **16-bit port**: the declaration ROM sits on the odd bytes (byte lanes 1+3),
-//! and the Slinky transfers once per bus cycle (a word moves main+aux
-//! at the same address, one increment; a byte moves one lane, one
-//! increment).
+//! Sixteen-bit big-endian registers at offsets `$00`–`$20`, repeated every
+//! `$40` bytes where A23-A20 = `$E`.  The card shows them while the slot's
+//! /FC3 line is low, and its declaration ROM while it is high.
+//! The card is a **16-bit port**, and the Slinky transfers once per bus
+//! cycle (a word moves main+aux at the same address, one increment; a byte
+//! moves one lane, one increment).
 //!
 //! | Offset | Read                        | Write                          |
 //! |--------|-----------------------------|--------------------------------|
@@ -236,8 +236,8 @@ pub const AUX2_ZP: usize = 0x3_FF00;
 /// drvrSW 1 — what the IIe Startup INIT searches for).
 /// Regenerated with `gen_decl_rom.py` in this directory.
 ///
-/// Logical byte N (0 = top, address `$FEFFFFFF`) sits at slot-window
-/// offset `0xFFFFF - 2N`, on byte lanes 1 and 3.
+/// Logical byte N (0 = top) sits at address `$FEFFFFFF` - 2N, on byte
+/// lanes 1 and 3.  The ROM repeats through the slot.
 pub const DECL_ROM: [u8; 512] = [
     0x5A, 0x00, 0xC7, 0x2B, 0x93, 0x5A, 0x01, 0x01, 0xFD, 0x3E, 0x1D, 0x9D, 0x00, 0x02, 0x00, 0x00,
     0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2064,88 +2064,29 @@ impl PdsIIeCard {
         self.cpu.bus.state.borrow().trap.map_or(0, |t| t.addr)
     }
 
-    /// The offset in the card's space of an address on the CPU's bus, if the card answers
-    /// there. In the 32-bit map the card answers in the standard and super slot spaces of slot
-    /// $E, `$FE00 0000`-`$FEFF FFFF` and `$E000 0000`-`$EFFF FFFF`. In the 24-bit map, and in
-    /// the 32-bit map with A31 clear, it answers at `$E0 0000`-`$EF FFFF` (Macintosh LC
-    /// Developer Note, "Addressing guidelines"), and in its window `$FC 0000`-`$FF FFFF` above
-    /// the video RAM, at offset 0: the IIe Startup INIT's `$50FC 0000` base lands there.
-    fn slot_offset(addr: u32, map32: bool) -> Option<u32> {
-        if map32 && addr & 0x8000_0000 != 0 {
-            return matches!(addr >> 24, 0xE0..=0xEF | 0xFE).then_some(addr & 0xFF_FFFF);
-        }
-        match addr & 0xFF_FFFF {
-            addr @ 0xE0_0000..=0xEF_FFFF => Some(addr - 0xE0_0000),
-            addr @ 0xFC_0000..=0xFF_FFFF => Some(addr - 0xFC_0000 + 0x10_0000),
-            _ => None,
-        }
+    /// The register at an address on the CPU's bus, if the card answers there
+    /// with /FC3 low.  A23-A20 = `$E` select the card, and it decodes only
+    /// A5-A2 and A0 of the rest: `$12` is `$10`, and both words of a long
+    /// access go to the same register (measured on a real card).
+    fn register(addr: u32) -> Option<u16> {
+        let reg = (addr & 0x3D) as u16;
+        let answers = addr & 0xF0_0000 == 0xE0_0000 && !matches!(reg, 0x14..=0x17 | 0x24..=0x3F);
+        answers.then_some(reg)
     }
 
-    /// What a `len`-byte read of the slot reads when nothing answers
-    fn open_bus(len: u32) -> u32 {
-        (0..len).fold(0, |v, _| v << 8 | 0xFF)
-    }
-
-    /// A read of the card, with the offset in the slot.  The card decodes
-    /// only A19-A0 [INF], so every 1 MB of its space holds the register
-    /// block at the bottom and the declaration ROM at the top
-    /// (`$FFC00`-`$FFFFF`, on the odd bytes = byte lanes 1 and 3).  The LC
-    /// III's 24-bit MMU table needs this: it maps the 24-bit `$E0 0000` to
-    /// `$FE00 0000`, and `$FC 0000` (the IIe app's `$50FC 0000` base) to
-    /// `$FEE0 0000`, and the app reaches the same registers through both.
-    /// Everything else reads open bus.
-    ///
-    /// The card is a 16-bit port: the register block gets one access per
-    /// bus cycle (the Slinky transfers once per cycle), and even bytes
-    /// of the declaration ROM area read open bus.
-    fn slot_read(&mut self, offset: u32, len: u32) -> u32 {
-        // The declaration ROM: an 8-bit ROM on the odd bytes of the
-        // 16-bit port (byte lanes 1+3); even bytes read open bus.
-        if (0xF_FC00..=0xF_FFFF).contains(&(offset & 0xF_FFFF)) {
-            return (0..len).fold(0u32, |v, i| {
-                let off = offset.wrapping_add(i);
-                let b = if off & 1 != 0 {
-                    let n = ((0xF_FFFF - (off & 0xF_FFFF)) / 2) as usize;
-                    DECL_ROM.get(n).copied().unwrap_or(0xFF)
-                } else {
-                    0xFF
-                };
-                iie_debug!("IIe Card read {:06X} -> {:02X}", off, b);
-                v << 8 | u32::from(b)
-            });
-        }
-
-        // The register block, at the bottom of every 1 MB.
-        if offset & 0xF_FFFF < 0x1_0000 {
-            let v = self
-                .host_read((offset & 0xFFFF) as u16, len)
-                .unwrap_or_else(|| Self::open_bus(len));
-            #[cfg(feature = "iie-debug")]
-            for i in 0..len {
-                let off = offset.wrapping_add(i);
-                let b = ((v >> (8 * (len - 1 - i))) & 0xFF) as u8;
-                log::debug!("IIe Card read {:06X} -> {:02X}", off, b);
-            }
-            return v;
-        }
-        iie_debug!("IIe Card read {:06X} -> open bus", offset);
-        Self::open_bus(len)
-    }
-
-    /// A write to the card's register block (see [`Self::slot_read`] for
-    /// the address windows).  Bytes outside the block are ignored.
-    fn slot_write(&mut self, offset: u32, len: u32, val: u32) {
-        if offset & 0xF_FFFF < 0x1_0000 {
-            self.host_write((offset & 0xFFFF) as u16, len, val);
-            #[cfg(feature = "iie-debug")]
-            for i in 0..len {
-                let off = offset.wrapping_add(i);
-                let b = (val >> (8 * (len - 1 - i))) as u8;
-                log::debug!("IIe Card write {:06X} <- {:02X}", off, b);
-            }
-        } else {
-            iie_debug!("IIe Card write {:06X} ignored", offset);
-        }
+    /// Reads the declaration ROM, which the card shows at every address of
+    /// the slot with /FC3 high.  It is on the odd bytes; the even bytes read
+    /// open bus.
+    fn decl_rom_read(addr: u32, len: u32) -> u32 {
+        (addr..addr + len).fold(0, |v, a| {
+            let below_top = !a as usize % (2 * DECL_ROM.len());
+            let b = if a & 1 != 0 {
+                DECL_ROM[below_top / 2]
+            } else {
+                0xFF
+            };
+            v << 8 | u32::from(b)
+        })
     }
 
     /// Loads firmware into a bank through the host path, at the load
@@ -2201,17 +2142,25 @@ impl PdsIIeCard {
 
 #[typetag::serde]
 impl PdsSlot for PdsIIeCard {
-    /// The card answers every cycle in the slot: what it doesn't decode
-    /// reads open bus.
+    /// /FC3 selects what the card shows: the declaration ROM when it is high,
+    /// the registers when it is low (measured on a real card).
     fn read(&mut self, addr: u32, size: u32, map32: bool) -> Option<u32> {
-        let offset = Self::slot_offset(addr, map32)?;
-        Some(self.slot_read(offset, size))
+        let v = if map32 {
+            Self::decl_rom_read(addr, size)
+        } else {
+            self.host_read(Self::register(addr)?, size)?
+        };
+        iie_debug!("IIe Card read {:08X}.{} -> {:X}", addr, size, v);
+        Some(v)
     }
 
+    /// The declaration ROM ignores writes.
     fn write(&mut self, addr: u32, size: u32, map32: bool, val: u32) -> Option<()> {
-        let offset = Self::slot_offset(addr, map32)?;
-        self.slot_write(offset, size, val);
-        Some(())
+        if map32 {
+            return Some(());
+        }
+        iie_debug!("IIe Card write {:08X}.{} <- {:X}", addr, size, val);
+        self.host_write(Self::register(addr)?, size, val)
     }
 
     /// The card's interrupt to the Mac isn't modelled.

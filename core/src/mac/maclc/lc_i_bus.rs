@@ -438,20 +438,20 @@ impl LcIBus {
     }
 
     /// One cycle of the card in the processor-direct slot, at the address on
-    /// the CPU's bus: when nothing answers, the slot reads open bus and
-    /// ignores writes.
+    /// the CPU's bus. A cycle that the card doesn't answer is a bus error. An
+    /// empty slot reads open bus and ignores writes.
     fn pds_read(&mut self, addr: Address, len: u32) -> Option<u32> {
-        let open_bus = u32::MAX >> (32 - 8 * len);
-        Some(
-            self.pds
-                .read(addr, len, self.pds_map32())
-                .unwrap_or(open_bus),
-        )
+        if self.pds.card().is_none() {
+            return Some(u32::MAX >> (32 - 8 * len));
+        }
+        self.pds.read(addr, len, self.pds_map32())
     }
 
     fn pds_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
-        self.pds.write(addr, len, self.pds_map32(), val);
-        Some(())
+        if self.pds.card().is_none() {
+            return Some(());
+        }
+        self.pds.write(addr, len, self.pds_map32(), val)
     }
 
     /// Whether a cycle of the slot uses the 32-bit memory map. The card is told the memory map by /FC3.
@@ -1208,11 +1208,10 @@ mod tests {
         assert_eq!(clock_seconds(Some(32_000_000), 20), 0);
     }
 
-    /// The Apple IIe Card register block answers from its windows in
-    /// PDS slot $E space and the pseudo-slot I/O space, and bytes
-    /// outside it read open bus.
+    /// The Apple IIe Card shows its registers in the 24-bit map, and a cycle
+    /// that it doesn't answer is a bus error.
     #[test]
-    fn iie_card_register_block_in_slot_space() {
+    fn iie_card_registers_in_the_slot() {
         let rom = vec![0; 512 * 1024];
         let machine = MachineConfig {
             mouse_mode: MouseMode::Disabled,
@@ -1225,39 +1224,14 @@ mod tests {
         // The card is a 16-bit port
         let ack = |data| BusResponse::ack(2, data, IO_WAITS);
 
-        // Pseudo-slot I/O window ($50FC 0000 in the 32-bit map): the
-        // trap-code register reads 0 when not trapped.
-        let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xFC_0000, 1, 0))
-            .unwrap();
-        assert_eq!(resp, ack(0));
-
-        // Keyboard register through the same window: write $18 high
-        // byte, read it back (key | strobe).
-        let _ = bus
-            .access(BusAccess::<Bus68020>::write(0xFC_0018, 1, 0x41, 0))
-            .unwrap();
-        let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xFC_0018, 1, 0))
-            .unwrap();
-        assert_eq!(resp, ack(0xC1));
-
-        // The same register block at the bottom of the 24-bit slot
-        // window ($E0 0000).
-        let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xE0_0018, 1, 0))
-            .unwrap();
-        assert_eq!(resp, ack(0xC1));
-
-        // Outside the register block reads open bus.
-        let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xFC_0100, 1, 0))
-            .unwrap();
-        assert_eq!(resp, ack(0xFF));
-        let resp = bus
-            .access(BusAccess::<Bus68020>::read(0xE8_0018, 1, 0))
-            .unwrap();
-        assert_eq!(resp, ack(0xFF));
+        let mut read = |addr| bus.access(BusAccess::<Bus68020>::read(addr, 1, 0)).unwrap();
+        // The trap code, with no trap pending
+        assert_eq!(read(0xE0_0001), ack(0));
+        // The registers repeat every $40 bytes, whatever A31-A24 are
+        assert_eq!(read(0xE8_0041), ack(0));
+        assert_eq!(read(0xFEE0_0001), ack(0));
+        assert_eq!(read(0xE0_0014), BusResponse::BusError);
+        assert_eq!(read(0xFC_0001), BusResponse::BusError);
     }
 
     /// A card in the slot reads and writes the RAM by itself at its tick
