@@ -52,9 +52,10 @@ enum Dc42Format {
 struct Dc42Raw {
     #[bw(calc = name.len() as u8)]
     pub name_len: u8,
-    #[br(args { count: name_len as usize }, pad_size_to = 63, map = |s: Vec<u8>| String::from_utf8_lossy(&s).to_string())]
-    #[bw(map = |s: &String| s.as_bytes().to_vec(), pad_size_to = 63)]
-    pub name: String,
+    /// The bytes of the name, in the Mac's character set
+    #[br(args { count: name_len as usize }, pad_size_to = 63)]
+    #[bw(pad_size_to = 63)]
+    pub name: Vec<u8>,
     #[bw(calc = data.len() as u32)]
     pub data_size: u32,
     #[bw(calc = tags.len() as u32)]
@@ -122,9 +123,9 @@ impl Diskcopy42 {
         let mut cursor = Cursor::new(data);
         let raw = Dc42Raw::read(&mut cursor)?;
         let title = if raw.name.is_empty() {
-            filename.unwrap_or_default()
+            filename.unwrap_or_default().to_owned()
         } else {
-            &raw.name
+            String::from_utf8_lossy(&raw.name).into_owned()
         };
 
         let floppytype = raw.get_type()?;
@@ -139,7 +140,7 @@ impl Diskcopy42 {
             floppy_type: floppytype,
             data: raw.data,
             tags: raw.tags,
-            title: title.to_owned(),
+            title,
             write_protected: false,
         })
     }
