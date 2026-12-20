@@ -38,6 +38,11 @@ impl TwoImg {
         data.len() >= 64 && data[0..4] == *b"2IMG"
     }
 
+    /// Whether `header`, the start of a 2IMG file, locks its disk: it is then write-protected
+    pub fn locked(header: &[u8]) -> bool {
+        Self::detect(header) && le32(header, FLAGS) & FLAG_LOCKED != 0
+    }
+
     pub fn parse(data: &[u8]) -> Result<TwoImgData<'_>> {
         if !Self::detect(data) {
             bail!("Not a 2IMG image");
@@ -52,7 +57,7 @@ impl TwoImg {
         }
         Ok(TwoImgData {
             format: le32(data, 0x0C),
-            locked: le32(data, FLAGS) & FLAG_LOCKED != 0,
+            locked: Self::locked(data),
             data: sectors,
             header: &data[..offset],
             trailer: &data[offset + len..],

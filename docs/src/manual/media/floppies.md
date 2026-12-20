@@ -190,8 +190,11 @@ An image given on the command line is loaded without prompts, with writeback
 only if 'Writeback' is set to 'Always enable'.
 
 A floppy loaded write-protected has no writeback: Snow doesn't ask, and the
-image file stays as it is. Snow also refuses writeback for a floppy that its
-image makes write-protected, such as a locked 2IMG.
+image file stays as it is. Nor does Snow offer writeback for an image file it
+isn't allowed to write to, or one that makes its floppy write-protected, such as
+a locked 2IMG or a MOOF marked write-protected: the 'Writeback' checkbox is
+greyed, and Snow doesn't ask. Snow never replaces an image file it isn't allowed
+to write to: a save or a writeback to it fails with an error.
 
 ### Backups
 

@@ -154,6 +154,15 @@ pub struct Moof {}
 impl Moof {
     const CHECKSUM: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
 
+    /// Whether `header`, the start of a MOOF file, says its disk is write-protected. The INFO
+    /// chunk is always the first, at byte 12, and its Write Protected byte is at byte 22 (MOOF
+    /// reference, "INFO Chunk").
+    pub fn write_protected(header: &[u8]) -> bool {
+        header.starts_with(b"MOOF\xFF\n\r\n")
+            && header.get(12..16) == Some(b"INFO".as_slice())
+            && header.get(22) == Some(&1)
+    }
+
     fn parse_meta(meta: &str) -> HashMap<&str, &str> {
         let mut result = HashMap::new();
 

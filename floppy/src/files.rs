@@ -241,6 +241,32 @@ impl ImageFile for ReadOnlyFile {
     }
 }
 
+/// Whether the disk of the image file `path` can be written back to it.
+///
+/// Snow writes its format, the file system lets Snow write to the file, and the file doesn't
+/// write-protect its disk (see [`write_protects()`]).
+pub fn can_write_back(path: &Path) -> bool {
+    can_save_format(path) && may_write(path) && !write_protects(path)
+}
+
+/// The file system lets Snow write to the file `path`. The file is opened for writing and
+/// closed at once: it doesn't change.
+fn may_write(path: &Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+/// Whether the header of the image file `path` makes its disk write-protected: the Write
+/// Protected byte of a MOOF file, or the locked flag of a 2IMG file. A DiskCopy 4.2 or raw file
+/// has no such flag.
+pub fn write_protects(path: &Path) -> bool {
+    let mut header = [0; 64];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    if read.is_err() {
+        return false;
+    }
+    Moof::write_protected(&header) || TwoImg::locked(&header)
+}
+
 /// Loads the image file `path`: its floppy data, in the form the image stores it, and the
 /// object that stands for the file
 pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
@@ -419,6 +445,10 @@ where
     // rename() replaces a symbolic link, not the file it points to: rename over the file itself.
     // A new file has no path to resolve yet.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // rename() would replace a file Snow may not write to: refuse it, as a write to it would be
+    if path.exists() && !may_write(&path) {
+        bail!("'{}' is read-only", path.display());
+    }
     let permissions = std::fs::metadata(&path).map(|m| m.permissions()).ok();
 
     let parent = path
@@ -687,6 +717,65 @@ mod tests {
             create(&dir.0.join("disk")).unwrap().format(),
             ImageType::MOOF
         );
+    }
+
+    #[test]
+    fn writeback_needs_a_writable_file_that_doesnt_write_protect_its_disk() {
+        let dir = TestDir::new("canwrite");
+        let moof = dir.0.join("disk.moof");
+        Moof::save_file(
+            &FloppyBitData::new(FloppyType::Mac800K, "Disk"),
+            &moof.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(can_write_back(&moof));
+        // The same with no extension
+        let no_extension = dir.0.join("disk");
+        std::fs::copy(&moof, &no_extension).unwrap();
+        assert!(can_write_back(&no_extension));
+        // A file of a format Snow doesn't write
+        let woz = dir.0.join("disk.woz");
+        std::fs::copy(&moof, &woz).unwrap();
+        assert!(!can_write_back(&woz));
+        // The Write Protected byte of the INFO chunk
+        let mut bytes = std::fs::read(&moof).unwrap();
+        bytes[22] = 1;
+        let locked = dir.0.join("locked.moof");
+        std::fs::write(&locked, &bytes).unwrap();
+        assert!(write_protects(&locked));
+        assert!(!can_write_back(&locked));
+        // A locked 2IMG
+        let mut image = TwoImg::make_header();
+        image.extend(vec![0; 819200]);
+        image[0x10..0x14].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        let twoimg = dir.0.join("locked.2mg");
+        std::fs::write(&twoimg, &image).unwrap();
+        assert!(write_protects(&twoimg));
+        assert!(!can_write_back(&twoimg));
+        // A file the file system doesn't let Snow write to
+        let mut permissions = std::fs::metadata(&moof).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&moof, permissions).unwrap();
+        assert!(!can_write_back(&moof));
+    }
+
+    #[test]
+    fn a_save_doesnt_replace_a_file_snow_may_not_write() {
+        let dir = TestDir::new("readonly");
+        let path = dir.0.join("disk.moof");
+        let mut bits = FloppyBitData::new(FloppyType::Mac800K, "Disk");
+        Moof::save_file(&bits, &path.to_string_lossy()).unwrap();
+        let (_, mut file) = load(&path).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let bit = !bits.get_track_bit(0, 4, 0);
+        bits.set_track_bit(0, 4, 0, bit);
+        let e = file.save(FloppyDataRef::Bits(&bits)).unwrap_err();
+        assert!(e.to_string().ends_with("is read-only"));
+        let (data, _) = load(&path).unwrap();
+        assert_eq!(data.into_bits().unwrap().get_track_bit(0, 4, 0), !bit);
     }
 
     #[test]

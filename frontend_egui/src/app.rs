@@ -293,6 +293,9 @@ pub struct SnowGui {
     floppy_dialog_wp: bool,
     /// The picker's writeback checkbox: the picked image is loaded with writeback on
     floppy_dialog_wb: bool,
+    /// Whether the image last selected in the picker can be loaded with writeback, by its path:
+    /// the picker asks at each frame, and the answer reads the file
+    floppy_dialog_wb_possible: Option<(PathBuf, bool)>,
     create_disk_dialog: DiskImageDialog,
     #[cfg(feature = "ethernet_nat")]
     nat_dialog: crate::dialogs::nat::NatDialog,
@@ -546,6 +549,7 @@ impl SnowGui {
             floppy_wp_default: false,
             floppy_dialog_wp: false,
             floppy_dialog_wb: false,
+            floppy_dialog_wb_possible: None,
             workspace_dialog: SnowFileDialog::new()
                 .add_filter("Snow workspace", &["snoww"])
                 .add_save_extension("Snow workspace", "snoww")
@@ -2987,7 +2991,7 @@ impl SnowGui {
 
     /// The writeback checkbox of a floppy image picker, beside write-protect: the image is
     /// loaded with writeback on, and Snow asks nothing more. Greyed and off when `possible` is
-    /// false: the image is write-protected, or of a format Snow can't write back.
+    /// false: the image is loaded write-protected, or Snow can't write it back.
     fn draw_floppy_wb_checkbox(ui: &mut egui::Ui, wb: &mut bool, possible: bool) {
         // Greyed, the box is off: the image goes in without writeback
         if !possible {
@@ -3005,6 +3009,7 @@ impl SnowGui {
         // A drive that never writes always mounts write-protected
         self.floppy_dialog_wp = self.floppy_wp_default || !info.writable;
         self.floppy_dialog_wb = false;
+        self.floppy_dialog_wb_possible = None;
         let native = self.settings.native_file_dialogs;
         self.floppy_dialog(info.images).pick_file(native);
     }
@@ -3152,7 +3157,7 @@ impl SnowGui {
         if wp || self.settings.convert_to_moof_mode == PromptChoice::Never {
             return false;
         }
-        if Self::floppy_writeback_possible(path) {
+        if snow_floppy::files::can_save_format(path) {
             // Format has a saver, no conversion needed.
             return false;
         }
@@ -3273,9 +3278,23 @@ impl SnowGui {
         self.ask_or_apply_floppy_load(params);
     }
 
-    /// The image file `path` can be loaded with writeback: Snow writes its format back
+    /// The image file `path` can be loaded with writeback: Snow writes its format back, may
+    /// write to the file, and the file doesn't write-protect its disk
     fn floppy_writeback_possible(path: &Path) -> bool {
-        snow_floppy::files::can_save_format(path)
+        snow_floppy::files::can_write_back(path)
+    }
+
+    /// `floppy_writeback_possible()` for the image selected in the file picker, read again only
+    /// when another image is selected. `cache` holds the last answer, with its path.
+    fn floppy_writeback_possible_cached(cache: &mut Option<(PathBuf, bool)>, path: &Path) -> bool {
+        if let Some((cached, possible)) = cache
+            && cached == path
+        {
+            return *possible;
+        }
+        let possible = Self::floppy_writeback_possible(path);
+        *cache = Some((path.to_path_buf(), possible));
+        possible
     }
 
     /// Decides what a floppy load can, before anything is asked: the rules of write protection
@@ -3291,8 +3310,9 @@ impl SnowGui {
         writeback: WritebackRequest,
         kept: KeptDisk,
     ) -> LoadFloppyParams {
-        // No writeback for a write-protected disk, or a format Snow can't write back. A drive
-        // that never writes loads its disks write-protected.
+        // No writeback for a write-protected disk, a format Snow can't write back, a file Snow
+        // may not write to, or one that write-protects its disk. A drive that never writes loads
+        // its disks write-protected.
         let writeback = if wp || !Self::floppy_writeback_possible(path) {
             Some(false)
         } else {
@@ -4949,11 +4969,16 @@ impl eframe::App for SnowGui {
                                 if matches!(self.floppy_dialog_target, FloppyDialogTarget::Load(..)) {
                                     ui.separator();
                                     Self::floppy_wp_checkbox(ui, &mut self.floppy_dialog_wp, img.get_write_protect());
+                                    // The disk of the image tells what its header doesn't, such as
+                                    // flux tracks, which Snow can't write
                                     let possible = !self.floppy_dialog_wp
                                         && !img.get_write_protect()
-                                        && last
-                                            .as_ref()
-                                            .is_some_and(|d| Self::floppy_writeback_possible(d.as_path()));
+                                        && last.as_ref().is_some_and(|d| {
+                                            Self::floppy_writeback_possible_cached(
+                                                &mut self.floppy_dialog_wb_possible,
+                                                d.as_path(),
+                                            )
+                                        });
                                     Self::draw_floppy_wb_checkbox(ui, &mut self.floppy_dialog_wb, possible);
                                 }
                             }
@@ -4965,7 +4990,12 @@ impl eframe::App for SnowGui {
                             let possible = !self.floppy_dialog_wp
                                 && dia
                                     .selected_entry()
-                                    .is_some_and(|d| Self::floppy_writeback_possible(d.as_path()));
+                                    .is_some_and(|d| {
+                                        Self::floppy_writeback_possible_cached(
+                                            &mut self.floppy_dialog_wb_possible,
+                                            d.as_path(),
+                                        )
+                                    });
                             Self::draw_floppy_wb_checkbox(ui, &mut self.floppy_dialog_wb, possible);
                         }
                     }
