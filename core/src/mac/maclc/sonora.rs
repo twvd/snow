@@ -20,6 +20,10 @@ pub(super) const IO_BASE: Address = 0x50F0_0000;
 /// Bits of the address which select a register of the Sonora
 pub(super) const PSEUDOVIA_MASK: Address = 0x1F;
 
+/// Bits of data register B of the Sonora's VIA 2 which never change, and their
+/// values (measured on a real LC III)
+pub(super) const PSEUDOVIA_B_FIXED: (u8, u8) = (0xF7, 0x37);
+
 /// Wait states of a RAM read bus cycle
 pub(super) const RAM_READ_WAITS: Ticks = 3;
 /// Wait states of a RAM write bus cycle

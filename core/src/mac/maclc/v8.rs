@@ -17,6 +17,10 @@ pub(super) const IO_BASE: Address = 0xF0_0000;
 /// Bits of the address which select a register of the V8
 pub(super) const PSEUDOVIA_MASK: Address = 0x13;
 
+/// Bits of data register B of the V8's VIA 2 which never change, and their
+/// values
+pub(super) const PSEUDOVIA_B_FIXED: (u8, u8) = (0x47, 0x47);
+
 /// The V8 starts its RAM cycles, and those of its own registers and of the
 /// ASC, on a slot of this many clocks. A power of two.
 pub(super) const CYCLE_SLOT: Ticks = 4;

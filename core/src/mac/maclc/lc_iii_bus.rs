@@ -248,7 +248,11 @@ impl LcIIIBus {
             scc: Scc::new(RTXC_FREQUENCY),
             swim,
             scsi: ScsiController::new(),
-            pseudovia: PseudoVia::new(video.sense(), sonora::PSEUDOVIA_MASK),
+            pseudovia: PseudoVia::new(
+                video.sense(),
+                sonora::PSEUDOVIA_MASK,
+                sonora::PSEUDOVIA_B_FIXED,
+            ),
             video,
             sound: V8Sound::new(V8Variant::Sonora),
             sound_clock: 0,
