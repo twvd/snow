@@ -48,6 +48,7 @@ Apple never published how the card works inside. Each fact is marked with its so
 | **[UD]** | Eric Smith's annotated disassembly of the UniDisk 3.5's firmware |
 | **[DEV]**, **[BMOW]** | SmartPort devices of others: FujiNet and SmartportSD; Big Mess o' Wires |
 | **[BOARD]** | A photo of the card: the names printed on its chips and on the board |
+| **[IWM]** | Apple's specification of the IWM, rev. 19 |
 | **[MAME]**, **[WOZ]**, **[WP]** | The MAME emulator; the WOZ disk image reference; Wikipedia |
 
 The addresses and links are in [Sources](#sources). Hexadecimal numbers start with `$`. Bit 0 is the
@@ -845,8 +846,7 @@ The other mode bits: bit 0 = latch mode, bit 1 = asynchronous mode (0 is synchro
 motor-off delay. [MAME]
 
 **Motor off.** The drive stays enabled for about a second after `$C0E8`, unless mode bit 2 is set.
-[HW] The delay is 2^23 clocks, 1.17 s. [MAME] It goes on while the 65C02 is stopped in a trap. [HW]
-Some programs go on reading the disk during that time.
+[HW] The delay is 2^23 clocks, 1.17 s. [MAME] Some programs go on reading the disk during that time.
 
 **Reading.** The IWM shifts the bits from the disk into a register, first bit first. All disk bytes
 start with a 1, so a byte is complete when that 1 reaches bit 7.
@@ -860,7 +860,21 @@ start with a 1, so a byte is complete when that 1 reaches bit 7.
 **Writing,** in asynchronous mode: the program writes a byte to the data register, and the IWM takes
 it when it has written the 8 bits of the one before. If there is no new byte by then, this is an
 *underrun*: handshake bit 6 goes to 0, and the IWM stops writing. The IWM does the same with no
-drive connected. [MAME][SW]
+drive connected. [IWM][HW]
+
+The access that sets Q7 and Q6 starts the write mode. The IWM takes the first byte 14 of its clocks
+later, or 7 if mode bit 3 is set, and then one every 8 bits. [IWM] In the standard mode: [HW]
+
+- With `STA $C0EF`, the store starts the write mode and also brings the byte. Without a second byte,
+  the underrun shows 34 cycles after the store, sometimes 35.
+- `STA $C08F,X` with X = `$60` reads `$C0EF` one cycle before the store. The read starts the write
+  mode, and the byte still comes in time.
+- With `BIT $C0EF` and then `STA $C0EF`, 4 cycles later, the byte is too late. This is no underrun:
+  the IWM takes the byte 8 bits later, 34 cycles after the `BIT`. What it sends before that isn't
+  known. In Snow it sends nothing.
+
+**During a trap** the IWM goes on: the motor-off delay runs, and bytes are written. After a trap of
+60 µs the handshake showed an underrun. [HW]
 
 **The sense line** depends on the device. For a 5.25" drive it is 1 if the disk is write-protected,
 and also while phase 1 is on. [MAME] For a SmartPort device it is the /ACK signal, see below.
@@ -1106,13 +1120,12 @@ card that uses it. Apple's advice is to remove the extension. [TIL 11362]
 - What `$C02B` bits 7-4 are for, `$0D` bit 5, and `$21` bit 0. No effect was found.
 - The exact end of the part of the alternate firmware that shows during an NMI.
 - Whether the paddle timers go on while the 65C02 is stopped in a trap. In Snow they don't.
-- Whether the IWM also goes on moving bits while the 65C02 is stopped in a trap, as its motor-off
-  delay does. In Snow it does.
 - Why the 65C02 didn't stop any more in one test of single steps. After a reset during a recorded
   store and a start with `$20` = `$80`, the reset sequence came as it should. Then `$01` showed the
   first cycle of the program twice, and no other stop. In other tests the single steps went on as
   described in [7.2](#72-stopping-and-stepping).
-- How soon after the switch to write mode the IWM needs the first byte of an asynchronous write.
+- How late the first byte of an asynchronous write may come: 1 cycle after the start of the write
+  mode is in time, 4 cycles are too late.
 - Host calls `$05` and `$07`.
 - How the mouse in slot 4 reaches the Mac.
 - The register access times on Macs other than the LC III.
@@ -1125,6 +1138,7 @@ card that uses it. Apple's advice is to remove the extension. [TIL 11362]
 ## Sources
 
 - [DN] Apple, *Macintosh LC*, *Macintosh LC II* and *Macintosh LC III Developer Notes*.
+- [IWM] Apple, *IWM Specification*, rev. 19, 1982.
 - [TIL] Apple Tech Info Library 6571, *Apple IIe Card: Hardware Specifications*, 1993, and the
   *Apple IIe Card* data sheet, 1991.
 - [TIL 11362] Apple Tech Info Library 11362, *Apple IIe Card: A/ROSE Causing Error Running IIe
