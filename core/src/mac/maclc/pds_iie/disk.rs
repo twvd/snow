@@ -615,6 +615,10 @@ struct Iwm {
     write_cells: u8,
     /// The byte the write shifter is sending.
     write_shift: Option<u8>,
+    /// The write mode has just started, and no byte was loaded yet. If there
+    /// is none at the first load, that isn't an underrun (measured on a real
+    /// card).
+    write_first: bool,
 }
 
 impl Default for Iwm {
@@ -632,6 +636,7 @@ impl Default for Iwm {
             write_pending: None,
             write_cells: 0,
             write_shift: None,
+            write_first: false,
         }
     }
 }
@@ -647,6 +652,13 @@ impl Iwm {
         } else {
             clocks
         }
+    }
+
+    /// The clocks from the start of the write mode to the load of the first
+    /// byte: 7 of the IWM's CLK, which is half the clock unless mode bit 3 is
+    /// set (IWM Specification, rev. 19).
+    fn write_start_clocks(&self) -> Ticks {
+        if self.mode & 0x08 != 0 { 7 } else { 14 }
     }
 
     /// One bit cell: `bit` is the read data line.  Returns the byte
@@ -670,7 +682,8 @@ impl Iwm {
         // Every byte time the byte it was sending is out, and it
         // takes the pending write byte and raises the ready flag;
         // with no new byte (the latched mode) it flags the underrun
-        // instead, like MAME's `SW_WINDOW_LOAD`.  The non-latched
+        // instead, like MAME's `SW_WINDOW_LOAD`, but not at the first
+        // load of the write mode.  The non-latched
         // mode underruns straight away, also like MAME (`data_w`
         // never clears bit 7 there).
         let mut sent = None;
@@ -679,12 +692,13 @@ impl Iwm {
             if self.write_cells >= 8 {
                 self.write_cells = 0;
                 sent = self.write_shift.take();
-                if self.mode & 0x01 != 0 && self.write_pending.is_some() {
+                if self.mode & 0x01 != 0 && (self.write_pending.is_some() || self.write_first) {
                     self.write_shift = self.write_pending.take();
                     self.handshake |= 0x80;
                 } else {
                     self.handshake &= !0x40;
                 }
+                self.write_first = false;
             }
         }
         sent
@@ -725,6 +739,7 @@ impl Iwm {
                 // The first byte loads at the end of the first cell, then
                 // one byte per byte time.
                 self.write_cells = 7;
+                self.write_first = true;
                 self.write_shift = None;
             }
         } else if self.rw != Rw::Idle {
@@ -1027,8 +1042,9 @@ impl DiskII {
         let writing = self.iwm.rw == Rw::Write;
         self.iwm.access(addr, write, val, motor);
         if !writing && self.iwm.rw == Rw::Write {
-            // The write clock starts with the write mode (MAME)
-            self.acc = 0;
+            // The write clock starts with the write mode
+            let first_load = self.iwm.bit_clocks() - self.iwm.write_start_clocks();
+            self.acc = first_load * BIT_CLOCK_FRACTION;
         }
     }
 
@@ -1289,6 +1305,36 @@ pub(super) mod tests {
             disk.iwm_access(0xC0EC, false, 0, true);
             assert_eq!(disk.iwm_read(true) & 0xC0, 0xC0, "phase {phase}");
         }
+    }
+
+    /// With `STA $C0EF` alone the byte is out 34 cycles later. After a
+    /// `BIT $C0EF` the byte comes too late for the first load, so it goes out
+    /// at the second one, and the first is no underrun (measured on a real
+    /// card).
+    #[test]
+    fn the_first_load_of_a_write_is_no_underrun() {
+        let mut disk = DiskII::new(0, false);
+        disk.iwm_access(0xC0ED, false, 0, false);
+        disk.iwm_access(0xC0EF, true, 0x07, false);
+        let mut handshake = |early_write_mode: bool, cycles: Ticks| {
+            disk.iwm_access(0xC0EC, false, 0, true);
+            disk.iwm_access(0xC0EE, false, 0, true);
+            disk.iwm_access(0xC0ED, false, 0, true);
+            if early_write_mode {
+                disk.iwm_access(0xC0EF, false, 0, true);
+                disk.tick(4 * 7, true);
+            }
+            disk.iwm_access(0xC0EF, true, 0xFF, true);
+            disk.tick(cycles * 7, true);
+            disk.iwm_access(0xC0EC, false, 0, true);
+            disk.iwm_read(true) & 0xC0
+        };
+        assert_eq!(handshake(false, 4), 0xC0);
+        assert_eq!(handshake(false, 33), 0xC0);
+        assert_eq!(handshake(false, 34), 0x80);
+        assert_eq!(handshake(true, 29), 0x40);
+        assert_eq!(handshake(true, 30), 0xC0);
+        assert_eq!(handshake(true, 53), 0xC0);
     }
 
     /// The bits of a byte written with no drive, for each clock mode

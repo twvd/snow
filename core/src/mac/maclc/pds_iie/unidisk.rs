@@ -1191,7 +1191,7 @@ mod tests {
             .unwrap();
         assert_eq!(back, block);
 
-        assert_eq!((iie.cycles, iie.sum), (69126, 12_992_628_861_886_005_136));
+        assert_eq!((iie.cycles, iie.sum), (69110, 11_347_002_872_137_527_467));
     }
 
     #[test]
