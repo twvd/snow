@@ -346,10 +346,10 @@ mod tests {
         assert_eq!(v8.read(REG_B), Some(0x47));
         v8.write(REG_B, 0xFF);
         assert!(v8.b().fc3());
+        assert_eq!(v8.read(REG_B), Some(0x4F));
         v8.write(REG_B, 0x00);
         assert!(!v8.b().fc3());
 
-        // Only /FC3 changes (measured on a real LC III)
         let mut sonora = PseudoVia::new(0b110, sonora::PSEUDOVIA_MASK, sonora::PSEUDOVIA_B_FIXED);
         for (val, read) in [(0x00, 0x37), (0xFF, 0x3F), (0xF7, 0x37)] {
             sonora.write(REG_B, val);

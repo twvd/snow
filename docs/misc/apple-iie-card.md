@@ -249,8 +249,8 @@ whether the Mac sees the declaration ROM or the host registers. It never sees bo
 high; bit clear, line low. This was measured on an LC II, an LC III and an LC 475. The bit is an
 ordinary output. Neither the CPU's addressing mode nor the address of an access changes it. [HW]
 
-On the LC III, the port's other bits don't change when the Mac writes them, or with headphones in the
-sound jack: it reads `$3F` with bit 3 set and `$37` with it clear. [HW]
+The whole port reads `$4F` with bit 3 set and `$47` with it clear on the LC II, and `$3F` and `$37`
+on the LC III. On the LC III, neither writes nor headphones in the sound jack change bits 4-7. [HW]
 
 Software has to clear the bit to reach the registers. The LC's system software does it when it
 switches the Mac to 24-bit addressing. On Macs with a 68030 or 68040 the system doesn't clear the
