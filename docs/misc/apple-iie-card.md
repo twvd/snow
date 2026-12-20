@@ -663,6 +663,18 @@ as if the key were down, and the firmware does a cold start.
 
 [HW]
 
+A trap costs the 65C02 no cycle of its own. It goes on with its next cycle as soon as its clock
+allows after the ack, half a cycle later on average. This was measured for `STA $C07D` and
+`LDA $C074`, where the trap is at the last cycle of the instruction. [HW] It is probably the same for
+a trap at another cycle. [INF]
+
+A read of `$01` right after an ack probably still shows the old trap sometimes, until the 65C02's
+next clock. In 11 of 48 runs of a test that acks 512 traps and polls `$01` at once after some of the
+acks, the Mac counted more traps than the program had. 10 of the 11 were at normal speed. [HW][INF]
+A test version of Snow that shows the old trap until the next clock makes the same kind of errors.
+In Snow itself the trap is gone at once. The self-test of IIe Startup reads `$01` twice when it waits
+for a trap, and doesn't use the first value. [SW]
+
 ### 8.4 One instruction, several traps
 
 The card traps bus cycles, not instructions. Some 65C02 instructions read or write the memory
@@ -830,7 +842,8 @@ The other mode bits: bit 0 = latch mode, bit 1 = asynchronous mode (0 is synchro
 motor-off delay. [MAME]
 
 **Motor off.** The drive stays enabled for about a second after `$C0E8`, unless mode bit 2 is set.
-[HW] The delay is 2^23 clocks, 1.17 s. [MAME] Some programs go on reading the disk during that time.
+[HW] The delay is 2^23 clocks, 1.17 s. [MAME] It goes on while the 65C02 is stopped in a trap. [HW]
+Some programs go on reading the disk during that time.
 
 **Reading.** The IWM shifts the bits from the disk into a register, first bit first. All disk bytes
 start with a 1, so a byte is complete when that 1 reaches bit 7.
@@ -1090,6 +1103,13 @@ card that uses it. Apple's advice is to remove the extension. [TIL 11362]
 - What `$C02B` bits 7-4 are for, `$0D` bit 5, and `$21` bit 0. No effect was found.
 - The exact end of the part of the alternate firmware that shows during an NMI.
 - Whether the paddle timers go on while the 65C02 is stopped in a trap. In Snow they don't.
+- Whether the IWM also goes on moving bits while the 65C02 is stopped in a trap, as its motor-off
+  delay does. In Snow it does.
+- Why the 65C02 didn't stop any more in one test of single steps. After a reset during a recorded
+  store and a start with `$20` = `$80`, the reset sequence came as it should. Then `$01` showed the
+  first cycle of the program twice, and no other stop. In other tests the single steps went on as
+  described in [7.2](#72-stopping-and-stepping).
+- How soon after the switch to write mode the IWM needs the first byte of an asynchronous write.
 - Host calls `$05` and `$07`.
 - How the mouse in slot 4 reaches the Mac.
 - The register access times on Macs other than the LC III.

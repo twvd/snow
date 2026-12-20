@@ -1139,11 +1139,6 @@ impl BusState {
         }
     }
 
-    /// What the host sees in `$01`, `$04` and `$0C`
-    fn shown_trap(&self) -> Option<Trap> {
-        self.recorded.or(self.trap)
-    }
-
     /// Whether display stores go on without a stop, because code that reads a
     /// disk counts cycles: the host has set `$20` bit 4, or the motor switch
     /// is on.
@@ -1680,11 +1675,11 @@ impl PdsIIeCard {
             // write that lands while the trap is latched shows up in
             // the next code read (the self-test relies on this: the
             // 68k sets $0D=3 right after the ack).
-            0x00 => s
+            0x00 => self
                 .shown_trap()
                 .map_or(0, |t| (t.code & 0x3F) | ((s.host.ctrl & 0x03) << 6))
                 as u16,
-            0x04 => s.shown_trap().map_or(0, |t| t.addr),
+            0x04 => self.shown_trap().map_or(0, |t| t.addr),
             // $08: the packed video-switch byte (high byte); $09 bit 7
             // = the keyboard strobe (low byte).
             0x08 => {
@@ -1698,7 +1693,7 @@ impl PdsIIeCard {
             // register.
             0x0C => {
                 if hi {
-                    (s.shown_trap().map_or(0, |t| t.data) as u16) << 8
+                    (self.shown_trap().map_or(0, |t| t.data) as u16) << 8
                 } else {
                     s.host.ctrl as u16
                 }
@@ -1812,6 +1807,7 @@ impl PdsIIeCard {
                         // The 65C02 stops at its next bus cycle, before it
                         // can notice the reset (measured on a real card).
                         s.latch(kind, self.cpu.regs.pc, 0, false);
+                        self.clock_acc = self.clock_acc.max(0);
                     }
                     drop(s);
                     self.reset_65c02();
@@ -1829,10 +1825,10 @@ impl PdsIIeCard {
     /// read, the 65C02 gets `answer`, or without one what is on its bus.  A
     /// recorded store that hides the trap stays (measured on a real card).
     fn release(&mut self, answer: Option<u8>) {
-        let mut s = self.cpu.bus.state.borrow_mut();
-        if s.trap.is_none() {
+        if !self.suspended() {
             return;
         }
+        let mut s = self.cpu.bus.state.borrow_mut();
         s.trap = None;
         s.answer = answer;
         drop(s);
@@ -1845,10 +1841,18 @@ impl PdsIIeCard {
     /// card).
     fn reset_65c02(&mut self) {
         let mut s = self.cpu.bus.state.borrow_mut();
-        if s.host.ctrl2 & 0x80 == 0 && s.trap.is_none() {
+        if s.host.ctrl2 & 0x80 != 0 {
+            return;
+        }
+        if self.clock_acc < 0 && s.step_trap().is_none() {
+            // It notices the reset before it gets to the trap
+            s.trap = None;
+        }
+        if s.trap.is_none() {
             s.soft_reset();
             drop(s);
             self.cpu.reset();
+            self.clock_acc = 0;
         }
     }
 
@@ -1865,27 +1869,31 @@ impl PdsIIeCard {
 
     /// Whether the 65C02 is currently suspended in a trap.
     pub fn suspended(&self) -> bool {
-        self.cpu.bus.state.borrow().trap.is_some()
+        self.current_trap().is_some()
+    }
+
+    /// The trap where the 65C02 is stopped.  The core runs an instruction up to
+    /// the cycle that traps at once, but the host sees nothing before the end
+    /// of that cycle.
+    fn current_trap(&self) -> Option<Trap> {
+        let trap = self.cpu.bus.state.borrow().trap;
+        trap.filter(|_| self.clock_acc >= 0)
+    }
+
+    /// What the host sees in `$01`, `$04` and `$0C`
+    fn shown_trap(&self) -> Option<Trap> {
+        let recorded = self.cpu.bus.state.borrow().recorded;
+        recorded.or_else(|| self.current_trap())
     }
 
     /// The trap code that the host sees (0 when there is none).
     pub fn trap_code(&self) -> u8 {
-        self.cpu
-            .bus
-            .state
-            .borrow()
-            .shown_trap()
-            .map_or(0, |t| t.code)
+        self.shown_trap().map_or(0, |t| t.code)
     }
 
     /// The trap address that the host sees.
     pub fn trap_addr(&self) -> u16 {
-        self.cpu
-            .bus
-            .state
-            .borrow()
-            .shown_trap()
-            .map_or(0, |t| t.addr)
+        self.shown_trap().map_or(0, |t| t.addr)
     }
 
     /// The register at an address on the CPU's bus, if the card answers there
@@ -2078,16 +2086,24 @@ impl PdsIIeCard {
                 });
                 (s.trap.is_some(), s.in_nmi, trace)
             };
-            // One CPU cycle's worth of host time was charged on the loop
-            // entry; charge the rest of the cycles (step() returns the
-            // count; 0 while suspended).
-            let stopped = self.cpu.bus.is_suspended();
+            let resumed = self.cpu.is_unfinished();
             let cyc = self.cpu.step()?;
-            if stopped {
-                // The disk goes on turning
-                self.cpu.bus.state.borrow_mut().tick_disk(1);
+            let stopped = self.cpu.bus.is_suspended();
+            if resumed && cyc == 0 && !stopped {
+                // The trap was at the last cycle of the instruction: the next
+                // one starts now.
+                self.clock_acc += C16M_HZ;
+                continue;
             }
-            self.clock_acc -= cyc.saturating_sub(1) as i64 * C16M_HZ;
+            // One cycle of host time was charged on the loop entry; charge the
+            // rest of the cycles.  In a trap the 65C02 waits for one cycle at
+            // a time, and for one at least, while the disk goes on turning.
+            if stopped {
+                self.cpu.bus.state.borrow_mut().tick_disk(1);
+                self.clock_acc -= cyc as i64 * C16M_HZ;
+            } else {
+                self.clock_acc -= cyc.saturating_sub(1) as i64 * C16M_HZ;
+            }
             #[cfg(feature = "iie-debug")]
             {
                 // An instruction actually executed: record it in the
@@ -2189,8 +2205,8 @@ impl Debuggable for PdsIIeCard {
             dbgprop_byte_bin!("$C02B", s.sw.c02b),
             dbgprop_byte_bin!("Ctrl 2", s.host.ctrl2),
             dbgprop_byte_bin!("Ctrl 3", s.host.ctrl3),
-            dbgprop_byte!("Trap code", s.shown_trap().map_or(0, |t| t.code)),
-            dbgprop_word!("Trap address", s.shown_trap().map_or(0, |t| t.addr)),
+            dbgprop_byte!("Trap code", self.shown_trap().map_or(0, |t| t.code)),
+            dbgprop_word!("Trap address", self.shown_trap().map_or(0, |t| t.addr)),
         ]
     }
 }
@@ -2930,6 +2946,101 @@ mod tests {
                 u8::from(restarts),
                 "off {off:02X}, ack {ack}"
             );
+        }
+    }
+
+    /// The host sees a trap when the 65C02 gets to its cycle.  Here that is the
+    /// last one of STA $C07D.  Until then an ack does nothing, and a reset
+    /// comes before the trap.
+    #[test]
+    fn a_trap_shows_at_its_cycle() {
+        let cycle = C16M_HZ / NORMAL_HZ;
+        for ctrl2 in [0x88, 0x08] {
+            let mut card = PdsIIeCard::new();
+            load_program(&mut card, 0x1000, &[0x8D, 0x7D, 0xC0]);
+            run_program(&mut card, 0x1000);
+            let mut ticks = cycle + 1;
+            card.run(ticks as Ticks).unwrap();
+            card.host_write(0x0C, 1, 0).unwrap();
+            card.host_write(0x20, 1, ctrl2).unwrap();
+            while card.trap_code() == 0 && ticks < 20 * cycle {
+                card.run(1).unwrap();
+                ticks += 1;
+            }
+            if ctrl2 == 0x08 {
+                assert_eq!(card.trap_code(), 0);
+            } else {
+                assert_eq!(card.trap_addr(), 0xC07D);
+                assert!((5 * cycle..=6 * cycle).contains(&ticks), "{ticks}");
+            }
+        }
+    }
+
+    /// The time from an ack to the next trap is that of the program and half a
+    /// cycle on average, until the next clock (measured on a real card for
+    /// traps at the last cycle of an instruction).
+    #[test]
+    fn a_trap_costs_half_a_cycle() {
+        let cycle = C16M_HZ as f64 / NORMAL_HZ as f64;
+        // Each with a JMP back to it: the cycles from each trap to the next
+        for (opcode, addr, cycles) in [
+            (0x8D, 0x7D, &[7][..]),   // STA $C07D
+            (0xAD, 0x74, &[7]),       // LDA $C074
+            (0xEE, 0xF0, &[1, 1, 7]), // INC $C0F0
+            (0x9D, 0xF0, &[1, 7]),    // STA $C0F0,X
+        ] {
+            let mut card = PdsIIeCard::new();
+            load_program(&mut card, 0x1000, &[opcode, addr, 0xC0, 0x4C, 0x00, 0x10]);
+            run_program(&mut card, 0x1000);
+            wait_trap(&mut card);
+            for (trap, want) in cycles.iter().enumerate() {
+                let mut sum = 0;
+                for i in 0..160 {
+                    for j in 0..cycles.len() {
+                        // Acks at all times of the 65C02's cycle
+                        card.run(i * 7 % 32).unwrap();
+                        card.host_write(0x0C, 1, 0).unwrap();
+                        while !card.suspended() {
+                            card.run(1).unwrap();
+                            sum += u32::from(j == trap);
+                        }
+                    }
+                }
+                let extra = f64::from(sum) / 160.0 / cycle - f64::from(*want);
+                assert!((0.4..0.65).contains(&extra), "{opcode:02X} {trap}: {extra}");
+            }
+        }
+    }
+
+    /// The IWM's clock goes on at the same rate while the 65C02 runs into
+    /// traps: here the motor goes off after the same time.
+    #[test]
+    fn the_disk_keeps_its_speed_in_traps() {
+        let delay = |program: &[u8]| {
+            let mut card = PdsIIeCard::new();
+            load_program(&mut card, 0x1000, program);
+            run_program(&mut card, 0x1000);
+            card.cpu.bus.state.borrow_mut().motor_on = true;
+            card.run(1000).unwrap();
+            card.cpu.bus.state.borrow_mut().motor_on = false;
+            let mut ticks = 0;
+            while card.cpu.bus.state.borrow().disk.active(false) {
+                card.run(8).unwrap();
+                ticks += 8;
+                if card.suspended() {
+                    card.host_write(0x0C, 1, 0).unwrap();
+                }
+            }
+            ticks
+        };
+        // JMP, then STA $C07D and INC $C0F0 with a JMP
+        let free: i64 = delay(&[0x4C, 0x00, 0x10]);
+        for program in [
+            [0x8D, 0x7D, 0xC0, 0x4C, 0x00, 0x10],
+            [0xEE, 0xF0, 0xC0, 0x4C, 0x00, 0x10],
+        ] {
+            let traps = delay(&program);
+            assert!((traps - free).abs() < 200, "{traps} {free}");
         }
     }
 
