@@ -137,6 +137,8 @@ pub enum WritebackRequest {
     /// As the settings say, without asking: "Ask each time" is off. For the images given on the
     /// command line.
     SettingsNoQuestion,
+    /// On, as the file dialog's "Writeback" checkbox asks
+    On,
 }
 
 /// A floppy load once its image file is picked: what is decided before anything is asked
@@ -289,6 +291,8 @@ pub struct SnowGui {
     /// checkbox starts checked.
     floppy_wp_default: bool,
     floppy_dialog_wp: bool,
+    /// The picker's writeback checkbox: the picked image is loaded with writeback on
+    floppy_dialog_wb: bool,
     create_disk_dialog: DiskImageDialog,
     #[cfg(feature = "ethernet_nat")]
     nat_dialog: crate::dialogs::nat::NatDialog,
@@ -541,6 +545,7 @@ impl SnowGui {
             floppy_dialog_last_type: None,
             floppy_wp_default: false,
             floppy_dialog_wp: false,
+            floppy_dialog_wb: false,
             workspace_dialog: SnowFileDialog::new()
                 .add_filter("Snow workspace", &["snoww"])
                 .add_save_extension("Snow workspace", "snoww")
@@ -2979,6 +2984,18 @@ impl SnowGui {
         }
     }
 
+    /// The writeback checkbox of a floppy image picker, beside write-protect: the image is
+    /// loaded with writeback on, and Snow asks nothing more. Greyed and off when `possible` is
+    /// false: the image is write-protected, or of a format Snow can't write back.
+    fn draw_floppy_wb_checkbox(ui: &mut egui::Ui, wb: &mut bool, possible: bool) {
+        // Greyed, the box is off: the image goes in without writeback
+        if !possible {
+            *wb = false;
+        }
+        ui.add_enabled(possible, egui::Checkbox::new(wb, "Writeback"))
+            .on_hover_text("The writes of the guest go back to the image file");
+    }
+
     /// Opens the picker of the images a floppy drive takes, to load one into it
     fn pick_floppy_image(&mut self, bus: &str, slot: &str, info: &FloppyInfo) {
         self.floppy_dialog_target = FloppyDialogTarget::Load(bus.to_string(), slot.to_string());
@@ -2986,6 +3003,7 @@ impl SnowGui {
         self.floppy_dialog_writable = info.writable;
         // A drive that never writes always mounts write-protected
         self.floppy_dialog_wp = self.floppy_wp_default || !info.writable;
+        self.floppy_dialog_wb = false;
         let native = self.settings.native_file_dialogs;
         self.floppy_dialog(info.images).pick_file(native);
     }
@@ -3278,7 +3296,7 @@ impl SnowGui {
             Some(false)
         } else {
             match (writeback, self.settings.writeback_mode) {
-                (_, PromptChoice::Always) => Some(true),
+                (WritebackRequest::On, _) | (_, PromptChoice::Always) => Some(true),
                 (_, PromptChoice::Never) => Some(false),
                 (WritebackRequest::Settings, PromptChoice::Ask) => None,
                 (WritebackRequest::SettingsNoQuestion, PromptChoice::Ask) => Some(false),
@@ -4926,13 +4944,29 @@ impl eframe::App for SnowGui {
                                         });
                                 }
 
-                                ui.separator();
-                                Self::floppy_wp_checkbox(ui, &mut self.floppy_dialog_wp, img.get_write_protect());
+                                // A save uses neither checkbox
+                                if matches!(self.floppy_dialog_target, FloppyDialogTarget::Load(..)) {
+                                    ui.separator();
+                                    Self::floppy_wp_checkbox(ui, &mut self.floppy_dialog_wp, img.get_write_protect());
+                                    let possible = !self.floppy_dialog_wp
+                                        && !img.get_write_protect()
+                                        && last
+                                            .as_ref()
+                                            .is_some_and(|d| Self::floppy_writeback_possible(d.as_path()));
+                                    Self::draw_floppy_wb_checkbox(ui, &mut self.floppy_dialog_wb, possible);
+                                }
                             }
                         }
                     }
                     FloppyImages::Files { .. } => {
                         Self::floppy_wp_checkbox(ui, &mut self.floppy_dialog_wp, !writable);
+                        if writable {
+                            let possible = !self.floppy_dialog_wp
+                                && dia
+                                    .selected_entry()
+                                    .is_some_and(|d| Self::floppy_writeback_possible(d.as_path()));
+                            Self::draw_floppy_wb_checkbox(ui, &mut self.floppy_dialog_wb, possible);
+                        }
                     }
                 });
             if let Some(path) = dialog.take_picked() {
@@ -4953,8 +4987,13 @@ impl eframe::App for SnowGui {
                         unreachable!()
                     };
                     let wp = self.floppy_dialog_wp;
+                    // Ticked, writeback is on; else the settings decide
+                    let writeback = if self.floppy_dialog_wb {
+                        WritebackRequest::On
+                    } else {
+                        WritebackRequest::Settings
+                    };
                     let (bus, slot) = (bus.clone(), slot.clone());
-                    let writeback = WritebackRequest::Settings;
                     self.request_load_floppy(&bus, &slot, &path, images, wp, writeback);
                 }
                 // The emulator picks the format from the extension, or says why it can't

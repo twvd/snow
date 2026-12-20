@@ -223,11 +223,13 @@ drive that writes, each with a submenu to insert it, write its changes to its fi
 file, for a disk with no file), save a copy, or forget it; "Forget all writes" ends the list. A
 pencil marks a disk with writes that aren't saved: after the title of the disk of a drive, and
 after each recent image whose disk has some, in a drive or kept. The icon before a drive with
-such a disk is the floppy with a pencil (save_as), unless writeback is on. Loading an image of
-which a disk is kept asks whether to insert that disk, or forget it and load the image as it is,
-and for writeback if it is to be asked. A kept disk goes in with writeback as any load decides
-it (`InsertKeptFloppy`). For an image it can't write back, it can offer to save a MOOF copy next
-to the image and load that instead (Floppy > Convert to MOOF).
+such a disk is the floppy with a pencil (save_as), unless writeback is on. The file dialog has a
+"Writeback" checkbox beside "Mount write-protected": with it, the image is loaded with
+writeback, which isn't asked. Loading an image of which a disk is kept asks whether to insert
+that disk, or forget it and load the image as it is, and for writeback if it is to be asked. A
+kept disk goes in with writeback as any load decides it (`InsertKeptFloppy`). For an image it
+can't write back, it can offer to save a MOOF copy next to the image and load that instead
+(Floppy > Convert to MOOF).
 
 Once the image file is picked, one function decides what it can of the load
 (`floppy_load_options()`, which holds the rules of write protection and writeback) into a

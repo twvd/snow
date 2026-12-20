@@ -157,7 +157,12 @@ the loaded image can't be written back.
 
 ### Behavior on floppy load
 
-When loading a floppy, Snow may prompt you before the image is inserted:
+The file browser has a 'Writeback' checkbox beside 'Mount write-protected', for
+an image Snow can write back. With it, Snow loads the image with writeback on,
+without the prompts below. It still asks about a kept floppy of the image.
+
+Otherwise, when loading a floppy, Snow may prompt you before the image is
+inserted:
 
  * **A sibling MOOF exists.** If you load a non-MOOF image and a `.moof` file
    with the same filename exists alongside it, Snow asks whether to load the MOOF
