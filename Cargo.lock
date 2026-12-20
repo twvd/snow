@@ -5088,6 +5088,7 @@ dependencies = [
  "binrw 0.14.2",
  "built",
  "crc",
+ "encoding_rs",
  "fluxfox",
  "itertools 0.14.0",
  "log",

@@ -152,8 +152,10 @@ The `floppy` crate holds what isn't tied to a drive:
   The sector formats are written from a `FloppySectorData`: `RawImage::write()` writes the data
   alone, `TwoImg::write()` keeps the header and the comment of the file the sectors came from,
   and `Diskcopy42::write()` keeps the disk name of the file and the bytes after its tags, and
-  sets its type bytes from the disk's type (`Dc42Header`). A raw or 2IMG image has no tags:
-  they are lost.
+  sets its type bytes from the disk's type (`Dc42Header`). A DiskCopy 4.2 name is in the Mac's
+  character set, MacRoman: the title is read from it, and a new file takes the title in
+  MacRoman, with "?" for a character MacRoman lacks. A raw or 2IMG image has no tags: they are
+  lost.
 - **Image files** (`files.rs`): `files::load()` reads an image file and gives two things: the
   floppy data, as a `FloppyData` (`Bits` or `Sectors`, the form the image stores), and an
   `ImageFile`, the object that stands for the file from then on. `ImageFile` is a trait with one

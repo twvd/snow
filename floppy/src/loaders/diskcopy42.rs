@@ -8,6 +8,7 @@ use crate::{FloppyBitData, FloppySectorData, FloppyType};
 use anyhow::{Result, bail};
 use binrw::io::Cursor;
 use binrw::{BinRead, BinWrite, binrw};
+use encoding_rs::MACINTOSH;
 use serde::{Deserialize, Serialize};
 
 #[binrw]
@@ -137,13 +138,7 @@ impl Dc42Header {
         };
         let name = match kept {
             Some(kept) => kept.name.clone(),
-            None => {
-                let mut name = sectors.title.clone();
-                while name.len() > NAME_MAX {
-                    name.pop();
-                }
-                name.into_bytes()
-            }
+            None => encode_mac_roman_name(&sectors.title),
         };
         let trailer = kept.map(|kept| kept.trailer.clone()).unwrap_or_default();
         Self {
@@ -153,6 +148,23 @@ impl Dc42Header {
             trailer,
         }
     }
+}
+
+/// The name of a disk in a new file: its title in the Mac's character set, MacRoman, with "?"
+/// for a character MacRoman lacks, cut to NAME_MAX characters, which are a byte each.
+fn encode_mac_roman_name(title: &str) -> Vec<u8> {
+    let mut name = Vec::new();
+    let mut utf8 = [0; 4];
+    for c in title.chars().take(NAME_MAX) {
+        // encode() writes a character MacRoman lacks as an HTML character reference
+        let (bytes, _, unmappable) = MACINTOSH.encode(c.encode_utf8(&mut utf8));
+        if unmappable {
+            name.push(b'?');
+        } else {
+            name.push(bytes[0]);
+        }
+    }
+    name
 }
 
 /// The format byte an 800K disk takes from the volume on it, from its block 2: $22 for the
@@ -223,7 +235,11 @@ impl Diskcopy42 {
         let title = if raw.name.is_empty() {
             filename.unwrap_or_default().to_owned()
         } else {
-            String::from_utf8_lossy(&raw.name).into_owned()
+            // Every byte is a MacRoman character
+            MACINTOSH
+                .decode_without_bom_handling(&raw.name)
+                .0
+                .into_owned()
         };
 
         let floppytype = raw.get_type()?;
@@ -362,6 +378,23 @@ mod tests {
         file[1..64].fill(0x8F);
         let (read, header) = Diskcopy42::parse(&file, None).unwrap();
         assert_eq!(write(&read, Some(&header)).0, file);
+    }
+
+    #[test]
+    fn the_name_is_in_macroman() {
+        let sectors = FloppySectorData::new(&vec![0; 409600], "Syst\u{e8}me").unwrap();
+        let file = image(&sectors);
+        assert_eq!(&file[..8], b"\x07Syst\x8Fme");
+        let (read, _) = Diskcopy42::parse(&file, None).unwrap();
+        assert_eq!(read.title, "Syst\u{e8}me");
+
+        // A character MacRoman lacks is a "?", and the name is cut to 63 characters
+        let title = format!("\u{263A}{}", "\u{e9}".repeat(70));
+        let sectors = FloppySectorData::new(&vec![0; 409600], &title).unwrap();
+        let file = image(&sectors);
+        assert_eq!(file[0], 63);
+        assert_eq!(file[1], b'?');
+        assert_eq!(file[2..64], [0x8E; 62]);
     }
 
     #[test]
