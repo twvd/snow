@@ -241,6 +241,18 @@ impl ImageFile for ReadOnlyFile {
     }
 }
 
+/// Whether the disk of the image file `path` can be written back to it: Snow writes its format,
+/// and the file system lets Snow write to the file
+pub fn can_write_back(path: &Path) -> bool {
+    can_save_format(path) && may_write(path)
+}
+
+/// The file system lets Snow write to the file `path`. The file is opened for writing and
+/// closed at once: it doesn't change.
+fn may_write(path: &Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
 /// Loads the image file `path`: its floppy data, in the form the image stores it, and the
 /// object that stands for the file
 pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
@@ -419,6 +431,10 @@ where
     // rename() replaces a symbolic link, not the file it points to: rename over the file itself.
     // A new file has no path to resolve yet.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // rename() would replace a file Snow may not write to: refuse it, as a write to it would be
+    if path.exists() && !may_write(&path) {
+        bail!("'{}' is read-only", path.display());
+    }
     let permissions = std::fs::metadata(&path).map(|m| m.permissions()).ok();
 
     let parent = path
@@ -686,6 +702,50 @@ mod tests {
             create(&dir.0.join("disk")).unwrap().format(),
             ImageType::MOOF
         );
+    }
+
+    #[test]
+    fn writeback_needs_a_writable_file_of_a_format_snow_writes() {
+        let dir = TestDir::new("canwrite");
+        let moof = dir.0.join("disk.moof");
+        Moof::save_file(
+            &FloppyBitData::new(FloppyType::Mac800K, "Disk"),
+            &moof.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(can_write_back(&moof));
+        // The same with no extension
+        let no_extension = dir.0.join("disk");
+        std::fs::copy(&moof, &no_extension).unwrap();
+        assert!(can_write_back(&no_extension));
+        // A file of a format Snow doesn't write
+        let woz = dir.0.join("disk.woz");
+        std::fs::copy(&moof, &woz).unwrap();
+        assert!(!can_write_back(&woz));
+        // A file the file system doesn't let Snow write to
+        let mut permissions = std::fs::metadata(&moof).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&moof, permissions).unwrap();
+        assert!(!can_write_back(&moof));
+    }
+
+    #[test]
+    fn a_save_doesnt_replace_a_file_snow_may_not_write() {
+        let dir = TestDir::new("readonly");
+        let path = dir.0.join("disk.moof");
+        let mut bits = FloppyBitData::new(FloppyType::Mac800K, "Disk");
+        Moof::save_file(&bits, &path.to_string_lossy()).unwrap();
+        let (_, mut file) = load(&path).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let bit = !bits.get_track_bit(0, 4, 0);
+        bits.set_track_bit(0, 4, 0, bit);
+        let e = file.save(FloppyDataRef::Bits(&bits)).unwrap_err();
+        assert!(e.to_string().ends_with("is read-only"));
+        let (data, _) = load(&path).unwrap();
+        assert_eq!(data.into_bits().unwrap().get_track_bit(0, 4, 0), !bit);
     }
 
     #[test]
