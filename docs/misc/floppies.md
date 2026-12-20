@@ -53,8 +53,9 @@ The `floppy` crate holds what isn't tied to a drive:
   the formats Snow only reads. The object knows the file's path and format, says whether Snow
   can save to it (`can_save()`), and saves floppy data to it (`save()`). A save writes a
   temporary file next to the image, then renames it over the image, so a crash in the middle
-  leaves the old image whole. Only a `MoofFile` saves, and only when no track holds flux
-  transitions.
+  leaves the old image whole. An image reached through a symbolic link is saved in the file the
+  link points to, and the link stays; the image keeps its permissions. Only a `MoofFile` saves,
+  and only when no track holds flux transitions.
 
 | Format | Parsed from | Saved |
 | --- | --- | --- |

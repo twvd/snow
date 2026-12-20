@@ -201,12 +201,18 @@ pub fn load(path: &Path) -> Result<(FloppyData, Box<dyn ImageFile>)> {
 }
 
 /// Writes the file `path` through a sibling temporary file, synced and then renamed over it, so
-/// that a crash in the middle can't leave a truncated file
+/// that a crash in the middle can't leave a truncated file. A symbolic link is followed: the
+/// file it points to is replaced, and keeps its permissions.
 fn write_atomically<F>(path: &Path, write: F) -> Result<()>
 where
     F: FnOnce(&mut std::fs::File) -> Result<()>,
 {
     use rand::Rng;
+
+    // rename() replaces a symbolic link, not the file it points to: rename over the file itself.
+    // A new file has no path to resolve yet.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = std::fs::metadata(&path).map(|m| m.permissions()).ok();
 
     let parent = path
         .parent()
@@ -221,14 +227,31 @@ where
     tmp_name.push(format!(".tmp.{:016x}", suffix));
     let tmp_path = parent.join(tmp_name);
 
+    // The file starts with the mode of the old image, so others never read the disk through
+    // wider permissions. The write goes through `f`, opened already: a read-only mode doesn't
+    // stop it. A file of that name made by someone else is refused, and left alone.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = &permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o777);
+    }
+    let mut f = options
+        .open(&tmp_path)
+        .with_context(|| format!("Creating temp file {}", tmp_path.display()))?;
+
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("Creating temp file {}", tmp_path.display()))?;
+        // The umask may have cleared some bits of the mode: set it in full
+        if let Some(permissions) = permissions {
+            f.set_permissions(permissions)
+                .with_context(|| format!("Setting the permissions of {}", tmp_path.display()))?;
+        }
         write(&mut f)?;
         f.flush()?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp_path, path)
+        std::fs::rename(&tmp_path, &path)
             .with_context(|| format!("Renaming {} -> {}", tmp_path.display(), path.display()))
     })();
 
@@ -278,6 +301,31 @@ mod tests {
         file.save(FloppyDataRef::Bits(&bits)).unwrap();
         let (data, _) = load(&path).unwrap();
         assert_eq!(data.into_bits().unwrap().get_track_bit(0, 4, 0), bit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_keeps_the_link_and_the_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TestDir::new("link");
+        let path = dir.0.join("disk.moof");
+        let link = dir.0.join("link.moof");
+        let mut bits = FloppyBitData::new(FloppyType::Mac800K, "Disk");
+        Moof::save_file(&bits, &path.to_string_lossy()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&path, &link).unwrap();
+
+        let (_, mut file) = load(&link).unwrap();
+        let bit = !bits.get_track_bit(0, 4, 0);
+        bits.set_track_bit(0, 4, 0, bit);
+        file.save(FloppyDataRef::Bits(&bits)).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let (data, _) = load(&path).unwrap();
+        assert_eq!(data.into_bits().unwrap().get_track_bit(0, 4, 0), bit);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
