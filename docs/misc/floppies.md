@@ -185,9 +185,9 @@ A Mac drive knows nothing of files:
 
 - **Insert**: the drive takes a disk of bits. A disk already in the drive is ejected first.
 - **Write-protect**: a disk is write-protected when the user mounts it so, when its image says
-  so (a WOZ header, a locked 2IMG), or when it has flux tracks, which can't be written. This is
-  worked out once, when the disk is made. The drive then records nothing the guest writes to
-  the disk. Each write it records sets the disk's `dirty`.
+  so (a WOZ or MOOF header, a locked 2IMG), or when it has flux tracks, which can't be written.
+  This is worked out once, when the disk is made. The drive then records nothing the guest
+  writes to the disk. Each write it records sets the disk's `dirty`.
 - **Writeback**: only when the disk's `ImageFile` can save and the disk isn't write-protected,
   and only when the user turns it on.
   The drive tells the manager when its motor stops.

@@ -284,6 +284,12 @@ impl FloppyImageLoader for Moof {
             }
         }
 
+        // The write-protect tab of the disk (MOOF reference, "INFO Chunk": 1 = Floppy is write
+        // protected)
+        if info.writeprotect == 1 {
+            img.set_force_wp();
+        }
+
         Ok(img)
     }
 }
@@ -419,5 +425,25 @@ impl FloppyImageSaver for Moof {
 
         w.write_all(&out)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FloppySectorData;
+
+    #[test]
+    fn a_moof_marked_write_protected_gives_a_write_protected_disk() {
+        let sectors = FloppySectorData::new(&vec![0; 819200], "").unwrap();
+        let mut out = vec![];
+        Moof::write(&sectors.encode().unwrap(), &mut out).unwrap();
+        assert!(!Moof::load(&out, None).unwrap().get_write_protect());
+
+        // The Write Protected byte of the INFO chunk, and the checksum of what follows the header
+        out[22] = 1;
+        let checksum = Moof::CHECKSUM.checksum(&out[12..]);
+        out[8..12].copy_from_slice(&checksum.to_le_bytes());
+        assert!(Moof::load(&out, None).unwrap().get_write_protect());
     }
 }

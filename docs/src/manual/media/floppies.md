@@ -24,6 +24,7 @@ is not required) first.
 
 Writing to flux images is (currently) not supported, these will always be
 mounted as write-protected.
+A MOOF image marked write-protected is mounted write-protected too.
 
 Snow supports the following image file formats for reading:
 * Apple DiskCopy 4.2 (sector-based)
