@@ -91,8 +91,6 @@ bitfield! {
 const SLOT_MASK: u8 = 0x78;
 /// Interrupt flags which can assert the interrupt output
 const IRQ_MASK: u8 = 0x1B;
-/// Bits of data register B which read as 1
-const B_ONES: u8 = 0x47;
 
 const REG_B: Address = 0x00;
 const REG_EXP: Address = 0x01;
@@ -128,6 +126,9 @@ pub struct PseudoVia {
     /// Bits of the address which the gate array decodes
     addr_mask: Address,
 
+    /// Bits of data register B which never change, and their values
+    b_fixed: (u8, u8),
+
     /// Video RAM configuration register of the Sonora
     vram: u8,
 
@@ -136,7 +137,7 @@ pub struct PseudoVia {
 }
 
 impl PseudoVia {
-    pub fn new(sense: u8, addr_mask: Address) -> Self {
+    pub fn new(sense: u8, addr_mask: Address, b_fixed: (u8, u8)) -> Self {
         Self {
             b: RegisterB(0),
             exp: RegisterExp(0),
@@ -150,6 +151,7 @@ impl PseudoVia {
             pds_irq: false,
             sense,
             addr_mask,
+            b_fixed,
             vram: 0,
             speed: 0,
         }
@@ -238,7 +240,7 @@ impl PseudoVia {
 impl BusMember<Address> for PseudoVia {
     fn read(&mut self, addr: Address) -> Option<Byte> {
         match addr & self.addr_mask {
-            REG_B => Some(self.b.0 | B_ONES),
+            REG_B => Some(self.b.0 | self.b_fixed.1),
             REG_EXP => Some(self.exp.0),
             REG_VRAM => Some(self.vram),
             REG_SPEED => Some(self.speed),
@@ -253,7 +255,7 @@ impl BusMember<Address> for PseudoVia {
 
     fn write(&mut self, addr: Address, val: Byte) -> Option<()> {
         match addr & self.addr_mask {
-            REG_B => self.b = RegisterB(val & !B_ONES),
+            REG_B => self.b = RegisterB(val & !self.b_fixed.0),
             REG_EXP => {
                 if RegisterExp(val) != self.exp {
                     debug!("Expansion register: {:02X}", val);
@@ -297,7 +299,7 @@ impl Debuggable for PseudoVia {
         use crate::debuggable::*;
 
         vec![
-            dbgprop_byte_bin!("Data register B", self.b.0 | B_ONES),
+            dbgprop_byte_bin!("Data register B", self.b.0 | self.b_fixed.1),
             dbgprop_byte_bin!("Expansion register", self.exp.0),
             dbgprop_byte_bin!("Slot interrupt flags", self.slot_ifr().0),
             dbgprop_byte_bin!("Slot interrupt enable", self.slot_ier.0),
@@ -315,7 +317,7 @@ mod tests {
 
     #[test]
     fn mirrors() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         v8.write(REG_EXP, 0xE6);
         for addr in [0x01, 0x05, 0x0D, 0x201, 0x1A01] {
@@ -326,7 +328,7 @@ mod tests {
 
     #[test]
     fn sonora_registers() {
-        let mut sonora = PseudoVia::new(0b110, sonora::PSEUDOVIA_MASK);
+        let mut sonora = PseudoVia::new(0b110, sonora::PSEUDOVIA_MASK, sonora::PSEUDOVIA_B_FIXED);
 
         sonora.write(REG_EXP, 0x46);
         sonora.write(REG_VRAM, 0x01);
@@ -339,18 +341,25 @@ mod tests {
 
     #[test]
     fn data_b() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         assert_eq!(v8.read(REG_B), Some(0x47));
         v8.write(REG_B, 0xFF);
         assert!(v8.b().fc3());
         v8.write(REG_B, 0x00);
         assert!(!v8.b().fc3());
+
+        // Only /FC3 changes (measured on a real LC III)
+        let mut sonora = PseudoVia::new(0b110, sonora::PSEUDOVIA_MASK, sonora::PSEUDOVIA_B_FIXED);
+        for (val, read) in [(0x00, 0x37), (0xFF, 0x3F), (0xF7, 0x37)] {
+            sonora.write(REG_B, val);
+            assert_eq!(sonora.read(REG_B), Some(read));
+        }
     }
 
     #[test]
     fn monitor_sense() {
-        let mut v8 = PseudoVia::new(0b010, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b010, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         v8.write(REG_MONP, 0x3B);
         assert_eq!(v8.read(REG_MONP), Some(0x13));
@@ -359,7 +368,7 @@ mod tests {
 
     #[test]
     fn enable_set_clear() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         v8.write(REG_IER, 0x89);
         assert_eq!(v8.read(REG_IER), Some(0x09));
@@ -374,7 +383,7 @@ mod tests {
 
     #[test]
     fn vblank() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         assert_eq!(v8.read(REG_SLOT_IFR), Some(0x7F));
         v8.set_vblank();
@@ -400,7 +409,7 @@ mod tests {
 
     #[test]
     fn slot_e() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         v8.write(REG_SLOT_IER, 0xA0);
         v8.write(REG_IER, 0x82);
@@ -414,7 +423,7 @@ mod tests {
 
     #[test]
     fn level_sources() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         v8.write(REG_IER, 0x99);
         v8.set_scsi(true, false);
@@ -430,7 +439,7 @@ mod tests {
 
     #[test]
     fn reset() {
-        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK);
+        let mut v8 = PseudoVia::new(0b110, v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED);
 
         v8.write(REG_EXP, 0xE4);
         v8.write(REG_IER, 0x9B);

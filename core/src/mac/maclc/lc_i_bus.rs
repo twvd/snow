@@ -242,7 +242,7 @@ impl LcIBus {
             scc: Scc::new(RTXC_FREQUENCY),
             swim,
             scsi: ScsiController::new(),
-            pseudovia: PseudoVia::new(video.sense(), v8::PSEUDOVIA_MASK),
+            pseudovia: PseudoVia::new(video.sense(), v8::PSEUDOVIA_MASK, v8::PSEUDOVIA_B_FIXED),
             video,
             sound: V8Sound::new(V8Variant::V8),
             sound_clock: 0,
