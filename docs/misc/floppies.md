@@ -105,11 +105,11 @@ for the requests of the frontend that concern a floppy drive. It:
 - **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
   titled "Blank disk" and its number, from 1, so that two blank disks are told apart; and
   the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
-- **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the
-  extension of the file picks its format, MOOF with none (`files::create()`,
-  `files::SAVE_FORMATS`). The new file becomes the disk's file: its later writes, and its
-  writebacks, go there, and the file it had stays as it was. Saved to its own file, the disk is
-  written back to it, which keeps the rest of the file, such as a DiskCopy 4.2 name. A disk
+- **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the extension
+  of the file picks its format, MOOF with none (`files::create()`, `files::SAVE_FORMATS`). The
+  new file becomes the disk's file: its later writes, and its writebacks, go there, and the file
+  it had stays as it was. Saved to its own file, the disk is written back to it, which keeps the
+  rest of the file, such as a DiskCopy 4.2 name. A write-protected disk is refused there. A disk
   with no file, such as a blank disk, takes the name of the file as its title, which the file
   holds too, so the file shows that name when it is loaded again;
 - **saves a copy of a disk** (`FloppyDiskMut::save_copy()`), for "Save a copy as...": the
@@ -188,7 +188,8 @@ A Mac drive knows nothing of files:
   so (a WOZ header, a locked 2IMG), or when it has flux tracks, which can't be written. This is
   worked out once, when the disk is made. The drive then records nothing the guest writes to
   the disk. Each write it records sets the disk's `dirty`.
-- **Writeback**: only when the disk's `ImageFile` can save, and only when the user turns it on.
+- **Writeback**: only when the disk's `ImageFile` can save and the disk isn't write-protected,
+  and only when the user turns it on.
   The drive tells the manager when its motor stops.
 - **Eject**: the drive keeps the ejected disk until the manager takes it.
 

@@ -2619,7 +2619,8 @@ impl SnowGui {
                             );
                         } else {
                             resp.on_disabled_hover_text(
-                                "Needs a floppy from a MOOF, DiskCopy 4.2, raw or 2IMG file",
+                                "Needs a floppy that isn't write-protected, from a MOOF, DiskCopy \
+                                 4.2, raw or 2IMG file",
                             );
                         }
                         if wb != d.writeback_enabled {

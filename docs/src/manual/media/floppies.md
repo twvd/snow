@@ -118,7 +118,8 @@ new image: its later changes, and writeback, go there, and the image it came fro
 stays as it was. 'Save a copy as...' saves the floppy to a new image, and the floppy
 keeps its own image; it is greyed for a floppy that has no image, such as a blank
 floppy. If the floppy was ejected, you can use 'Save last ejected image...' to save
-the image from before the floppy was ejected, including changes.
+the image from before the floppy was ejected, including changes. A
+write-protected floppy can't be saved to its own image.
 
 The file browser saves in the format you pick: MOOF (`.moof`), DiskCopy 4.2
 (`.dc42`), raw (`.img`) or 2IMG (`.2mg`). A file name with no extension is saved
@@ -186,6 +187,10 @@ setting.
 
 An image given on the command line is loaded without prompts, with writeback
 only if 'Writeback' is set to 'Always enable'.
+
+A floppy loaded write-protected has no writeback: Snow doesn't ask, and the
+image file stays as it is. Snow also refuses writeback for a floppy that its
+image makes write-protected, such as a locked 2IMG.
 
 ### Backups
 
