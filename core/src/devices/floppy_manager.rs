@@ -116,9 +116,10 @@ impl<D> FloppyDisk<D> {
             .is_some_and(|image| follow_links(image.path()) == follow_links(path))
     }
 
-    /// Writeback can be turned on: the disk has an image file that Snow can save to
+    /// Writeback can be turned on: the disk has an image file that Snow can save to, and isn't
+    /// write-protected. A write-protected disk has no writes, and its file must stay as it is.
     pub fn can_write_back(&self) -> bool {
-        self.image.as_ref().is_some_and(|image| image.can_save())
+        !self.write_protected && self.image.as_ref().is_some_and(|image| image.can_save())
     }
 
     /// The disk with the data `data` in place of its own, and all that goes with it: its number,
@@ -284,6 +285,10 @@ impl FloppyDiskMut<'_> {
         with_disk!(self, disk => disk.dirty)
     }
 
+    pub fn write_protected(&self) -> bool {
+        with_disk!(self, disk => disk.write_protected)
+    }
+
     pub fn writeback(&self) -> bool {
         with_disk!(self, disk => disk.writeback)
     }
@@ -292,12 +297,15 @@ impl FloppyDiskMut<'_> {
         with_disk!(self, disk => disk.can_write_back())
     }
 
-    /// Turns the writeback of the disk on or off. A disk whose image can't be written back is
-    /// left without writeback, and the result says why.
+    /// Turns the writeback of the disk on or off. A disk that is write-protected, or whose image
+    /// can't be written back, is left without writeback, and the result says why.
     pub fn set_writeback(&mut self, enabled: bool) -> Result<()> {
         with_disk!(self, disk => disk.writeback = false);
         if !enabled {
             return Ok(());
+        }
+        if self.write_protected() {
+            bail!("Writeback unavailable: the disk is write-protected");
         }
         if !self.can_write_back() {
             bail!("Writeback unavailable: image was not loaded from a writeback-capable file");
@@ -361,9 +369,13 @@ impl FloppyDiskMut<'_> {
     /// title, which the file holds too.
     ///
     /// Saved to its own file, the disk is written back to it, which keeps the rest of the file,
-    /// such as the name and trailer of a DiskCopy 4.2 file.
+    /// such as the name and trailer of a DiskCopy 4.2 file. A write-protected disk is refused: it
+    /// has no writes, and its file must stay as it is.
     pub fn save_as(&mut self, path: &Path) -> Result<()> {
         if self.uses_image(path) {
+            if self.write_protected() {
+                bail!("The disk is write-protected");
+            }
             return self.save_to_image();
         }
         let mut file = files::create(path)?;
