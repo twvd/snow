@@ -2535,6 +2535,25 @@ impl SnowGui {
                     ui.set_min_width(Self::SUBMENU_WIDTH);
                     // What a drive can't do now is greyed; what it can never do isn't drawn
 
+                    // Drawn only for a disk whose write-protect the user can remove
+                    if d.write_protect_removable {
+                        if ui
+                            .button("Remove disk write-protect")
+                            .on_hover_text(
+                                "The disk is write-protected. This removes the write-protect, so \
+                                 the Mac can write to the disk. It doesn't turn on writeback. The \
+                                 Mac sees the change when the disk is inserted again: eject it, \
+                                 then use \"Re-insert last ejected floppy\". Loading the image \
+                                 again reads its write-protect back. Once the Mac has written to \
+                                 the disk, the next save also clears the write-protect flag of a \
+                                 MOOF or 2IMG file.",
+                            )
+                            .clicked()
+                        {
+                            self.emu.remove_floppy_write_protect(bus, slot);
+                        }
+                        ui.separator();
+                    }
                     if !drive.info.blank_formats.is_empty() {
                         // The sizes the drive takes
                         ui.menu_button("Insert blank floppy", |ui| {

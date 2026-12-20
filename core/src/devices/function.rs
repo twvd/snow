@@ -291,6 +291,8 @@ pub struct FloppyStatus {
     pub writeback_supported: bool,
     /// Its writes go to that file
     pub writeback_enabled: bool,
+    /// The disk is write-protected, and the user can remove its write-protect
+    pub write_protect_removable: bool,
     /// The number of the disk last ejected from the drive, if the floppy manager holds it: the
     /// user can put it back or save it. Filled in by the emulator: a drive says None.
     pub last_ejected: Option<u32>,

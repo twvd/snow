@@ -190,6 +190,12 @@ impl FloppyDisk<FloppyBitData> {
         let write_protected = write_protected || data.get_write_protect();
         Self::new(data, image, title, write_protected)
     }
+
+    /// The user can remove the write-protect of the disk: it is write-protected, and has no flux
+    /// tracks, which Snow can't write
+    pub fn write_protect_removable(&self) -> bool {
+        self.write_protected && !self.data.has_flux_tracks()
+    }
 }
 
 impl FloppyDisk<FloppySectorData> {
@@ -203,6 +209,11 @@ impl FloppyDisk<FloppySectorData> {
         let title = data.title.clone();
         let write_protected = write_protected || data.write_protected;
         Self::new(data, image, title, write_protected)
+    }
+
+    /// The user can remove the write-protect of the disk: it is write-protected
+    pub fn write_protect_removable(&self) -> bool {
+        self.write_protected
     }
 }
 
@@ -354,6 +365,33 @@ impl FloppyDiskMut<'_> {
             disk.writeback = true;
             disk.written = true;
         });
+        Ok(())
+    }
+
+    /// See `FloppyDisk::write_protect_removable()`. A 5.25" disk keeps its write-protect: the
+    /// 5.25" drive doesn't write.
+    pub fn write_protect_removable(&self) -> bool {
+        match self {
+            Self::Bits(disk) => disk.write_protect_removable(),
+            Self::Sectors(disk) => disk.write_protect_removable(),
+            Self::Bits525(_) => false,
+        }
+    }
+
+    /// Removes the write-protect of the disk, so the drive records what the guest writes to it,
+    /// as when the user slides the tab of a real disk. Its writeback stays off. Refused for a
+    /// disk whose write-protect can't be removed.
+    pub fn remove_write_protect(&mut self) -> Result<()> {
+        if !self.write_protected() {
+            return Ok(());
+        }
+        if !self.write_protect_removable() {
+            bail!(
+                "'{}' stays write-protected: Snow can't write to it",
+                self.title()
+            );
+        }
+        with_disk!(self, disk => disk.write_protected = false);
         Ok(())
     }
 

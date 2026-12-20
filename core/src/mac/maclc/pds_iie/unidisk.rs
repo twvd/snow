@@ -689,6 +689,7 @@ impl FloppyFunction for UniDisk {
             dirty: disk.is_some_and(|disk| disk.dirty),
             writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),
             writeback_enabled: disk.is_some_and(|disk| disk.writeback),
+            write_protect_removable: disk.is_some_and(|disk| disk.write_protect_removable()),
             last_ejected: None,
         }
     }

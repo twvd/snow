@@ -191,8 +191,10 @@ A Mac drive knows nothing of files:
 - **Insert**: the drive takes a disk of bits. A disk already in the drive is ejected first.
 - **Write-protect**: a disk is write-protected when the user mounts it so, when its image says
   so (a WOZ or MOOF header, a locked 2IMG), or when it has flux tracks, which can't be written.
-  This is worked out once, when the disk is made. The drive then records nothing the guest
-  writes to the disk. Each write it records sets the disk's `dirty`.
+  This is worked out when the disk is made. The user can remove it later, as one slides the
+  tab of a real disk (`FloppyDiskMut::remove_write_protect()`), but not from a disk with flux
+  tracks. The drive records nothing the guest writes to a write-protected disk. Each write it
+  records sets the disk's `dirty`.
 - **Writeback**: only when the disk's `ImageFile` can save and the disk isn't write-protected,
   and only when the user turns it on.
   The drive tells the manager when its motor stops.
@@ -225,12 +227,13 @@ The 5.25" disk isn't in save states: the user inserts it again after loading a s
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,
-save it, or turn its writeback on or off. It never holds a disk. Before it loads an image that
-isn't write-protected into a drive that writes, it decides on writeback for an image of a format
-Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy > Writeback (ask,
-always, never), and asks for it with the load (`LoadFloppy`). A saved image joins the recent
-images. The status of a drive gives the image file of its disk (`FloppyStatus::image`), which
-"Save a copy as..." needs. "Load recent image" lists the kept disks first, in the menu of a
+save it, turn its writeback on or off, or remove its write-protect (`RemoveFloppyWriteProtect`,
+offered when `FloppyStatus::write_protect_removable` says so). It never holds a disk. Before it
+loads an image that isn't write-protected into a drive that writes, it decides on writeback for an
+image of a format Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy >
+Writeback (ask, always, never), and asks for it with the load (`LoadFloppy`). A saved image joins
+the recent images. The status of a drive gives the image file of its disk (`FloppyStatus::image`),
+which "Save a copy as..." needs. "Load recent image" lists the kept disks first, in the menu of a
 drive that writes, each with a submenu to insert it, write its changes to its file (or to a new
 file, for a disk with no file), save a copy, or forget it; "Forget all writes" ends the list. A
 pencil marks a disk with writes that aren't saved: after the title of the disk of a drive, and

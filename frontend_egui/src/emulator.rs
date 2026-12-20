@@ -1036,6 +1036,20 @@ impl EmulatorState {
             .unwrap();
     }
 
+    /// Removes the write-protect of the disk in a floppy drive
+    pub fn remove_floppy_write_protect(&self, bus: &str, slot: &str) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+
+        sender
+            .send(EmulatorCommand::RemoveFloppyWriteProtect(
+                bus.to_string(),
+                slot.to_string(),
+            ))
+            .unwrap();
+    }
+
     /// Adds a SCSI device, of the device model with this function that the SCSI bus takes
     fn scsi_add_device(&self, id: usize, function: FunctionInfo, config: FunctionConfig) {
         let (Some(sender), Some(status)) = (self.cmdsender.as_ref(), self.status.as_ref()) else {

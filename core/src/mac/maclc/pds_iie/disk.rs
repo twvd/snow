@@ -198,6 +198,8 @@ impl FloppyFunction for Drive5 {
             dirty: false,
             writeback_supported: false,
             writeback_enabled: false,
+            // The drive doesn't write
+            write_protect_removable: false,
             last_ejected: None,
         }
     }

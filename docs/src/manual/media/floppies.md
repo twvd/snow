@@ -120,6 +120,17 @@ each image whose floppy has such changes, in a drive or kept.
 'Write changes to the file' writes the changes of the floppy to its image, when
 writeback is off.
 
+'Remove disk write-protect', at the top of the drive's menu, shows for a floppy
+that is write-protected: one mounted write-protected, or one whose image marks it
+so, such as a locked 2IMG or a MOOF marked write-protected. It removes the
+write-protect, as sliding the tab of a real floppy does, so the emulated Mac can
+write to the floppy. It doesn't turn writeback on. The emulated Mac sees the
+change when the floppy is inserted again: eject it, then use 'Re-insert last
+ejected floppy'. Loading its image again instead reads the write-protect back from
+the image. Once the Mac has written to the floppy, the next save, by writeback or
+'Write changes to the file', also clears the write-protect flag of a MOOF or 2IMG
+image. A floppy with flux tracks, which Snow can't write, keeps its write-protect.
+
 To save a floppy including any changes, use 'Save as...'. The floppy then uses the
 new image: its later changes, and writeback, go there, and the image it came from
 stays as it was. 'Save a copy as...' saves the floppy to a new image, and the floppy

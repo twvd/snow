@@ -1524,6 +1524,12 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::RemoveFloppyWriteProtect(bus, slot) => {
+                        if let Err(e) = self.remove_floppy_write_protect(&bus, &slot) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
                     EmulatorCommand::AddDevice(config) => {
                         if let Err(e) = self.add_device(&config) {
                             let label = self.slot_label(&config.bus, &config.slot);

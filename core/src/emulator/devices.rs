@@ -356,6 +356,12 @@ impl Emulator {
         })?
     }
 
+    pub(super) fn remove_floppy_write_protect(&mut self, bus: &str, slot: &str) -> Result<()> {
+        let drive = self.floppy_in(bus, slot)?;
+        let mut disk = drive.disk_mut().context("The drive holds no disk")?;
+        disk.remove_write_protect()
+    }
+
     pub(super) fn cdrom_set_folder(&mut self, bus: &str, slot: &str, folder: &Path) -> Result<()> {
         match self.device_function(bus, slot)? {
             FunctionMut::Cdrom(cdrom) => cdrom.set_folder(folder),

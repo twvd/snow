@@ -771,6 +771,7 @@ impl FloppyFunction for FloppyDrive {
             dirty: disk.is_some_and(|disk| disk.dirty),
             writeback_supported: disk.is_some_and(|disk| disk.can_write_back()),
             writeback_enabled: disk.is_some_and(|disk| disk.writeback),
+            write_protect_removable: disk.is_some_and(|disk| disk.write_protect_removable()),
             last_ejected: None,
         }
     }
@@ -1675,6 +1676,33 @@ mod tests {
             )
             .unwrap();
         assert!(drv.status().writeback_enabled);
+    }
+
+    #[test]
+    fn the_user_removes_the_write_protect_of_a_disk() {
+        let dir = TestDir::new("removewp");
+        let (_, mut drv) = loaded(&dir.moof(), true);
+        assert!(drv.status().write_protect_removable);
+        assert!(!drv.read_sense(DriveReg::WRTPRT as u8));
+        drv.disk_mut().unwrap().remove_write_protect().unwrap();
+        assert!(drv.read_sense(DriveReg::WRTPRT as u8));
+        assert!(!drv.status().write_protect_removable);
+        // Writeback stays off, and the user can turn it on
+        assert!(!drv.status().writeback_enabled);
+        assert!(drv.status().writeback_supported);
+        drv.disk_mut().unwrap().set_writeback(true).unwrap();
+    }
+
+    #[test]
+    fn a_flux_disk_keeps_its_write_protect() {
+        // Snow can't write flux tracks
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data = Moof::load(&flux_400k(), None).unwrap();
+        drv.disk_insert(FloppyDisk::bits(data, None, false));
+        assert!(!drv.status().write_protect_removable);
+        let e = drv.disk_mut().unwrap().remove_write_protect();
+        assert!(e.unwrap_err().to_string().contains("stays write-protected"));
+        assert!(drv.stream.disk().unwrap().write_protected);
     }
 
     #[test]
