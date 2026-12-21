@@ -140,6 +140,9 @@ pub struct CompactMacBus {
     /// Tracks the last values of the (16-bit) data bus to produce accurate
     /// echoes for open bus reads.
     openbus: [Byte; 2],
+
+    /// Native tick at which the last SCC access ended
+    scc_end: Ticks,
 }
 
 impl CompactMacBus {
@@ -218,6 +221,7 @@ impl CompactMacBus {
             plusmouse_rel_x: 0,
             plusmouse_rel_y: 0,
             openbus: Default::default(),
+            scc_end: 0,
         };
 
         bus.disable_memtest();
@@ -642,6 +646,22 @@ impl CompactMacBus {
             .native_waits(acc, |start| now + self.video.se_ram_cycle_end(start - now))
     }
 
+    /// Wait states of an SCC access on the Macintosh SE and Classic, and the
+    /// time at which it ends. The BBU holds /DTACK off for the SCC, to
+    /// separate two successive accesses (Designing Cards and Drivers for the
+    /// Macintosh II and Macintosh SE, 1987, table 13-2). An access ends 4 CPU
+    /// clocks later than one to the other devices, and starts at least 16
+    /// clocks after the previous one ended. These delays were obtained by
+    /// measurements on a real SE.
+    fn scc_waits(&self, acc: &BusAccess<Bus68000>) -> (Ticks, Ticks) {
+        let mut end = 0;
+        let waits = self.native_clock.native_waits(acc, |start| {
+            end = start.max(self.scc_end + 16) + 8;
+            end
+        });
+        (waits, end)
+    }
+
     /// A VPA cycle is synchronous with the E clock. Once the CPU has seen
     /// /VPA, it waits for E to be low, and the device transfers while E is
     /// high: the cycle ends with E, when the VIA ticks. In time from that
@@ -672,6 +692,14 @@ impl CompactMacBus {
         };
         match region {
             Region::Scsi => self.scsi_cycle(acc, w),
+            Region::Scc if self.model >= MacModel::SE => {
+                let (w, end) = self.scc_waits(&acc);
+                let response = self.scc_cycle(acc, w);
+                if !matches!(response, BusResponse::BusError) {
+                    self.scc_end = end;
+                }
+                response
+            }
             Region::Scc => self.scc_cycle(acc, w),
             // On the lower byte lane, at odd addresses
             Region::Iwm => {
