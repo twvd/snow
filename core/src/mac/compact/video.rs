@@ -173,26 +173,28 @@ impl Video {
     /// The memory controller runs RAM cycles of 4 CPU clocks (8 dots) back
     /// to back, on a grid that starts with every line. The video circuitry
     /// takes some of them to read the screen or the sound buffer, and the
-    /// CPU gets the others. The start of a line on the SE and Classic:
+    /// CPU gets the others. The start of a line:
     ///
     ///   dot in the line   0       8       16      24      32      40
     ///                     +-------+-------+-------+-------+-------+----
-    ///   visible           |  CPU  | video |  CPU  |  CPU  |  CPU  | video
+    ///   SE, visible       |  CPU  | video |  CPU  |  CPU  |  CPU  | video
+    ///   Plus, visible     |  CPU  | video |  CPU  | video |  CPU  | video
     ///   blanking          |  CPU  |  CPU  |  CPU  |  CPU  |  CPU  |  CPU
     ///
-    /// A video cycle reads two words of the screen, so one in four is enough
-    /// (Designing Cards and Drivers for the Macintosh II and Macintosh SE,
-    /// 1987, chapter 12, "RAM"). On every line, the last RAM cycle (dots 696
-    /// to 703) reads the sound buffer.
+    /// A video cycle reads two words of the screen on the SE, so one in four
+    /// is enough, and one word on the Plus (Designing Cards and Drivers for
+    /// the Macintosh II and Macintosh SE, 1987, chapter 12, "RAM"). On every
+    /// line, the last RAM cycle (dots 696 to 703) reads the sound buffer.
     ///
     /// A RAM access gets the first CPU cycle that starts at or after its own
     /// start, and ends with it. It takes 4 clocks, plus one wait state for
-    /// each clock it waits for that cycle. On a visible line, an access that
-    /// starts at dot 2 skips the video cycle at dot 8, gets the one at dot 16
-    /// and ends at dot 24. That is 11 clocks, 7 of them wait states.
+    /// each clock it waits for that cycle. On a visible line of the SE, an
+    /// access that starts at dot 2 skips the video cycle at dot 8, gets the
+    /// one at dot 16 and ends at dot 24. That is 11 clocks, 7 of them wait
+    /// states.
     ///
     /// Returns the CPU clocks from now to the end of the RAM cycle that an
-    /// access starting `cycles` clocks from now gets.
+    /// access starting `cycles` clocks from now gets, on the SE and Classic.
     pub fn se_ram_cycle_end(&self, cycles: Ticks) -> Ticks {
         let mut dots = (self.dots + 2 * cycles).next_multiple_of(8);
         while Self::ram_cycle_for_se_video(dots % FRAME_DOTS as u64) {
@@ -208,6 +210,25 @@ impl Video {
         let x = dots % H_DOTS as u64;
         let visible = dots >= FRAME_VISIBLE_OFFSET as u64 && x < H_VISIBLE_DOTS as u64;
         (visible && x % 32 == 8) || x == H_DOTS as u64 - 8
+    }
+
+    /// The same as se_ram_cycle_end(), on the Macintosh 128K, 512K and Plus,
+    /// whose video takes every other RAM cycle of a visible line
+    pub fn plus_ram_cycle_end(&self, cycles: Ticks) -> Ticks {
+        let mut dots = (self.dots + 2 * cycles).next_multiple_of(8);
+        while Self::ram_cycle_for_plus_video(dots % FRAME_DOTS as u64) {
+            dots += 8;
+        }
+        (dots + 8 - self.dots) / 2
+    }
+
+    /// On the Macintosh 128K, 512K and Plus: whether the RAM cycle that starts
+    /// at `dots` is for the video circuitry, to read the screen or the sound
+    /// buffer (see se_ram_cycle_end())
+    fn ram_cycle_for_plus_video(dots: u64) -> bool {
+        let x = dots % H_DOTS as u64;
+        let visible = dots >= FRAME_VISIBLE_OFFSET as u64 && x < H_VISIBLE_DOTS as u64;
+        (visible && x % 16 == 8) || x == H_DOTS as u64 - 8
     }
 
     /// Gets the current active scanline
@@ -492,6 +513,20 @@ mod tests {
         v.tick((FRAME_DOTS - FRAME_VISIBLE_OFFSET - 8) as Ticks, ())
             .unwrap();
         assert_eq!(v.se_ram_cycle_end(0), 8);
+    }
+
+    #[test]
+    fn plus_ram_cycles() {
+        let mut v = Video::default();
+        assert_eq!(v.plus_ram_cycle_end(0), 4);
+        assert_eq!(v.plus_ram_cycle_end(2), 8);
+        assert_eq!(v.plus_ram_cycle_end(345), 356);
+        // On a visible line, every other RAM cycle is the video's
+        v.tick(FRAME_VISIBLE_OFFSET as Ticks, ()).unwrap();
+        assert_eq!(v.plus_ram_cycle_end(0), 4);
+        assert_eq!(v.plus_ram_cycle_end(2), 12);
+        assert_eq!(v.plus_ram_cycle_end(8), 12);
+        assert_eq!(v.plus_ram_cycle_end(10), 20);
     }
 
     #[test]
