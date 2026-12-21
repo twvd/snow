@@ -620,6 +620,22 @@ impl CompactMacBus {
         (ram && !self.video.in_blanking_period() && !interleave).then_some(2)
     }
 
+    /// Wait states of a RAM access on the Macintosh SE and Classic. Their
+    /// memory controller, the BBU, runs RAM cycles on a fixed grid, two in
+    /// every 8 clocks, and the video and the sound take some of them. An
+    /// access gets the first RAM cycle from its start that they don't take,
+    /// and ends with it: the BBU asserts /DTACK in its S4 (Designing Cards and
+    /// Drivers for the Macintosh II and Macintosh SE, 1987, chapter 13,
+    /// "Accessing the Macintosh SE electronics").
+    fn ram_waits(&self, acc: &BusAccess<Bus68000>) -> Ticks {
+        if self.model < MacModel::SE {
+            return 0;
+        }
+        let now = self.native_clock.native_ticks();
+        self.native_clock
+            .native_waits(acc, |start| now + self.video.se_ram_cycle_end(start - now))
+    }
+
     /// A VPA cycle is synchronous with the E clock. Once the CPU has seen
     /// /VPA, it waits for E to be low, and the device transfers while E is
     /// high: the cycle ends with E, when the VIA ticks. In time from that
@@ -777,9 +793,13 @@ impl Bus<Address, Byte> for CompactMacBus {
             self.vpa_cycle(acc, region)
         } else {
             match region {
-                Region::Ram => bus_access_word(acc, 0, self, Self::ram_read, Self::ram_write),
+                Region::Ram => {
+                    let w = self.ram_waits(&acc);
+                    bus_access_word(acc, w, self, Self::ram_read, Self::ram_write)
+                }
                 Region::RamOverlay => {
-                    bus_access_word(acc, 0, self, Self::ram_read, Self::ram_write_overlay)
+                    let w = self.ram_waits(&acc);
+                    bus_access_word(acc, w, self, Self::ram_read, Self::ram_write_overlay)
                 }
                 Region::Rom => bus_access_word(acc, 0, self, Self::rom_read, Self::no_write),
                 Region::OpenBus => {

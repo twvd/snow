@@ -170,6 +170,30 @@ impl Video {
         self.dots_to_edge().div_ceil(2)
     }
 
+    /// On the Macintosh SE and Classic: CPU cycles from now to the end of
+    /// the RAM cycle that a RAM access starting `cycles` CPU cycles from now
+    /// gets. RAM cycles last 4 CPU cycles (8 dots), on a fixed grid, and the
+    /// access gets the first one from its start that the video and the
+    /// sound don't take.
+    pub fn se_ram_cycle_end(&self, cycles: Ticks) -> Ticks {
+        let mut dots = (self.dots + 2 * cycles).next_multiple_of(8);
+        while Self::se_fetch_cycle(dots % FRAME_DOTS as u64) {
+            dots += 8;
+        }
+        (dots + 8 - self.dots) / 2
+    }
+
+    /// On the Macintosh SE and Classic: whether the video or the sound takes
+    /// the RAM cycle that starts at `dots`. During the visible part of a line,
+    /// the video takes one RAM cycle in four, from the second, to read two
+    /// words. The sound takes the last one of every line, to read the word of
+    /// the sound buffer.
+    fn se_fetch_cycle(dots: u64) -> bool {
+        let x = dots % H_DOTS as u64;
+        let visible = dots >= FRAME_VISIBLE_OFFSET as u64 && x < H_VISIBLE_DOTS as u64;
+        (visible && x % 32 == 8) || x == H_DOTS as u64 - 8
+    }
+
     /// Gets the current active scanline
     pub fn get_scanline(&self) -> usize {
         (self.dots / H_DOTS as u64).try_into().unwrap()
@@ -431,6 +455,27 @@ mod tests {
             assert!(v.in_hblank());
             v.tick(192, ()).unwrap();
         }
+    }
+
+    #[test]
+    fn se_ram_cycles() {
+        let mut v = Video::default();
+        // In the vertical blanking, every RAM cycle is free but the last of
+        // the line, which is the sound's
+        assert_eq!(v.se_ram_cycle_end(0), 4);
+        assert_eq!(v.se_ram_cycle_end(1), 8);
+        assert_eq!(v.se_ram_cycle_end(4), 8);
+        assert_eq!(v.se_ram_cycle_end(345), 356);
+        // On a visible line, the second RAM cycle of every four is the video's
+        v.tick(FRAME_VISIBLE_OFFSET as Ticks, ()).unwrap();
+        assert_eq!(v.se_ram_cycle_end(0), 4);
+        assert_eq!(v.se_ram_cycle_end(2), 12);
+        assert_eq!(v.se_ram_cycle_end(8), 12);
+        assert_eq!(v.se_ram_cycle_end(17), 28);
+        // From the last line to the first one of the next frame
+        v.tick((FRAME_DOTS - FRAME_VISIBLE_OFFSET - 8) as Ticks, ())
+            .unwrap();
+        assert_eq!(v.se_ram_cycle_end(0), 8);
     }
 
     #[test]

@@ -506,9 +506,8 @@ impl MacModel {
         match self {
             // 50/50 ratio for early macs
             Self::Early128K | Self::Early512K | Self::Early512Ke | Self::Plus => cycles % 8 >= 4,
-            // 75/25 for SE and onwards
-            Self::SE | Self::SeFdhd | Self::Classic => cycles % 16 >= 4,
-            // No interleave for Portable, MacII (and probably onwards)
+            // The SE and Classic have their own RAM timing (CompactMacBus::ram_waits). No
+            // interleave for Portable, MacII (and probably onwards)
             _ => true,
         }
     }
@@ -804,29 +803,6 @@ mod tests {
             assert!(m.ram_interleave_cpu(6));
             assert!(m.ram_interleave_cpu(7));
             assert!(!m.ram_interleave_cpu(8));
-        }
-    }
-
-    #[test]
-    fn interleave_se_classic() {
-        for m in &[MacModel::SE, MacModel::Classic] {
-            assert!(!m.ram_interleave_cpu(0));
-            assert!(!m.ram_interleave_cpu(1));
-            assert!(!m.ram_interleave_cpu(2));
-            assert!(!m.ram_interleave_cpu(3));
-            assert!(m.ram_interleave_cpu(4));
-            assert!(m.ram_interleave_cpu(5));
-            assert!(m.ram_interleave_cpu(6));
-            assert!(m.ram_interleave_cpu(7));
-            assert!(m.ram_interleave_cpu(8));
-            assert!(m.ram_interleave_cpu(9));
-            assert!(m.ram_interleave_cpu(10));
-            assert!(m.ram_interleave_cpu(11));
-            assert!(m.ram_interleave_cpu(12));
-            assert!(m.ram_interleave_cpu(13));
-            assert!(m.ram_interleave_cpu(14));
-            assert!(m.ram_interleave_cpu(15));
-            assert!(!m.ram_interleave_cpu(16));
         }
     }
 }
