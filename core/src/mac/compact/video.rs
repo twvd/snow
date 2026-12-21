@@ -194,6 +194,25 @@ impl Video {
         (visible && x % 32 == 8) || x == H_DOTS as u64 - 8
     }
 
+    /// On the Macintosh 128K, 512K and Plus: the same as se_ram_cycle_end(),
+    /// with the video taking every other RAM cycle of the visible part of a
+    /// line, to read one word.
+    pub fn plus_ram_cycle_end(&self, cycles: Ticks) -> Ticks {
+        let mut dots = (self.dots + 2 * cycles).next_multiple_of(8);
+        while Self::plus_fetch_cycle(dots % FRAME_DOTS as u64) {
+            dots += 8;
+        }
+        (dots + 8 - self.dots) / 2
+    }
+
+    /// On the Macintosh 128K, 512K and Plus: whether the video or the sound
+    /// takes the RAM cycle that starts at `dots`
+    fn plus_fetch_cycle(dots: u64) -> bool {
+        let x = dots % H_DOTS as u64;
+        let visible = dots >= FRAME_VISIBLE_OFFSET as u64 && x < H_VISIBLE_DOTS as u64;
+        (visible && x % 16 == 8) || x == H_DOTS as u64 - 8
+    }
+
     /// Gets the current active scanline
     pub fn get_scanline(&self) -> usize {
         (self.dots / H_DOTS as u64).try_into().unwrap()
@@ -476,6 +495,20 @@ mod tests {
         v.tick((FRAME_DOTS - FRAME_VISIBLE_OFFSET - 8) as Ticks, ())
             .unwrap();
         assert_eq!(v.se_ram_cycle_end(0), 8);
+    }
+
+    #[test]
+    fn plus_ram_cycles() {
+        let mut v = Video::default();
+        assert_eq!(v.plus_ram_cycle_end(0), 4);
+        assert_eq!(v.plus_ram_cycle_end(2), 8);
+        assert_eq!(v.plus_ram_cycle_end(345), 356);
+        // On a visible line, every other RAM cycle is the video's
+        v.tick(FRAME_VISIBLE_OFFSET as Ticks, ()).unwrap();
+        assert_eq!(v.plus_ram_cycle_end(0), 4);
+        assert_eq!(v.plus_ram_cycle_end(2), 12);
+        assert_eq!(v.plus_ram_cycle_end(8), 12);
+        assert_eq!(v.plus_ram_cycle_end(10), 20);
     }
 
     #[test]
