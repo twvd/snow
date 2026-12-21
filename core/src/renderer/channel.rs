@@ -6,9 +6,9 @@ use anyhow::Result;
 use super::{DisplayBuffer, FRAME_QUEUE_LEN, FrameReceiver};
 use crate::tickable::Ticks;
 
-/// The machine's time on the host's clock, as the pacer last held it there: a count of
-/// native ticks, when the machine was due to reach it, and the seconds per tick
-pub type MachineClock = (Ticks, Instant, f64);
+/// The pacer's latest mapping from emulated time to the host clock: a native tick count,
+/// when it is due on the host, and the seconds per tick with and without the audio trim
+pub type MachineClock = (Ticks, Instant, f64, f64);
 
 thread_local! {
     /// The machine's time on the host's clock, while the machine is paced
@@ -31,7 +31,7 @@ pub fn set_clock(clock: Option<MachineClock>) {
 /// When the machine was due to reach `ticks` on the host's clock, or now without them
 fn due_at(ticks: Option<Ticks>) -> Instant {
     let now = Instant::now();
-    let (Some(ticks), Some((at, due, per_tick))) = (ticks, CLOCK.get()) else {
+    let (Some(ticks), Some((at, due, per_tick, _))) = (ticks, CLOCK.get()) else {
         return now;
     };
     let seconds = (ticks as f64 - at as f64) * per_tick;
@@ -74,7 +74,7 @@ impl ChannelRenderer {
     /// False while the frontend has as many frames waiting as it takes, so that
     /// rendering a new one can be skipped
     pub fn frame_wanted(&self) -> bool {
-        self.channel.lock().unwrap().len() < QUEUE_LEN.get()
+        self.channel.lock().unwrap().frames.len() < QUEUE_LEN.get()
     }
 
     /// Tells the machine's time, in its native ticks, at which the next frame is rendered,
@@ -87,11 +87,19 @@ impl ChannelRenderer {
     pub fn update(&mut self) -> Result<()> {
         let new_buffer = self.displaybuffer.new_from_this();
         let mut buffer = std::mem::replace(&mut self.displaybuffer, new_buffer);
-        buffer.due = Some(due_at(self.at.take()));
+        let ticks = self.at.take();
+        buffer.due = Some(due_at(ticks));
+        buffer.machine_time = ticks.zip(CLOCK.get().map(|(_, _, _, nominal)| nominal));
         let dropped = {
             let mut queue = self.channel.lock().unwrap();
-            queue.push_back(buffer);
-            (queue.len() > FRAME_QUEUE_LEN).then(|| queue.pop_front())
+            queue.frames.push_back(buffer);
+            let dropped = (queue.frames.len() > FRAME_QUEUE_LEN)
+                .then(|| queue.frames.pop_front())
+                .flatten();
+            if dropped.is_some() {
+                queue.dropped += 1;
+            }
+            dropped
         };
         // Freed after the lock is let go
         drop(dropped);
@@ -109,7 +117,7 @@ mod tests {
         let frames = renderer.get_receiver();
         let start = Instant::now();
         // A machine of 1000 ticks a second, due at tick 1000 one second from now
-        set_clock(Some((1000, start + Duration::from_secs(1), 0.001)));
+        set_clock(Some((1000, start + Duration::from_secs(1), 0.001, 0.001)));
 
         renderer.set_time(1500);
         renderer.update().unwrap();
@@ -118,22 +126,34 @@ mod tests {
         renderer.set_time(500);
         renderer.update().unwrap();
         assert!(!renderer.frame_wanted());
-        let dues: Vec<_> = frames.lock().unwrap().iter().map(|f| f.due()).collect();
+        let dues: Vec<_> = frames
+            .lock()
+            .unwrap()
+            .frames
+            .iter()
+            .map(|f| f.due())
+            .collect();
         assert_eq!(dues[0], Some(start + Duration::from_millis(1500)));
         assert_eq!(dues[1], Some(start + Duration::from_millis(500)));
+        // Stamped with the tick count and seconds per tick
+        assert_eq!(
+            frames.lock().unwrap().frames[1].machine_time(),
+            Some((500, 0.001))
+        );
 
         // A third pushes out the oldest
         renderer.update().unwrap();
-        assert_eq!(frames.lock().unwrap().len(), FRAME_QUEUE_LEN);
+        assert_eq!(frames.lock().unwrap().frames.len(), FRAME_QUEUE_LEN);
+        assert_eq!(frames.lock().unwrap().dropped, 1);
 
         // Not paced: one frame waits, due as it's made
         set_clock(None);
-        frames.lock().unwrap().clear();
+        frames.lock().unwrap().frames.clear();
         renderer.set_time(500);
         let before = Instant::now();
         renderer.update().unwrap();
         assert!(!renderer.frame_wanted());
-        let due = frames.lock().unwrap()[0].due().unwrap();
+        let due = frames.lock().unwrap().frames[0].due().unwrap();
         assert!(due >= before);
     }
 }

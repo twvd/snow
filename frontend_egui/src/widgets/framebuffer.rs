@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use snow_core::mac::MacModel;
 use snow_core::renderer::{DisplayBuffer, FrameReceiver};
 use std::collections::VecDeque;
+
+use crate::frame_stats::FrameStats;
 use std::fmt::Display;
 use std::sync::Arc;
 use strum::EnumIter;
@@ -46,6 +48,8 @@ pub struct FramebufferWidget {
     frame_recv: Option<FrameReceiver>,
     /// Frames from the emulator not yet due on screen, oldest first
     pending: VecDeque<DisplayBuffer>,
+    /// Frame pacing statistics, if enabled by `SNOW_FRAME_STATS`
+    stats: Option<FrameStats>,
     viewport_texture: egui::TextureHandle,
     pub scale: f32,
     pub scaling_algorithm: ScalingAlgorithm,
@@ -66,6 +70,7 @@ impl FramebufferWidget {
             frame: None,
             frame_recv: None,
             pending: VecDeque::new(),
+            stats: FrameStats::from_env(),
             viewport_texture: egui_ctx.load_texture(
                 "viewport",
                 egui::ColorImage::filled([0, 0], egui::Color32::BLACK),
@@ -110,13 +115,32 @@ impl FramebufferWidget {
 
     pub fn draw(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> egui::Response {
         if let Some(recv) = &self.frame_recv {
-            self.pending.extend(recv.lock().unwrap().drain(..));
+            let received = self.pending.len();
+            let dropped = {
+                let mut queue = recv.lock().unwrap();
+                self.pending.extend(queue.frames.drain(..));
+                queue.dropped
+            };
+            if let Some(stats) = &mut self.stats {
+                if let Some(redraw) = crate::frame_choice::redraw()
+                    && let Some(report) = stats.note_redraw(redraw, dropped, self.display_size)
+                {
+                    if let Some(setup) = report.setup {
+                        log::info!("{setup}");
+                    }
+                    log::info!("{}", report.line);
+                }
+                for frame in self.pending.range(received..) {
+                    stats.note_received(frame.due(), frame.machine_time());
+                }
+            }
         }
         // The newest frame that's due by the cutoff. One that isn't waits for a later
         // redraw. Without the display's refreshes, a frame is drawn once it's due.
         let now = std::time::Instant::now();
         let cutoff = crate::frame_choice::cutoff().unwrap_or(now);
         let mut new_frame = None;
+        let mut passed_over = 0;
         while let Some(frame) = self.pending.front() {
             if frame.due().is_some_and(|due| due > cutoff)
                 // Against a clock gone wrong, never more than a few frames behind
@@ -124,7 +148,15 @@ impl FramebufferWidget {
             {
                 break;
             }
+            if new_frame.is_some() {
+                passed_over += 1;
+            }
             new_frame = self.pending.pop_front();
+        }
+        if let Some(stats) = &mut self.stats
+            && let Some(frame) = &new_frame
+        {
+            stats.note_shown(frame.due(), passed_over);
         }
         if let Some(due) = self.pending.front().and_then(DisplayBuffer::due) {
             ui.ctx()

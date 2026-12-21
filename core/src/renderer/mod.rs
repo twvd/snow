@@ -114,7 +114,16 @@ pub fn null_audio_sink() -> Box<dyn AudioSink> {
 /// Where a frontend picks up the frames of a display.
 ///
 /// The finished frames not taken yet, oldest first, at most [`FRAME_QUEUE_LEN`]
-pub type FrameReceiver = Arc<Mutex<std::collections::VecDeque<DisplayBuffer>>>;
+pub type FrameReceiver = Arc<Mutex<FrameQueue>>;
+
+/// A display's frames waiting to be displayed
+#[derive(Default)]
+pub struct FrameQueue {
+    /// Finished frames, oldest first
+    pub frames: std::collections::VecDeque<DisplayBuffer>,
+    /// Total frames dropped because the queue was full
+    pub dropped: u64,
+}
 
 /// Frames that wait for the frontend at most.
 ///
@@ -130,6 +139,9 @@ pub struct DisplayBuffer {
     frame: Vec<u8>,
     /// When the frame is due on screen, once finished
     pub(crate) due: Option<Instant>,
+    /// Tick count when the frame was rendered, and seconds per tick without the audio
+    /// trim; None if the pacer isn't running
+    pub(crate) machine_time: Option<(crate::tickable::Ticks, f64)>,
 }
 
 impl DisplayBuffer {
@@ -142,6 +154,7 @@ impl DisplayBuffer {
             height,
             frame: Self::allocate_buffer(width, height),
             due: None,
+            machine_time: None,
         }
     }
 
@@ -158,12 +171,19 @@ impl DisplayBuffer {
             height: self.height,
             frame: Self::allocate_buffer(self.width, self.height),
             due: None,
+            machine_time: None,
         }
     }
 
     /// When the frame is due on screen, by the machine's time on the host's clock
     pub const fn due(&self) -> Option<Instant> {
         self.due
+    }
+
+    /// Tick count when the frame was rendered, and seconds per tick without the audio
+    /// trim; None if the pacer isn't running
+    pub const fn machine_time(&self) -> Option<(crate::tickable::Ticks, f64)> {
+        self.machine_time
     }
 
     pub fn width(&self) -> u16 {

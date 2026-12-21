@@ -440,11 +440,11 @@ mod tests {
         let saved = serde_json::to_string(&Video::default()).unwrap();
         let mut video: Video = serde_json::from_str(&saved).unwrap();
         let frames = video.frames();
-        assert!(frames.lock().unwrap().is_empty());
+        assert!(frames.lock().unwrap().frames.is_empty());
 
         // The machine draws the last frame again once a state is loaded
         video.render().unwrap();
-        let frame = frames.lock().unwrap().pop_front().unwrap();
+        let frame = frames.lock().unwrap().frames.pop_front().unwrap();
         assert_eq!(
             (usize::from(frame.width()), usize::from(frame.height())),
             (H_VISIBLE_DOTS, V_VISIBLE_LINES)

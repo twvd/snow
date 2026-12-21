@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 /// Where the times of the refreshes come from
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Source {
+pub enum Source {
     DisplayLink,
     #[cfg(windows)]
     Compositor,
@@ -49,27 +49,52 @@ impl Source {
     }
 }
 
+/// Timing of a redraw
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Redraw {
+    /// When the redraw started
+    pub start: Instant,
+    /// The refresh this redraw targets, and its timing source; None if refresh timing is
+    /// unknown
+    pub refresh: Option<(Instant, Source)>,
+}
+
+impl Redraw {
+    /// Frames due by this time are drawn in this redraw
+    pub fn cutoff(self) -> Option<Instant> {
+        let (refresh, source) = self.refresh?;
+        cutoff_of(refresh, source)
+    }
+}
+
 thread_local! {
-    /// The cutoff of the redraw going on
-    static CUTOFF: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The current redraw
+    static REDRAW: Cell<Option<Redraw>> = const { Cell::new(None) };
 }
 
 /// The time a frame must be due by to be drawn in this redraw, or None without the
 /// display's refreshes
 pub fn cutoff() -> Option<Instant> {
-    CUTOFF.get()
+    REDRAW.get().and_then(Redraw::cutoff)
+}
+
+/// The current redraw, or None before the first one
+pub fn redraw() -> Option<Redraw> {
+    REDRAW.get()
 }
 
 /// Takes the start of a redraw: for the estimate of the refreshes, and to take the
 /// redraw's cutoff
 pub fn note_redraw(start: Instant) {
     ESTIMATE.with(|e| e.note(start));
-    CUTOFF.set(cutoff_at(start));
+    REDRAW.set(Some(Redraw {
+        start,
+        refresh: refresh_at(start),
+    }));
 }
 
-/// The cutoff of a redraw that starts at `start`
-fn cutoff_at(start: Instant) -> Option<Instant> {
-    let (refresh, source) = refresh_at(start)?;
+/// The cutoff for a redraw targeting `refresh`
+fn cutoff_of(refresh: Instant, source: Source) -> Option<Instant> {
     let offset = source.cutoff_offset();
     let off = Duration::from_micros(offset.unsigned_abs());
     if offset >= 0 {
@@ -77,6 +102,19 @@ fn cutoff_at(start: Instant) -> Option<Instant> {
     } else {
         refresh.checked_sub(off)
     }
+}
+
+/// The display's refresh period, from the first source available: the display link, the
+/// compositor, or the redraw-timing estimate once it has settled
+pub fn refresh_period() -> Option<Duration> {
+    if let Some((_, period)) = crate::frame_pacer::last_refresh() {
+        return Some(period);
+    }
+    #[cfg(windows)]
+    if let Some((_, period)) = crate::dwm_timing::refresh_grid() {
+        return Some(period);
+    }
+    ESTIMATE.with(|e| e.settled().then(|| Duration::from_secs_f64(e.period.get())))
 }
 
 /// The refresh nearest the start of a redraw, and where its time came from

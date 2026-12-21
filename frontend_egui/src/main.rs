@@ -24,6 +24,7 @@ mod emulator;
 mod frame_choice;
 #[cfg(target_os = "macos")]
 mod frame_pacer;
+mod frame_stats;
 #[cfg(not(target_os = "macos"))]
 mod frame_pacer {
     /// Elsewhere, vsync paces the redraws
