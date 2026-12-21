@@ -626,7 +626,12 @@ impl CompactMacBus {
     /// their CPU accesses also wait for an access point in the blanking comes
     /// from the equations of their timing PAL, and is not checked on a real
     /// machine yet.
+    ///
+    /// When overclocking, the RAM cycles are not modelled.
     fn ram_waits(&self, acc: &BusAccess<Bus68000>) -> Ticks {
+        if self.native_clock.is_overclocking() {
+            return 0;
+        }
         let now = self.native_clock.native_ticks();
         self.native_clock.native_waits(acc, |start| {
             now + if self.model >= MacModel::SE {
