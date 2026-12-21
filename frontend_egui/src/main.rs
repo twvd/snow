@@ -27,7 +27,7 @@ mod frame_pacer;
 mod frame_stats;
 #[cfg(not(target_os = "macos"))]
 mod frame_pacer {
-    /// Elsewhere, vsync paces the redraws
+    /// Elsewhere, vsync paces the redraws, or on Windows the compositor (dwm_timing)
     pub struct FramePacer;
 
     impl FramePacer {
@@ -190,13 +190,16 @@ fn main() -> eframe::Result {
     // On macOS, a display link paces the redraws instead of vsync, which would
     // hold up input. See frame_pacer.
     let frame_pacer = frame_pacer::FramePacer::new();
+    // On Windows, the compositor paces the redraws in place of vsync, unless SNOW_DWM_FLUSH=0
+    let compositor_paces =
+        cfg!(windows) && std::env::var("SNOW_DWM_FLUSH").map_or(true, |v| v != "0");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(eframe::icon_data::from_png_bytes(SNOW_ICON).expect("Icon is not valid PNG"))
             .with_inner_size([1000.0, 750.0])
             .with_drag_and_drop(true),
-        vsync: frame_pacer.is_none(),
+        vsync: frame_pacer.is_none() && !compositor_paces,
         ..Default::default()
     };
 
@@ -240,6 +243,9 @@ fn main() -> eframe::Result {
         pacer: Option<frame_pacer::FramePacer>,
         /// A redraw held back by the frame pacer until the next refresh
         held_redraw: Option<winit::window::WindowId>,
+        /// Whether the compositor paces the redraws (dwm_timing::flush), in place of vsync
+        #[cfg(windows)]
+        compositor_paces: bool,
     }
 
     impl AppWrapper<'_> {
@@ -255,6 +261,16 @@ fn main() -> eframe::Result {
                 window_id,
                 winit::event::WindowEvent::RedrawRequested,
             );
+            // On Windows, the compositor paces the redraws: wait for its next refresh after
+            // drawing, so that input arriving meanwhile is read before the next redraw, which
+            // is asked for at once and starts right after the refresh
+            #[cfg(windows)]
+            if self.compositor_paces
+                && crate::dwm_timing::flush()
+                && let Some(ctx) = self.egui_ctx.get()
+            {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -376,6 +392,8 @@ fn main() -> eframe::Result {
         egui_ctx: egui_ctx_cell,
         pacer: frame_pacer,
         held_redraw: None,
+        #[cfg(windows)]
+        compositor_paces,
     })?;
 
     Ok(())

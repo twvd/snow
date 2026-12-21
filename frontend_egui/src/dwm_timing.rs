@@ -5,12 +5,33 @@
 //! does, in QueryPerformanceCounter units, which are converted to `Instant`s
 //! here. With several displays, these are the refreshes the compositor keeps
 //! to, those of the main display.
+//!
+//! The compositor also paces the redraws ([`flush`]), in place of vsync.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+/// Waits for the compositor's next refresh, after a redraw, so that the next one starts
+/// right after it. Returns whether it waited.
+///
+/// With vsync, the buffer swap of a window the compositor presents doesn't block at a
+/// fixed point of the refresh, so the redraws drift against the refreshes, and a frame
+/// chosen for one refresh can land on the one before or after it. Without vsync, waiting
+/// here instead holds each redraw to the start of a refresh, at one per refresh at most.
+///
+/// The wait comes after drawing, not before: input reaches the emulator only in a redraw,
+/// and input arriving during the wait is then read before the next one.
+pub fn flush() -> bool {
+    let start = Instant::now();
+    // SAFETY: takes no arguments; fails only without the compositor, when it returns
+    // at once
+    let result = unsafe { DwmFlush() };
+    // It may also return at once, as for a minimized window
+    result >= 0 && start.elapsed() >= Duration::from_micros(500)
+}
 
 /// QueryPerformanceCounter's ticks per second, which are fixed at boot
 fn qpc_frequency() -> Option<u64> {
