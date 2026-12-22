@@ -1223,6 +1223,40 @@ mod tests {
         assert_eq!(phase(&mut esp), PHASE_STATUS);
     }
 
+    /// The same sequence with the data out transfers driven through DACK, as the DaynaPORT driver does
+    #[test]
+    fn a_target_can_ask_for_a_second_data_out_phase_by_dack() {
+        let (mut esp, _) = esp_with_slow_target();
+        // Select without ATN through DMA: the 6-byte CDB is sent as three DACK words.
+        set_count(&mut esp, 6);
+        command(&mut esp, 0xC1);
+        assert!(esp.get_drq());
+        for pair in [[0x0D, 0], [0, 0], [12, 0]] {
+            esp.dack_write(pair);
+        }
+        esp.read(REG_INTR).unwrap();
+        assert_eq!(phase(&mut esp), PHASE_DATA_OUT);
+        assert_eq!(esp.bus.dataout_len, 4);
+
+        set_count(&mut esp, 4);
+        command(&mut esp, 0x90);
+        assert!(esp.get_drq());
+        for pair in [[1, 2], [3, 4]] {
+            esp.dack_write(pair);
+        }
+        assert_eq!(phase(&mut esp), PHASE_DATA_OUT);
+        assert_eq!(esp.bus.dataout_len, 8);
+        esp.read(REG_INTR).unwrap();
+
+        set_count(&mut esp, 8);
+        command(&mut esp, 0x90);
+        assert!(esp.get_drq());
+        for pair in [[1, 2], [3, 4], [5, 6], [7, 8]] {
+            esp.dack_write(pair);
+        }
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+    }
+
     #[test]
     fn failed_command_after_data_out_disconnects() {
         let (mut esp, image) = esp_with_disk();
