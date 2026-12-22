@@ -23,6 +23,8 @@ pub const SLOW_BLOCKSIZE: usize = 512;
 pub struct SlowState {
     /// A read is waiting for the test
     pub reading: bool,
+    /// Whether the pending command should answer with data out
+    pub pending_dataout: bool,
     /// Data to complete the read with, set by the test
     pub release: Option<Vec<u8>>,
     /// Times a pending read was aborted
@@ -121,6 +123,7 @@ impl ScsiTarget for SlowTarget {
         let mut state = self.state.lock().unwrap();
         assert!(!state.reading, "read while another one is pending");
         state.reading = true;
+        state.pending_dataout = false;
         drop(state);
         Ok(ScsiCmdResult::Pending)
     }
@@ -130,8 +133,13 @@ impl ScsiTarget for SlowTarget {
         assert!(state.reading, "poll without a pending read");
         let data = state.release.take()?;
         state.reading = false;
+        let pending_dataout = std::mem::take(&mut state.pending_dataout);
         drop(state);
-        Some(Ok(ScsiCmdResult::DataIn(data)))
+        Some(Ok(if pending_dataout {
+            ScsiCmdResult::DataOut(data.len())
+        } else {
+            ScsiCmdResult::DataIn(data)
+        }))
     }
 
     fn wait_pending(&mut self) -> Result<ScsiCmdResult> {
@@ -142,30 +150,52 @@ impl ScsiTarget for SlowTarget {
             .take()
             .expect("wait would block forever: the test released no data");
         state.reading = false;
+        let pending_dataout = std::mem::take(&mut state.pending_dataout);
         drop(state);
-        Ok(ScsiCmdResult::DataIn(data))
+        Ok(if pending_dataout {
+            ScsiCmdResult::DataOut(data.len())
+        } else {
+            ScsiCmdResult::DataIn(data)
+        })
     }
 
     fn abort_pending(&mut self) {
         let mut state = self.state.lock().unwrap();
         assert!(state.reading, "abort without a pending read");
         state.reading = false;
+        state.pending_dataout = false;
         state.release = None;
         state.aborts += 1;
     }
 
     fn write(&mut self, _block_offset: usize, _data: &[u8]) {}
 
-    /// $0D takes 4 bytes of data out, and then, from the same command, 8 more: two data out phases
+    /// Test commands for repeated and pending data-out phases
     fn specific_cmd(&mut self, cmd: &[u8], outdata: Option<&[u8]>) -> Result<ScsiCmdResult> {
-        if cmd[0] != 0x0D {
-            bail!("not supported");
+        match cmd[0] {
+            0x0D => Ok(match outdata.map(<[u8]>::len) {
+                None => ScsiCmdResult::DataOut(4),
+                Some(4) => ScsiCmdResult::DataOut(8),
+                Some(_) => ScsiCmdResult::Status(STATUS_GOOD),
+            }),
+            0x0E => match outdata {
+                None => Ok(ScsiCmdResult::DataOut(4)),
+                Some(data) if data.len() == 4 => {
+                    let mut state = self.state.lock().unwrap();
+                    assert!(!state.reading, "read while another one is pending");
+                    state.reading = true;
+                    state.pending_dataout = true;
+                    drop(state);
+                    Ok(ScsiCmdResult::Pending)
+                }
+                Some(_) => Ok(ScsiCmdResult::Status(STATUS_GOOD)),
+            },
+            0x0F => Ok(match outdata {
+                None => ScsiCmdResult::DataOut(1),
+                Some(_) => ScsiCmdResult::Status(STATUS_GOOD),
+            }),
+            _ => bail!("not supported"),
         }
-        Ok(match outdata.map(<[u8]>::len) {
-            None => ScsiCmdResult::DataOut(4),
-            Some(4) => ScsiCmdResult::DataOut(8),
-            Some(_) => ScsiCmdResult::Status(STATUS_GOOD),
-        })
     }
 }
 
