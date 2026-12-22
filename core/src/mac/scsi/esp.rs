@@ -249,7 +249,11 @@ impl Esp {
     /// One DMA write cycle: a word on a 16-bit DMA bus, as (DB7-0, DB15-8).
     /// Only DB7-0 is taken for the last byte of a transfer (p.26).
     pub fn dack_write(&mut self, data: [u8; 2]) {
+        let phase = self.phase();
         self.write_dma(data[0]);
+        if self.phase() != phase {
+            return;
+        }
         if self.dma16 && !(self.dma && self.tc == 0) {
             self.write_dma(data[1]);
         }
@@ -667,9 +671,17 @@ impl Esp {
     /// The target has run the command (now, or in the background) and asks
     /// for the next phase
     fn target_answered(&mut self, result: Result<CmdOutcome>) {
+        let continues_dataout =
+            self.phase() == PHASE_DATA_OUT && ((self.dma && self.tc > 0) || !self.fifo.is_empty());
         match result {
             Ok(CmdOutcome::Status) => self.set_phase(PHASE_STATUS),
             Ok(CmdOutcome::DataIn) => self.set_phase(PHASE_DATA_IN),
+            Ok(CmdOutcome::DataOut(_)) if continues_dataout => {
+                // Another data out phase is part of the current transfer, not
+                // a phase change which ends it with an interrupt.
+                self.dma_xfer = self.dma && self.tc > 0;
+                return;
+            }
             Ok(CmdOutcome::DataOut(_)) => self.set_phase(PHASE_DATA_OUT),
             // The target holds the bus until the command completes: no phase
             // change and no interrupt yet (tick()). It does so even when the
@@ -1349,6 +1361,47 @@ mod tests {
         esp.dma = true;
         esp.tc = 0;
         esp.transfer_info();
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+        assert_eq!(esp.fifo_len(), 0);
+        assert!(esp.get_irq());
+    }
+
+    #[test]
+    fn pending_dataout_answer_continues_without_interrupt() {
+        let (mut esp, state) = esp_with_slow_target();
+        select(&mut esp, &[0x0E, 0, 0, 0, 12, 0]);
+        set_count(&mut esp, 12);
+        command(&mut esp, 0x90);
+
+        for pair in [[1, 2], [3, 4]] {
+            esp.dack_write(pair);
+        }
+        assert_eq!(esp.tc, 8);
+        assert!(!esp.get_irq());
+        assert!(!esp.get_drq());
+
+        state.lock().unwrap().release = Some(vec![0; 8]);
+        esp.tick(1, &TestContext).unwrap();
+        assert_eq!(phase(&mut esp), PHASE_DATA_OUT);
+        assert_eq!(esp.bus.dataout_len, 8);
+        assert!(!esp.get_irq());
+        assert!(esp.get_drq());
+
+        for pair in [[5, 6], [7, 8], [9, 10], [11, 12]] {
+            esp.dack_write(pair);
+        }
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+        assert!(esp.get_irq());
+    }
+
+    #[test]
+    fn phase_change_stops_the_rest_of_a_dack_word() {
+        let (mut esp, _) = esp_with_slow_target();
+        select(&mut esp, &[0x0F, 0, 0, 0, 1, 0]);
+        set_count(&mut esp, 2);
+        command(&mut esp, 0x90);
+
+        esp.dack_write([1, 2]);
         assert_eq!(phase(&mut esp), PHASE_STATUS);
         assert_eq!(esp.fifo_len(), 0);
         assert!(esp.get_irq());
