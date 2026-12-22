@@ -694,18 +694,31 @@ impl Esp {
     }
 
     /// The initiator has delivered every byte the target asked for: run the
-    /// command with the collected data.
-    fn finish_dataout(&mut self) {
+    /// command with the collected data. Returns whether another data-out phase
+    /// continues the current transfer without an interrupt.
+    fn finish_dataout(&mut self) -> bool {
         if self.bus.cmdbuf.is_empty() {
             // Nothing to run the data against
             self.dataout_buf.clear();
-            return;
+            return false;
         }
 
         self.dma_xfer = false;
         let data = std::mem::take(&mut self.dataout_buf);
         let result = self.bus.cmd_run(Some(&data));
+        // A DMA transfer is complete only when both its count and FIFO are
+        // empty; preloaded FIFO bytes can outlive the transfer count.
+        let continues = (self.dma && self.tc > 0) || !self.fifo.is_empty();
+        if matches!(&result, Ok(CmdOutcome::DataOut(_))) && continues {
+            // Data out followed by data out is not a phase change. Keep the
+            // current transfer going until its count, FIFO, or a real phase
+            // change ends it (data sheet p.33).
+            self.set_phase(PHASE_DATA_OUT);
+            self.dma_xfer = self.dma && self.tc > 0;
+            return true;
+        }
         self.target_answered(result);
+        false
     }
 
     /// Waits for the command the target is running in the background, if any,
@@ -785,27 +798,34 @@ impl Esp {
                 self.raise_irq();
             }
             PHASE_DATA_OUT => {
-                let n = self.fifo.len().min(self.bus.dataout_len);
-                if n > 0 {
-                    for _ in 0..n {
-                        let b = self.fifo_pop();
-                        self.dataout_buf.push(b);
+                loop {
+                    let n = self.fifo.len().min(self.bus.dataout_len);
+                    if n > 0 {
+                        for _ in 0..n {
+                            let b = self.fifo_pop();
+                            self.dataout_buf.push(b);
+                        }
+                        // Bytes already in the FIFO don't count: in data out the
+                        // counter counts the DMA bytes (data sheet p.13)
+                        self.bus.dataout_len -= n;
                     }
-                    // Bytes already in the FIFO don't count: in data out the
-                    // counter counts the DMA bytes (data sheet p.13)
-                    self.bus.dataout_len -= n;
 
                     if self.bus.dataout_len == 0 {
-                        self.finish_dataout();
+                        if self.finish_dataout() && !self.fifo.is_empty() {
+                            // The target asked for more data out without a phase
+                            // change, and the FIFO can supply it in this command.
+                            continue;
+                        }
                         return;
                     }
-                }
-                if self.dma && self.tc > 0 {
-                    // The rest comes by DMA (write_dma)
-                    self.dma_xfer = true;
-                } else {
-                    self.intr |= INTR_BS;
-                    self.raise_irq();
+                    if self.dma && self.tc > 0 {
+                        // The rest comes by DMA (write_dma)
+                        self.dma_xfer = true;
+                    } else {
+                        self.intr |= INTR_BS;
+                        self.raise_irq();
+                    }
+                    return;
                 }
             }
             _ => {
@@ -820,9 +840,9 @@ impl Esp {
     /// (data sheet p.33). The sheet says that the FIFO may contain pad bytes
     /// after a phase change; they are not modelled, as nothing reads them.
     fn transfer_pad(&mut self) {
-        let n = self.tc;
         match self.phase() {
             PHASE_DATA_IN => {
+                let n = self.tc;
                 let discard = n.min(self.bus.responsebuf.len() as u32);
                 self.bus.responsebuf.drain(..discard as usize);
                 self.advance_tc(discard);
@@ -831,21 +851,31 @@ impl Esp {
                 }
             }
             PHASE_DATA_OUT => {
-                let from_fifo = self.fifo.len().min(self.bus.dataout_len);
-                self.dataout_buf.extend(self.fifo.drain(..from_fifo));
-                self.bus.dataout_len -= from_fifo;
+                loop {
+                    let n = self.tc;
+                    let from_fifo = self.fifo.len().min(self.bus.dataout_len);
+                    self.dataout_buf.extend(self.fifo.drain(..from_fifo));
+                    self.bus.dataout_len -= from_fifo;
 
-                let pad = self.bus.dataout_len.min(n as usize);
-                self.dataout_buf.resize(self.dataout_buf.len() + pad, 0);
-                self.bus.dataout_len -= pad;
-                self.advance_tc(pad as u32);
+                    let pad = self.bus.dataout_len.min(n as usize);
+                    self.dataout_buf.resize(self.dataout_buf.len() + pad, 0);
+                    self.bus.dataout_len -= pad;
+                    self.advance_tc(pad as u32);
 
-                if self.bus.dataout_len == 0 {
-                    self.finish_dataout();
-                    return;
+                    if self.bus.dataout_len == 0 {
+                        if self.finish_dataout()
+                            && (!self.fifo.is_empty() || (self.dma && self.tc > 0))
+                        {
+                            // Another data out phase is part of this transfer,
+                            // not a phase change that ends it.
+                            continue;
+                        }
+                        return;
+                    }
+                    break;
                 }
             }
-            _ => self.advance_tc(n),
+            _ => self.advance_tc(self.tc),
         }
         self.intr |= INTR_BS;
         self.raise_irq();
@@ -1255,6 +1285,73 @@ mod tests {
             esp.dack_write(pair);
         }
         assert_eq!(phase(&mut esp), PHASE_STATUS);
+    }
+
+    #[test]
+    fn one_dma_transfer_can_span_repeated_data_out_phases() {
+        let (mut esp, _) = esp_with_slow_target();
+        select(&mut esp, &[0x0D, 0, 0, 0, 12, 0]);
+        set_count(&mut esp, 12);
+        command(&mut esp, 0x90);
+        assert!(esp.get_drq());
+
+        for pair in [[1, 2], [3, 4]] {
+            esp.dack_write(pair);
+        }
+        assert_eq!(phase(&mut esp), PHASE_DATA_OUT);
+        assert_eq!(esp.bus.dataout_len, 8);
+        assert_eq!(esp.tc, 8);
+        assert!(!esp.get_irq());
+        assert!(esp.get_drq());
+
+        for pair in [[5, 6], [7, 8], [9, 10], [11, 12]] {
+            esp.dack_write(pair);
+        }
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+        assert!(esp.get_irq());
+    }
+
+    #[test]
+    fn one_fifo_transfer_can_span_repeated_data_out_phases() {
+        let (mut esp, _) = esp_with_slow_target();
+        select(&mut esp, &[0x0D, 0, 0, 0, 12, 0]);
+        for b in 1..=12 {
+            esp.write(REG_FIFO, b).unwrap();
+        }
+
+        command(&mut esp, 0x10);
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+        assert_eq!(esp.fifo_len(), 0);
+        assert!(esp.get_irq());
+    }
+
+    #[test]
+    fn one_dma_transfer_pad_can_span_repeated_data_out_phases() {
+        let (mut esp, _) = esp_with_slow_target();
+        select(&mut esp, &[0x0D, 0, 0, 0, 12, 0]);
+        set_count(&mut esp, 12);
+
+        command(&mut esp, 0x98);
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+        assert_eq!(esp.tc, 0);
+        assert!(esp.get_irq());
+    }
+
+    #[test]
+    fn dma_transfer_waits_for_fifo_after_count_expires() {
+        let (mut esp, _) = esp_with_slow_target();
+        select(&mut esp, &[0x0D, 0, 0, 0, 12, 0]);
+        for b in 1..=12 {
+            esp.write(REG_FIFO, b).unwrap();
+        }
+
+        // The count has expired, but the FIFO still holds the second phase.
+        esp.dma = true;
+        esp.tc = 0;
+        esp.transfer_info();
+        assert_eq!(phase(&mut esp), PHASE_STATUS);
+        assert_eq!(esp.fifo_len(), 0);
+        assert!(esp.get_irq());
     }
 
     #[test]
