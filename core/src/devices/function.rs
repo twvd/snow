@@ -502,6 +502,8 @@ pub enum EthernetLinkType {
     Bridge(u32),
     /// Tap interface based bridge
     TapBridge(String),
+    /// VDE (Virtual Distributed Ethernet) bridge (switch socket path or vdeplug URL)
+    VdeBridge(String),
 }
 
 // Clippy is wrong, I don't think you can conditionally tag #[default] on an enum based on features
