@@ -215,8 +215,8 @@ pub enum FloppyImages {
 
 | Field | What the Devices menu does with it | Where the drives differ |
 | --- | --- | --- |
-| `images` | Sets which files the file dialog offers, and the list of recent images: one per kind of file | The Mac's drives accept Mac floppy images. The 5.25" drive of an Apple IIe Card accepts `dsk`, `do`, `po`, `2mg` and `woz` files. |
-| `blank_formats` | Lists the sizes in the "Insert blank floppy" submenu | A SuperDrive takes 400K, 800K, 720K and 1.44MB blank disks, an 800K drive the first two, the 400K drive only 400K. |
+| `images` | Sets which files the file dialog offers, and the list of recent images: one per kind of file | The Mac's drives and the UniDisk 3.5 accept Mac floppy images. The 5.25" drive of an Apple IIe Card accepts `dsk`, `do`, `po`, `2mg` and `woz` files. |
+| `blank_formats` | Lists the sizes in the "Insert blank floppy" submenu | A SuperDrive takes 400K, 800K, 720K and 1.44MB blank disks, an 800K drive the first two, the 400K drive only 400K. The UniDisk 3.5 takes 400K and 800K. |
 | `guest_ejects` | Shows "Force eject" when the guest ejects the disks, "Eject" when the user does | The Mac's drives eject on the guest's order. The Apple IIe Card's drives are ejected by hand. |
 | `rpm_control` | Shows the speed adjustment | Only the 400K drive and the 800K (PWM) drive have it. |
 | `writable` | Offers "Mount write-protected" as a choice, in the menu and in the file dialog; a drive that never writes always mounts so | The 5.25" drive of an Apple IIe Card never writes to its image. |
@@ -229,10 +229,10 @@ The menu tells two cases apart:
 - **What a drive can't do right now is greyed**, such as "Eject" on an empty drive, or the
   1.44 MB blank disk on an 800K drive, which accepts other blank disks.
 - **What a drive can never do isn't drawn.** A drive with no `blank_formats` has no "Insert
-  blank ..." item. A drive whose image files aren't the Mac's (`FloppyImages::Files`) has none of
-  the items that work on Mac floppy images: saving the disk, write-back and putting back the last
-  ejected disk. So a drive of an Apple IIe Card shows "Load image...", "Load recent image" and
-  "Eject".
+  blank ..." item. A drive that never writes (`writable` is false) has none of the
+  items for a disk that was written to: saving the disk, writeback and putting back the last
+  ejected disk. So the 5.25" drive of an Apple IIe Card shows "Load image...", "Load recent
+  image" and "Eject".
 
 Every floppy drive goes through the same file dialog code, given its kind of image: one dialog
 per kind, kept so that it opens in the folder it was last in, with the "Mount write-protected"

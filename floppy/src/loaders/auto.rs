@@ -107,7 +107,7 @@ impl Autodetect {
             return Ok(ImageType::PRI);
         }
         // Apple DiskCopy 4.2
-        if data.len() > 0x53 && data[0x52..=0x53] == [0x01, 0x00] {
+        if Diskcopy42::detect(data) {
             return Ok(ImageType::DC42);
         }
         // Apple DART

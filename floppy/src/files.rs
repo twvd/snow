@@ -37,6 +37,15 @@ impl FloppyData {
             Self::Sectors(sectors) => sectors.encode(),
         }
     }
+
+    /// The data as sectors: bits are decoded. Fails if a sector can't be read, as on a
+    /// copy-protected disk.
+    pub fn into_sectors(self) -> Result<FloppySectorData> {
+        match self {
+            Self::Bits(bits) => bits.decode(),
+            Self::Sectors(sectors) => Ok(sectors),
+        }
+    }
 }
 
 /// Floppy data in either form, lent to an [`ImageFile`] to be saved
@@ -459,32 +468,6 @@ fn create_as(path: &Path, format: ImageType) -> Result<Box<dyn ImageFile>> {
     })
 }
 
-/// Loads the image file `path` of a disk of blocks: a 2IMG or DiskCopy 4.2 image, or else a
-/// raw one
-///
-/// This is for a drive that reads blocks, such as the UniDisk 3.5. No other format is looked
-/// for: a raw image has no header, and its first block could look like the header of another
-/// format. A DiskCopy 4.2 image is one only if the sizes in its header fit the image
-/// (`Diskcopy42::detect()`).
-pub fn load_block_image(path: &Path) -> Result<(FloppySectorData, Box<dyn ImageFile>)> {
-    let bytes = std::fs::read(path)?;
-    let filename = path.file_name().and_then(|s| s.to_str());
-    let path = path.to_path_buf();
-    Ok(if TwoImg::detect(&bytes) {
-        let (sectors, file) = TwoImgFile::parse(path, &bytes)?;
-        (sectors, Box::new(file))
-    } else if Diskcopy42::detect(&bytes) {
-        let (sectors, header) = Diskcopy42::parse(&bytes, filename)?;
-        let header = Some(header);
-        (sectors, Box::new(Dc42File { path, header }))
-    } else {
-        (
-            RawImage::parse(&bytes, filename)?,
-            Box::new(RawFile { path }),
-        )
-    })
-}
-
 /// Loads the image file `path` of a 5.25" disk: a 16-sector `.dsk` image, or a 5.25" WOZ
 /// image, in a 2IMG file or not
 ///
@@ -721,7 +704,7 @@ mod tests {
         bytes[0x1C..0x20].copy_from_slice(&(len as u32).to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
 
-        let (_, mut file) = load_block_image(&path).unwrap();
+        let (_, mut file) = load(&path).unwrap();
         assert_eq!(file.format(), ImageType::TwoImg);
         assert!(file.can_save());
         let (sectors, _) = numbered(FloppyType::Mac800K);
@@ -747,16 +730,17 @@ mod tests {
     }
 
     #[test]
-    fn a_block_image_is_a_2img_or_raw_image() {
+    fn a_raw_image_isnt_taken_for_a_diskcopy_42_image() {
         let dir = TestDir::new("blocks");
         let path = dir.0.join("disk.po");
         let mut data = vec![0; FloppyType::Mac800K.get_logical_size()];
-        // What the DiskCopy 4.2 detection looks for
+        // The magic number of a DiskCopy 4.2 header, but no sizes that fit the image
         data[0x52] = 1;
         std::fs::write(&path, &data).unwrap();
 
-        let (sectors, file) = load_block_image(&path).unwrap();
+        let (floppy, file) = load(&path).unwrap();
         assert_eq!(file.format(), ImageType::Raw);
+        let sectors = floppy.into_sectors().unwrap();
         assert_eq!(sectors.data, data);
         assert!(!sectors.write_protected);
     }

@@ -53,12 +53,10 @@ The **`FloppyManager`** does the file work for the drives. The emulator holds on
 for the requests of the frontend that concern a floppy drive. It:
 
 - **loads** an image file and puts the disk in the drive (`FloppyFunction::insert()`). For a
-  drive of bits, it loads any image with `files::load()`, and encodes sectors into tracks. For
-  a drive of sectors, it loads a 2IMG, DiskCopy 4.2 or raw image with
-  `files::load_block_image()`. A raw image has no header, and its first block could look like
-  the header of another format: so no other format is looked for, and a DiskCopy 4.2 image is
-  one only if the sizes in its header fit the image. For a 5.25" drive, it loads a 5.25" image
-  with `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
+  3.5" drive, it loads any image with `files::load()`. It then encodes sectors into tracks for a
+  drive of bits, or decodes tracks into sectors for a drive of sectors, which refuses a disk
+  with a sector that can't be read. For a 5.25" drive, it loads a 5.25" image with
+  `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
   without writeback, or with writeback. A refused load leaves the drive as it was;
 - **refuses an image file in two drives**. Each drive would load its own copy of the file: the
   writes to one copy would be lost when the other is written back, and the other drive wouldn't
@@ -103,8 +101,9 @@ for the requests of the frontend that concern a floppy drive. It:
   write-protect, writes and writeback setting go with it. A disk on which a sector can't be read
   stays bits, and a disk of a size the drive doesn't take is refused;
 - **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
-  titled "Blank disk" and its number, from 1, so that two blank disks are told apart; and
-  the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
+  titled "Blank disk" and its number, from 1, so that two blank disks are told apart
+  (unformatted for a drive of bits, zeros for a drive of sectors); and the disk of an image
+  built into the frontend, such as the BlueSCSI Toolbox disk;
 - **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the extension
   of the file picks its format, MOOF with none (`files::create()`, `files::SAVE_FORMATS`). The
   new file becomes the disk's file: its later writes, and its writebacks, go there, and the file
@@ -210,11 +209,11 @@ A Mac drive knows nothing of files:
 The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:PDS_LC.0`):
 
 - **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It takes a 400K or 800K
-  disk of sectors from the manager, from a 2IMG image (whose header can lock the disk), a
-  DiskCopy 4.2 image, or a raw one. It reads the tags of a sector as zeros, and drops the tags the
-  guest writes. Each write sets the disk's `dirty` and `written`. It has no motor to stop: a
-  writeback is due a second after the last write, or when the disk leaves the drive. The guest
-  ejects the disk with the CONTROL command; the manager then keeps it as any ejected disk.
+  disk of sectors from the manager, from the same images as a Mac drive. It reads the tags of a
+  sector as zeros, and drops the tags the guest writes. Each write sets the disk's `dirty` and
+  `written`. It has no motor to stop: a writeback is due a second after the last write, or when the
+  disk leaves the drive. The guest ejects the disk with the CONTROL command; the manager then keeps
+  it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
   `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. It

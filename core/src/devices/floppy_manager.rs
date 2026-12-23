@@ -617,7 +617,8 @@ impl FloppyManager {
                 )))
             }
             FloppyForm::Sectors => {
-                let (sectors, image) = files::load_block_image(path).map_err(cannot_load)?;
+                let (data, image) = files::load(path).map_err(cannot_load)?;
+                let sectors = data.into_sectors().map_err(cannot_load)?;
                 AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(
                     sectors,
                     Some(image),
@@ -914,8 +915,16 @@ impl FloppyManager {
         }
         self.blanks += 1;
         let title = format!("{}{}", BLANK_TITLE, self.blanks);
-        let bits = FloppyBitData::new(floppy_type, &title);
-        self.insert(drive, Self::make_bits_disk(info, bits, None, false)?)
+        let disk = if info.form == FloppyForm::Sectors {
+            // Sectors can't be unformatted: they read as zeros
+            let zeros = vec![0; floppy_type.get_logical_size()];
+            let sectors = FloppySectorData::new(&zeros, &title)?;
+            AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(sectors, None, false)))
+        } else {
+            let bits = FloppyBitData::new(floppy_type, &title);
+            Self::make_bits_disk(info, bits, None, false)?
+        };
+        self.insert(drive, disk)
     }
 
     /// Counts a disk of the title `title`, in a drive of a restored save state: the next blank

@@ -2534,7 +2534,7 @@ impl SnowGui {
                 |ui| {
                     ui.set_min_width(Self::SUBMENU_WIDTH);
                     // What a drive can't do now is greyed; what it can never do isn't drawn
-                    let mac_images = drive.takes_mac_images();
+
                     if !drive.info.blank_formats.is_empty() {
                         // The sizes the drive takes
                         ui.menu_button("Insert blank floppy", |ui| {
@@ -2595,8 +2595,8 @@ impl SnowGui {
                             }
                         }
                     });
-                    // The last ejected disk and write-back are the Mac's
-                    if mac_images
+                    // A drive that never writes has no disk to put back or save
+                    if drive.info.writable
                         && ui
                             .add_enabled(
                                 d.last_ejected.is_some(),
@@ -2643,7 +2643,7 @@ impl SnowGui {
                             self.emu.write_floppy(bus, slot);
                         }
                     }
-                    if mac_images {
+                    if drive.info.writable {
                         ui.separator();
                         // The dialog remembers the disk, which may leave the drive meanwhile.
                         // The disk then tracks the new file.
@@ -3466,7 +3466,7 @@ impl SnowGui {
         writeback: WritebackRequest,
     ) -> bool {
         for drive in self.emu.floppy_slots() {
-            if drive.takes_mac_images() && drive.status.ejected {
+            if drive.is_mac_drive() && drive.status.ejected {
                 self.request_load_floppy(
                     &drive.bus,
                     &drive.slot,

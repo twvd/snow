@@ -25,7 +25,7 @@
 
 use anyhow::{Error, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use snow_floppy::FloppySectorData;
+use snow_floppy::{FloppySectorData, FloppyType};
 
 use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDisk, FloppyDiskMut, FloppyForm};
 use crate::devices::{
@@ -605,11 +605,8 @@ pub const INFO: ModelInfo = ModelInfo {
         "UniDisk 3.5",
         BusKind::IieDisk,
         FunctionInfo::Floppy(FloppyInfo {
-            images: FloppyImages::Files {
-                label: "Apple II 3.5\" disks",
-                extensions: &["po", "2mg"],
-            },
-            blank_formats: &[],
+            images: FloppyImages::Mac,
+            blank_formats: &[FloppyType::Mac400K, FloppyType::Mac800K],
             guest_ejects: false,
             rpm_control: false,
             writable: true,
@@ -1465,6 +1462,75 @@ mod tests {
         assert!(!status(&unidisk).dirty);
         let saved = std::fs::read(&file.0).unwrap();
         assert_eq!(&saved[2 * BLOCK_SIZE..3 * BLOCK_SIZE], &[0xA5; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn a_unidisk_takes_a_blank_disk() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::FloppyManager;
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let mut manager = FloppyManager::default();
+        let mut unidisk = UniDisk::new();
+        for (floppy_type, blocks) in [(FloppyType::Mac400K, 800), (FloppyType::Mac800K, 1600)] {
+            manager
+                .insert_blank(&info, &mut unidisk, floppy_type)
+                .unwrap();
+            let data = &unidisk.disk.as_ref().unwrap().data.data;
+            assert_eq!(*data, vec![0; blocks * BLOCK_SIZE]);
+        }
+        let status = FloppyFunction::status(&unidisk);
+        assert_eq!(status.title, "Blank disk 2");
+        assert!(status.image.is_none());
+        assert!(!unidisk.write_protected());
+
+        // It is saved to a new file, with what the guest wrote
+        assert_eq!(unidisk.put_block(3, &[0x5A; BLOCK_SIZE]), 0);
+        let file = TestFile::new("blank.po", &[]);
+        manager.save_as(&mut unidisk, &file.0, &[]).unwrap();
+        let saved = std::fs::read(&file.0).unwrap();
+        assert_eq!(saved.len(), 1600 * BLOCK_SIZE);
+        assert_eq!(&saved[3 * BLOCK_SIZE..4 * BLOCK_SIZE], &[0x5A; BLOCK_SIZE]);
+
+        let e = manager.insert_blank(&info, &mut unidisk, FloppyType::Mfm144M);
+        assert!(e.is_err());
+    }
+
+    #[test]
+    fn a_unidisk_loads_a_moof_image_and_writes_it_back() {
+        use super::super::disk::tests::TestFile;
+        use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+        use snow_floppy::loaders::{FloppyImageLoader, FloppyImageSaver, Moof, RawImage};
+
+        let FunctionInfo::Floppy(info) = INFO.function else {
+            unreachable!()
+        };
+        let mut data = vec![0; 1600 * BLOCK_SIZE];
+        data[7 * BLOCK_SIZE..8 * BLOCK_SIZE].fill(0x3C);
+        let bits = RawImage::load(&data, None).unwrap();
+        let file = TestFile::new("unidisk.moof", &Moof::save_vec(&bits).unwrap());
+
+        let mut manager = FloppyManager::default();
+        let mut unidisk = UniDisk::new();
+        manager
+            .load(
+                &info,
+                &mut unidisk,
+                &file.0,
+                FloppyAccessMode::Writeback,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(unidisk.disk.as_ref().unwrap().data.data, data);
+
+        assert_eq!(unidisk.put_block(9, &[0x99; BLOCK_SIZE]), 0);
+        data[9 * BLOCK_SIZE..10 * BLOCK_SIZE].fill(0x99);
+        manager.write_back(&mut unidisk, true).unwrap();
+        assert!(!FloppyFunction::status(&unidisk).dirty);
+        let saved = Moof::load(&std::fs::read(&file.0).unwrap(), None).unwrap();
+        assert_eq!(saved.decode().unwrap().data, data);
     }
 
     #[cfg(feature = "savestates")]

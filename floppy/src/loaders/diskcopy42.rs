@@ -210,9 +210,8 @@ pub struct Diskcopy42 {}
 
 impl Diskcopy42 {
     /// Whether `data` is a DiskCopy 4.2 image: it has the magic word, and the sizes in its
-    /// header fit the size of the image, with padding after the tags or not. This is stricter
-    /// than `Autodetect`, for a drive that also takes raw images, whose first sector could
-    /// hold the magic word.
+    /// header fit the size of the image, with padding after the tags or not. The sizes are
+    /// checked because the first sector of a raw image could hold the magic word.
     pub fn detect(data: &[u8]) -> bool {
         let size = |at: usize| {
             data.get(at..at + 4)

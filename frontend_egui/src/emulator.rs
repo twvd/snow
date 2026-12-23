@@ -20,11 +20,11 @@ use snow_core::debuggable::DebuggableProperties;
 #[cfg(feature = "printer")]
 use snow_core::devices::PrinterConfig;
 use snow_core::devices::floppy_manager::{
-    FloppyAccessMode, FloppyManager, KeptFloppy, follow_links,
+    FloppyAccessMode, FloppyForm, FloppyManager, KeptFloppy, follow_links,
 };
 use snow_core::devices::{
-    Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo,
-    FloppyStatus, FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
+    Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyInfo, FloppyStatus,
+    FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
     device_configs, models_for,
 };
 #[cfg(feature = "ethernet")]
@@ -104,9 +104,9 @@ pub struct FloppySlot {
 }
 
 impl FloppySlot {
-    /// The drive takes the Mac's floppy images, and not image files of another kind
-    pub fn takes_mac_images(&self) -> bool {
-        self.info.images == FloppyImages::Mac
+    /// The drive is one of the Mac's own, which works on bits, and not one of the Apple IIe Card
+    pub fn is_mac_drive(&self) -> bool {
+        self.info.form == FloppyForm::Bits
     }
 }
 
@@ -916,7 +916,7 @@ impl EmulatorState {
 
         // Find a free floppy drive
         for drive in self.floppy_slots() {
-            if drive.takes_mac_images() && drive.status.ejected {
+            if drive.is_mac_drive() && drive.status.ejected {
                 sender
                     .send(EmulatorCommand::LoadFloppyBytes(
                         drive.bus,
