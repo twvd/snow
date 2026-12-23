@@ -323,10 +323,6 @@ impl EmulatorState {
 
         let cmd = emulator.create_cmd_sender();
 
-        if args.start_fastforward {
-            cmd.send(EmulatorCommand::SetSpeed(EmulatorSpeed::Uncapped))?;
-        }
-
         cmd.send(EmulatorCommand::SetOverclock(args.overclock))?;
         cmd.send(EmulatorCommand::SetCacheFlushWorkaround(
             args.cache_flush_workaround,
@@ -350,6 +346,7 @@ impl EmulatorState {
             cmd,
             shared_dir,
             args.audio_disabled,
+            args.start_fastforward,
             false,
         )?;
         for device in refused {
@@ -371,11 +368,13 @@ impl EmulatorState {
         let (emulator, displays) = Emulator::load_state(path, env::temp_dir())?;
         let cmd = emulator.create_cmd_sender();
         let temp_files = emulator.temp_files().to_vec();
-        let mut result = self.init_finalize(emulator, displays, cmd, shared_dir, false, pause)?;
+        let mut result =
+            self.init_finalize(emulator, displays, cmd, shared_dir, false, false, pause)?;
         result.temp_files = temp_files;
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_finalize(
         &mut self,
         mut emulator: Emulator,
@@ -383,6 +382,7 @@ impl EmulatorState {
         cmd: EmulatorCommandSender,
         shared_dir: Option<PathBuf>,
         audio_disabled: bool,
+        start_fastforward: bool,
         pause: bool,
     ) -> Result<EmulatorInitResult> {
         self.screens.clear();
@@ -420,6 +420,11 @@ impl EmulatorState {
                     cmd.send(EmulatorCommand::SetSpeed(EmulatorSpeed::Video))?;
                 }
             }
+        }
+
+        // After the audio setup, which sets the speed when there is no audio
+        if start_fastforward {
+            cmd.send(EmulatorCommand::SetSpeed(EmulatorSpeed::Uncapped))?;
         }
 
         if !pause {
@@ -1717,5 +1722,41 @@ impl EmulatorState {
             .as_ref()
             .map(|p| p.lock().unwrap().is_underrun())
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_fastforward_with_audio_disabled() {
+        let args = EmulatorInitArgs {
+            audio_disabled: true,
+            start_fastforward: true,
+            ..Default::default()
+        };
+        let mut emu = EmulatorState::default();
+        emu.init(
+            &vec![0; 128 * 1024],
+            None,
+            vec![],
+            None,
+            &args,
+            Some(MacModel::Plus),
+            None,
+            None,
+            NatConfig::default(),
+        )
+        .unwrap();
+
+        // The machine reports that it runs once it has had all the commands before 'Run'
+        let start = std::time::Instant::now();
+        while !emu.status.as_ref().is_some_and(|s| s.running) {
+            assert!(start.elapsed().as_secs() < 10, "machine does not run");
+            emu.poll();
+        }
+        assert!(emu.is_fastforward());
+        emu.deinit();
     }
 }
