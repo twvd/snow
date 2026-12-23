@@ -1,18 +1,20 @@
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
-use snow_core::renderer::{AudioBuffer, AudioProvider, AudioReceiver, AudioSink, ChannelAudioSink};
+use snow_core::renderer::{
+    AUDIO_QUEUE_LEN, AudioBuffer, AudioProvider, AudioReceiver, AudioSink, ChannelAudioSink,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 struct CpalAudioCallback {
     recv: AudioReceiver,
     exch: Arc<CpalAudioExchange>,
-    /// When true, play silence while waiting for the audio receiver to fill up.
-    /// Prebuffering prevents audio interruptions if the emulator doesn't deliver
-    /// samples in time for playback.
+    /// When true, play silence while waiting for the audio receiver to fill
+    /// halfway. Prebuffering prevents audio interruptions if the emulator
+    /// doesn't deliver samples in time for playback. The other half is room
+    /// for the emulator to run ahead without waiting.
     prebuffering: bool,
     /// An extra layer of buffering to solve the problem that users may submit audio
     /// buffers that don't line up with the host's expected callback length.
@@ -29,8 +31,9 @@ impl CpalAudioCallback {
         // is the workaround for now.
 
         if self.prebuffering {
-            if self.recv.is_full() {
+            if self.recv.len() >= AUDIO_QUEUE_LEN / 2 {
                 self.prebuffering = false;
+                self.exch.playing.store(true, Ordering::Relaxed);
             } else {
                 out.fill(0.0);
                 return;
@@ -74,6 +77,7 @@ impl CpalAudioCallback {
             self.active_samples.clear();
 
             self.prebuffering = true;
+            self.exch.playing.store(false, Ordering::Relaxed);
             self.exch.underrun.store(true, Ordering::Relaxed);
         }
     }
@@ -84,6 +88,8 @@ impl CpalAudioCallback {
 struct CpalAudioExchange {
     mute: AtomicBool,
     underrun: AtomicBool,
+    /// The callback plays from the queue, rather than wait for it to fill
+    playing: AtomicBool,
     /// The stream had an error, and is given up
     dead: AtomicBool,
 }
@@ -93,10 +99,6 @@ pub struct CpalAudioStream {
     stream: Mutex<Option<Stream>>,
     channel_sink: ChannelAudioSink,
     exch: Arc<CpalAudioExchange>,
-    /// Time a sample frame plays for, and channels per frame, to pace the
-    /// emulator once the stream is dead
-    frame_time: Duration,
-    channels: usize,
 }
 
 impl CpalAudioStream {
@@ -169,8 +171,6 @@ impl CpalAudioStream {
             stream: Mutex::new(Some(stream)),
             channel_sink,
             exch,
-            frame_time: Duration::from_secs(1) / freq as u32,
-            channels: usize::from(channels),
         })
     }
 
@@ -197,6 +197,12 @@ impl CpalAudioStream {
         self.exch.underrun.load(Ordering::Relaxed)
     }
 
+    /// Blocks queued, or None when the stream doesn't play from the queue
+    fn queued_blocks(&self) -> Option<usize> {
+        (!self.is_dead() && self.exch.playing.load(Ordering::Relaxed))
+            .then(|| self.channel_sink.queued())
+    }
+
     pub fn is_muted(&self) -> bool {
         self.exch.mute.load(Ordering::Relaxed)
     }
@@ -213,10 +219,6 @@ struct CpalAudioStreamSink {
 impl AudioSink for CpalAudioStreamSink {
     fn send(&self, buffer: AudioBuffer) -> Result<()> {
         if self.stream.is_dead() {
-            // Take the time the samples would play for, as the emulator paces
-            // itself on the audio
-            let frames = (buffer.len() / self.stream.channels) as u32;
-            std::thread::sleep(self.stream.frame_time * frames);
             return Ok(());
         }
         self.stream.channel_sink.send(buffer)
@@ -285,5 +287,9 @@ impl AudioProvider for CpalAudioProvider {
         self.streams.push(stream.clone());
         let stream_sink = CpalAudioStreamSink { stream };
         Ok(Box::new(stream_sink))
+    }
+
+    fn queued_blocks(&self) -> Option<usize> {
+        self.streams.first()?.queued_blocks()
     }
 }

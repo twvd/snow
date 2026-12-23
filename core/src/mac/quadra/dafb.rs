@@ -947,6 +947,7 @@ impl Tickable<&dyn EmuContext> for Dafb {
             self.vblank_ticks -= ctx.bus_frequency() / 60;
 
             if self.renderer.frame_wanted() {
+                self.renderer.set_time(ctx.native_ticks());
                 self.render()?;
             }
 
