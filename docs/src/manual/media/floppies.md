@@ -61,7 +61,8 @@ how and when changes are written to the disk image.
 You can also insert an empty floppy, which you can format and write to, with
 'Insert blank floppy'. Its submenu lists the sizes the drive takes: 400K/800K, or
 400K/720K/800K and 1.44MB for the SuperDrive. A floppy with several sizes gets its
-size when you format it.
+size when you format it. The UniDisk 3.5 of the Apple IIe Card lists 400K and
+800K apart: its floppies come with their sectors.
 Each blank floppy has a number, 'Blank disk 1', 'Blank disk 2' and so on, so that
 you can tell them apart.
 
@@ -151,7 +152,9 @@ image has no room for the tags of the sectors: they are lost. For other
 formats, Snow can offer to convert the image to a sibling MOOF on load (see
 [Behavior on floppy load](#behavior-on-floppy-load) below).
 
-The UniDisk 3.5 of the Apple IIe Card writes back its DiskCopy 4.2, raw and 2IMG images too.
+The UniDisk 3.5 of the Apple IIe Card loads and writes back the same images as
+the Mac drives, and shares their recent images. It takes 400K and 800K disks, and
+no copy-protected ones: it reads only the sectors of a disk.
 
 ### Enabling writeback for a drive
 
