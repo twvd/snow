@@ -23,7 +23,7 @@ use crate::widgets::terminal::TerminalWidget;
 use crate::widgets::watchpoints::WatchpointsWidget;
 use crate::workspace::{FramebufferMode, Workspace};
 use snow_core::cpu_m68k::bus::InspectView;
-use snow_core::devices::floppy_manager::{FloppyAccessMode, KeptFloppy, follow_links};
+use snow_core::devices::floppy_manager::{FloppyAccessMode, FloppyForm, KeptFloppy, follow_links};
 use snow_core::devices::{
     DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo, FunctionConfig, FunctionStatus, bus_id,
 };
@@ -2542,7 +2542,6 @@ impl SnowGui {
                 |ui| {
                     ui.set_min_width(Self::SUBMENU_WIDTH);
                     // What a drive can't do now is greyed; what it can never do isn't drawn
-                    let mac_images = drive.takes_mac_images();
                     if !drive.info.blank_formats.is_empty() {
                         // The sizes the drive takes
                         ui.menu_button("Insert blank floppy", |ui| {
@@ -2606,8 +2605,8 @@ impl SnowGui {
                             }
                         }
                     });
-                    // The last ejected disk and write-back are the Mac's
-                    if mac_images
+                    // A drive that never writes has no disk to put back or save
+                    if drive.info.writable
                         && ui
                             .add_enabled(
                                 d.last_ejected.is_some(),
@@ -2651,8 +2650,6 @@ impl SnowGui {
                         {
                             self.emu.write_floppy(bus, slot);
                         }
-                    }
-                    if mac_images {
                         ui.separator();
                         // The dialog remembers the disk, which may leave the drive meanwhile.
                         // The disk then tracks the new file.
@@ -2950,11 +2947,12 @@ impl SnowGui {
         }
     }
 
-    /// Formats the size of a blank disk for the menu of a drive. The guest formats a blank 800K
-    /// disk as 400K or 800K, or as 720K in a SuperDrive.
+    /// Formats the size of a blank disk for the menu of a drive. A Mac drive works on bits: the
+    /// guest formats a blank 800K disk there as 400K or 800K, or as 720K in a SuperDrive.
     fn format_blank_size(info: &FloppyInfo, format: FloppyType) -> &'static str {
         match format {
             FloppyType::Mac400K => "400K",
+            FloppyType::Mac800K if info.form == FloppyForm::Sectors => "800K",
             FloppyType::Mac800K if info.blank_formats.contains(&FloppyType::Mfm144M) => {
                 "400K/720K/800K"
             }
@@ -3478,7 +3476,7 @@ impl SnowGui {
         writeback: WritebackRequest,
     ) -> bool {
         for drive in self.emu.floppy_slots() {
-            if drive.takes_mac_images() && drive.status.ejected {
+            if drive.is_machine_drive() && drive.status.ejected {
                 self.request_load_floppy(
                     &drive.bus,
                     &drive.slot,
