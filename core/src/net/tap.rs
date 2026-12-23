@@ -1,11 +1,16 @@
-//! TAP interface bridge (Linux)
+//! Shared TAP/VDE bridge helpers (Unix) and TAP interface bridge (Linux)
 
-use super::{EthRxPush, EthRxSink, EthernetPort, PACKET_QUEUE_SIZE};
+#[cfg(target_os = "linux")]
+use super::PACKET_QUEUE_SIZE;
+use super::{EthRxPush, EthRxSink, EthernetPort};
 
+#[cfg(target_os = "linux")]
 use anyhow::{Result, bail};
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Statistics for tap bridge
 #[derive(Default)]
@@ -21,7 +26,46 @@ pub(super) struct BridgeStats {
     pub(super) tx_total_bytes: AtomicUsize,
 }
 
+/// Process an incoming Ethernet frame from a TAP or VDE bridge and push it to the adapter sink.
+pub(super) fn process_rx_frame(
+    frame: &[u8],
+    mac: [u8; 6],
+    stats: &BridgeStats,
+    sink: &Arc<dyn EthRxSink>,
+) {
+    let size = frame.len();
+    stats.rx_total.fetch_add(1, Ordering::Relaxed);
+    stats.rx_total_bytes.fetch_add(size, Ordering::Relaxed);
+
+    if size > 1514 {
+        log::warn!("Dropped RX too large packet ({})", size);
+        stats.rx_dropped_too_large.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let Some(ethpacket) = pnet::packet::ethernet::EthernetPacket::new(frame) else {
+        log::warn!("Dropped RX invalid packet: {:02X?}", frame);
+        stats.rx_dropped_invalid.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if ethpacket.get_source().octets() == mac {
+        // Echo of our own frame
+        stats.rx_dropped_echo.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    // Send to emulator
+    match sink.push_packet(frame.to_vec()) {
+        EthRxPush::Taken | EthRxPush::Filtered => {}
+        EthRxPush::Full => {
+            stats.rx_dropped_full.fetch_add(1, Ordering::Relaxed);
+            log::error!("RX queue overflow");
+        }
+    }
+}
+
 impl EthernetPort {
+    #[cfg(target_os = "linux")]
     pub(super) fn start_tap_bridge(
         &mut self,
         tap_name: &str,
@@ -91,38 +135,7 @@ impl EthernetPort {
                             return;
                         }
                         Ok(size) => {
-                            rx_stats.rx_total.fetch_add(1, Ordering::Relaxed);
-                            rx_stats.rx_total_bytes.fetch_add(size, Ordering::Relaxed);
-
-                            if size > 1514 {
-                                log::warn!("Dropped RX too large packet ({})", size);
-                                rx_stats
-                                    .rx_dropped_too_large
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-
-                            let Some(ethpacket) =
-                                pnet::packet::ethernet::EthernetPacket::new(&buffer[..size])
-                            else {
-                                log::warn!("Dropped RX invalid packet: {:02X?}", &buffer);
-                                rx_stats.rx_dropped_invalid.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-                            if ethpacket.get_source().octets() == t_mac {
-                                // Echo of our own frame
-                                rx_stats.rx_dropped_echo.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-
-                            // Send to emulator
-                            match sink.push_packet(buffer[..size].to_vec()) {
-                                EthRxPush::Taken | EthRxPush::Filtered => {}
-                                EthRxPush::Full => {
-                                    rx_stats.rx_dropped_full.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("RX queue overflow");
-                                }
-                            }
+                            process_rx_frame(&buffer[..size], t_mac, &rx_stats, &sink);
                         }
                         Err(e) => {
                             log::info!("TAP bridge terminated (read error: {})", e);
@@ -175,14 +188,15 @@ impl EthernetPort {
         Ok(())
     }
 
-    /// Stops the threads of the TAP bridge and waits for them to exit, which closes the TAP
-    /// device. Each thread checks the stop signal at least every 100 ms.
+    /// Stops the threads of the TAP or VDE bridge and waits for them to exit, which closes the
+    /// underlying device or socket. Each thread checks the stop signal at least every 100 ms.
     pub(super) fn stop_tap_bridge(&mut self) {
         self.tap_stop.store(true, Ordering::Release);
         for thread in self.tap_threads.drain(..) {
             if thread.join().is_err() {
-                log::error!("A thread of the TAP bridge panicked");
+                log::error!("A thread of the TAP/VDE bridge panicked");
             }
         }
+        self.tap_stats = None;
     }
 }

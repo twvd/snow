@@ -1,15 +1,17 @@
 //! Host side of the emulated Ethernet adapters
 //!
 //! An [`EthernetPort`] connects an adapter model to the host network
-//! (NAT, TAP, raw bridge) and carries the packet capture. The frames from the network go to
+//! (NAT, TAP, VDE, raw bridge) and carries the packet capture. The frames from the network go to
 //! the adapter's sink (see [`rx`]).
 
 mod pcap;
 #[cfg(feature = "ethernet_raw")]
 mod raw;
 mod rx;
-#[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+#[cfg(all(feature = "ethernet_tap", unix))]
 mod tap;
+#[cfg(all(feature = "ethernet_tap", unix))]
+mod vde;
 
 use crate::debuggable::DebuggableProperties;
 use crate::devices::{
@@ -25,18 +27,17 @@ pub use snow_nat::host_dns_server;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(any(
-    feature = "ethernet_raw",
-    all(feature = "ethernet_tap", target_os = "linux")
-))]
+#[cfg(any(feature = "ethernet_raw", all(feature = "ethernet_tap", unix)))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pcap::PcapCaptureState;
-#[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+#[cfg(all(feature = "ethernet_tap", unix))]
 use tap::BridgeStats;
 
 pub use rx::{EthAdapterPort, EthRxPush, EthRxQueue, EthRxSink};
+#[cfg(all(feature = "ethernet_tap", unix))]
+pub use vde::discover_vde_switches;
 
 type BasicPacket = Vec<u8>;
 
@@ -88,8 +89,8 @@ pub struct EthernetPort {
     #[serde(skip)]
     nat_stats: Option<Arc<NatEngineStats>>,
 
-    /// Tap bridge statistics
-    #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+    /// TAP / VDE bridge statistics
+    #[cfg(all(feature = "ethernet_tap", unix))]
     #[serde(skip)]
     tap_stats: Option<Arc<BridgeStats>>,
 
@@ -98,14 +99,14 @@ pub struct EthernetPort {
     #[serde(skip)]
     raw_stop: Arc<AtomicBool>,
 
-    /// TAP stop signal
-    #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+    /// TAP / VDE stop signal
+    #[cfg(all(feature = "ethernet_tap", unix))]
     #[serde(skip)]
     tap_stop: Arc<AtomicBool>,
 
-    /// The receive and transmit threads of the TAP bridge. They keep the TAP device open until
-    /// they exit.
-    #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+    /// The receive and transmit threads of the TAP / VDE bridge. They keep the TAP device or VDE
+    /// connection open until they exit.
+    #[cfg(all(feature = "ethernet_tap", unix))]
     #[serde(skip)]
     tap_threads: Vec<std::thread::JoinHandle<()>>,
 
@@ -222,11 +223,11 @@ impl EthernetPort {
             nat_stats: None,
             #[cfg(feature = "ethernet_raw")]
             raw_stop: Arc::new(AtomicBool::new(false)),
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+            #[cfg(all(feature = "ethernet_tap", unix))]
             tap_stop: Arc::new(AtomicBool::new(false)),
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+            #[cfg(all(feature = "ethernet_tap", unix))]
             tap_threads: Vec::new(),
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+            #[cfg(all(feature = "ethernet_tap", unix))]
             tap_stats: None,
             pcap_capture: None,
             pcap_tx: None,
@@ -292,7 +293,7 @@ impl EthernetPort {
         }
         #[cfg(feature = "ethernet_raw")]
         self.stop_bridge();
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+        #[cfg(all(feature = "ethernet_tap", unix))]
         self.stop_tap_bridge();
         // Stays down if the new link fails to start, so that send() does not retry it on every
         // frame
@@ -314,6 +315,19 @@ impl EthernetPort {
                 log::info!("Ethernet link TAP bridge: {}", name);
                 let sink = self.link_sink()?;
                 self.start_tap_bridge(name, sink)
+            }
+            #[cfg(all(feature = "ethernet_tap", unix))]
+            EthernetLinkType::VdeBridge(url) => {
+                log::info!(
+                    "Ethernet link VDE bridge: {}",
+                    if url.is_empty() {
+                        "(default switch)"
+                    } else {
+                        url
+                    }
+                );
+                let sink = self.link_sink()?;
+                self.start_vde_bridge(url, sink)
             }
             #[cfg(feature = "ethernet_nat")]
             EthernetLinkType::NAT => self.start_nat(false),
@@ -337,7 +351,7 @@ impl EthernetPort {
     #[cfg(any(
         feature = "ethernet_nat",
         feature = "ethernet_raw",
-        all(feature = "ethernet_tap", target_os = "linux")
+        all(feature = "ethernet_tap", unix)
     ))]
     fn link_sink(&self) -> Result<Arc<dyn EthRxSink>> {
         use anyhow::Context;
@@ -375,15 +389,9 @@ impl EthernetPort {
     }
 
     pub fn debug_properties(&self) -> DebuggableProperties {
-        #[cfg(any(
-            feature = "ethernet_nat",
-            all(feature = "ethernet_tap", target_os = "linux")
-        ))]
+        #[cfg(any(feature = "ethernet_nat", all(feature = "ethernet_tap", unix)))]
         use crate::dbgprop_group;
-        #[cfg(any(
-            feature = "ethernet_nat",
-            all(feature = "ethernet_tap", target_os = "linux")
-        ))]
+        #[cfg(any(feature = "ethernet_nat", all(feature = "ethernet_tap", unix)))]
         use crate::dbgprop_str;
         use crate::dbgprop_udec;
         use crate::debuggable::*;
@@ -457,10 +465,15 @@ impl EthernetPort {
             result.push(dbgprop_str!("NAT engine", "Inactive"));
         }
 
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+        #[cfg(all(feature = "ethernet_tap", unix))]
         if let Some(stats) = &self.tap_stats {
+            let label = if matches!(self.link, EthernetLinkType::VdeBridge(_)) {
+                "VDE bridge"
+            } else {
+                "Tap bridge"
+            };
             result.push(dbgprop_group!(
-                "Tap bridge",
+                label,
                 vec![
                     dbgprop_udec!("RX total (packets)", stats.rx_total.load(Ordering::Relaxed)),
                     dbgprop_udec!(
@@ -491,7 +504,10 @@ impl EthernetPort {
                 ]
             ));
         } else {
-            result.push(dbgprop_str!("Tap bridge", "Inactive"));
+            #[cfg(target_os = "linux")]
+            result.push(dbgprop_str!("Tap / VDE bridge", "Inactive"));
+            #[cfg(not(target_os = "linux"))]
+            result.push(dbgprop_str!("VDE bridge", "Inactive"));
         }
         result
     }
@@ -512,7 +528,7 @@ impl Drop for EthernetPort {
     fn drop(&mut self) {
         #[cfg(feature = "ethernet_raw")]
         self.stop_bridge();
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+        #[cfg(all(feature = "ethernet_tap", unix))]
         self.stop_tap_bridge();
     }
 }
