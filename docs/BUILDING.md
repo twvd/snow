@@ -6,16 +6,18 @@ simply follow the steps on [rustup.rs](https://rustup.rs/).
 Snow uses a `rust-toolchain.toml` file to specify the version of the Rust toolchain it requires.
 Cargo will download and install this version automatically (if needed) when you build.
 
-On Linux, install ALSA dev headers. On Debian or Ubuntu:
+On Linux, install ALSA dev headers, and libclang for the camera support (its video4linux
+bindings are generated at build time; build without the `camera` feature to do without). On Debian
+or Ubuntu:
 
 ```shell
-sudo apt install libasound2-dev pkg-config
+sudo apt install libasound2-dev libclang-dev pkg-config
 ```
 
 On Fedora:
 
 ```shell
-sudo dnf install alsa-lib-devel pkgconf-pkg-config
+sudo dnf install alsa-lib-devel clang-devel pkgconf-pkg-config
 ```
 
 ## Building from source
