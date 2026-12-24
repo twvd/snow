@@ -936,7 +936,7 @@ impl SnowGui {
                 });
                 ui.separator();
                 if ui.button("Exit").clicked() {
-                    std::process::exit(0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
             ui.menu_button("Machine", |ui| {
@@ -5745,6 +5745,9 @@ impl eframe::App for SnowGui {
 
 impl Drop for SnowGui {
     fn drop(&mut self) {
+        // The emulator saves the floppies when it ends
+        self.emu.deinit();
+
         for f in &self.temp_files {
             if !f.exists() {
                 continue;
