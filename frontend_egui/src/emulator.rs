@@ -469,12 +469,9 @@ impl EmulatorState {
 
     pub fn deinit(&mut self) {
         if let Some(emu_thread) = self.emuthread.take() {
-            self.cmdsender
-                .as_ref()
-                .unwrap()
-                .send(EmulatorCommand::Quit)
-                .unwrap();
-            self.floppies = emu_thread.join().unwrap();
+            // Both calls fail if the emulator thread panicked: there is nothing to stop then
+            let _ = self.cmdsender.as_ref().unwrap().send(EmulatorCommand::Quit);
+            self.floppies = emu_thread.join().unwrap_or_default();
             self.cmdsender = None;
             self.eventrecv = None;
             self.status = None;
