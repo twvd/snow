@@ -156,6 +156,25 @@ impl Swim {
         // Assume the upper 8 bits are undefined.
         self.iwm_access(addr);
 
+        // The IWM's A0 input (CPU A9) doubles as its /READ: "Other registers
+        // are read during any operation in which A0 is a zero. A register is
+        // written when both L6 and L7 are set or are being set to 1 and A0 is
+        // a one." (IWM device specification rev 19, page 7). The IWM has no
+        // R/W input.
+        if (addr >> 9) & 1 != 0 {
+            // The IWM does not drive the bus. In the Mode Set and Write
+            // Load states, it latches whatever is on the bus into the mode
+            // or data register, as on a write.
+            if self.q6 && self.q7 {
+                warn!(
+                    "IWM read at an odd switch ({:X}) in the write state: register written with the floating bus",
+                    (addr >> 9) & 0x0F
+                );
+                self.iwm_write_register(0xFF);
+            }
+            return Some(0xFF);
+        }
+
         let val = match (self.q6, self.q7) {
             (false, false) => {
                 // Data register
@@ -204,10 +223,19 @@ impl Swim {
     }
 
     pub(super) fn iwm_write(&mut self, addr: Address, value: Byte) {
-        const ISM_SWITCH_PATTERN: [u8; 4] = [0x57, 0x17, 0x57, 0x57];
-
         // UDS/LDS are not connected to IWM, so ignore the lower address bit here.
         self.iwm_access(addr);
+
+        // With A0 low the IWM drives a register onto the bus and writes
+        // nothing, whatever the CPU does.
+        if (addr >> 9) & 1 != 0 {
+            self.iwm_write_register(value);
+        }
+    }
+
+    /// The Mode Set or Write Load state latches the data bus
+    fn iwm_write_register(&mut self, value: Byte) {
+        const ISM_SWITCH_PATTERN: [u8; 4] = [0x57, 0x17, 0x57, 0x57];
 
         match (self.q6, self.q7, self.iwm_drive_enabled()) {
             (true, true, false) => {
@@ -532,9 +560,16 @@ mod tests {
         assert!(!swim.drive(0).floppy_inserted);
     }
 
+    /// Status, as the ROM reads it: Q6H, then the register at Q7L (A0 low)
+    fn read_status(swim: &mut Swim) -> u8 {
+        const Q6H: Address = 13 << 9;
+        const Q7L: Address = 14 << 9;
+        swim.read(Q6H);
+        swim.read(Q7L).unwrap()
+    }
+
     #[test]
     fn motor_on_held_by_timer() {
-        const Q6H: Address = 13 << 9;
         const Q7L: Address = 14 << 9;
         const MODE: Address = 15 << 9;
 
@@ -543,19 +578,68 @@ mod tests {
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
         swim.read(ENABLE);
         swim.read(DISABLE);
-        swim.read(Q7L);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x20);
+        assert_eq!(read_status(&mut swim) & 0x20, 0x20);
         swim.tick((1 << 23) + 1, ()).unwrap();
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x00);
+        assert_eq!(read_status(&mut swim) & 0x20, 0x00);
 
         // With LATCH set, the timer runs for half a millisecond
         swim.write(MODE, 0x01);
         swim.read(Q7L);
         swim.read(ENABLE);
         swim.read(DISABLE);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x20);
+        assert_eq!(read_status(&mut swim) & 0x20, 0x20);
         swim.tick(16_000_000 / 2000 + 1, ()).unwrap();
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x00);
+        assert_eq!(read_status(&mut swim) & 0x20, 0x00);
+    }
+
+    #[test]
+    fn registers_read_only_with_a0_low() {
+        const Q6L: Address = 12 << 9;
+        const Q6H: Address = 13 << 9;
+        const Q7L: Address = 14 << 9;
+        const MODE: Address = 15 << 9;
+
+        let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
+        swim.read(Q6H);
+        swim.write(MODE, 0x17);
+        swim.read(Q7L);
+
+        // Status (L6 set, L7 clear): driven at Q7L, not at Q6H
+        assert_eq!(swim.read(Q7L).unwrap() & 0x1F, 0x17);
+        assert_eq!(swim.read(Q6H), Some(0xFF));
+        assert_eq!(swim.read(CA0H), Some(0xFF));
+        assert_eq!(swim.read(CA0L).unwrap() & 0x1F, 0x17);
+
+        // Handshake (L7 set, L6 clear): driven at Q6L only
+        swim.read(Q6L);
+        swim.read(MODE);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0x80);
+        assert_eq!(swim.read(CA0H), Some(0xFF));
+    }
+
+    #[test]
+    fn registers_written_only_with_a0_high() {
+        const Q6H: Address = 13 << 9;
+        const Q7L: Address = 14 << 9;
+        const MODE: Address = 15 << 9;
+
+        let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
+        swim.read(Q6H);
+        swim.write(MODE, 0x17);
+
+        // Mode Set state: a write at an even switch does not write
+        swim.write(CA0L, 0x1F);
+        // A write at an odd switch does
+        swim.write(CA0H, 0x0F);
+        swim.read(Q7L);
+        assert_eq!(read_status(&mut swim) & 0x1F, 0x0F);
+
+        // A read at an odd switch in the Mode Set state latches the
+        // undriven bus
+        swim.read(Q6H);
+        swim.read(MODE);
+        swim.read(Q7L);
+        assert_eq!(read_status(&mut swim) & 0x1F, 0x1F);
     }
 
     #[test]
