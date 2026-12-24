@@ -16,6 +16,7 @@ use crate::mac::maclc::lc_i_bus::LcIBus;
 use crate::mac::maclc::lc_iii_bus::LcIIIBus;
 use crate::mac::quadra::bus::Quadra700Bus;
 use crate::mac::quadra::q800_bus::Quadra800Bus;
+use crate::mac::quadra::q840av_bus::Quadra840AvBus;
 use crate::tickable::{Tickable, Ticks};
 
 macro_rules! machine_bus {
@@ -155,4 +156,5 @@ machine_bus!(
     Quadra700(Quadra700Bus, quadra700, quadra700_mut),
     Lc475(Lc475Bus, lc475, lc475_mut),
     Quadra800(Quadra800Bus, quadra800, quadra800_mut),
+    Quadra840AV(Quadra840AvBus, quadra840av, quadra840av_mut),
 );

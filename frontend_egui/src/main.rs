@@ -15,6 +15,7 @@ mod app;
 mod audio_cpal;
 #[cfg(feature = "audio_sdl2")]
 mod audio_sdl2;
+mod camera;
 mod capped_log;
 mod consts;
 mod dialogs;

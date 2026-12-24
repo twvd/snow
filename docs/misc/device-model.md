@@ -373,7 +373,7 @@ file, and a Config in which nothing was chosen.
 | --- | --- | --- |
 | `SWIM` | Every machine with a SWIM or an IWM, `MacModel::has_swim()` | `1` upwards, one per drive |
 | `SCSI` | Every Mac with SCSI | `0` to `6` |
-| `Built-in` | Every Mac with a built-in video | `video` |
+| `Built-in` | Every Mac with a built-in video | `video`; `ethernet` on the Quadras; `floppy` on the Quadra 840AV, whose New Age controller isn't on the `SWIM` bus |
 | `NuBus` | The Mac II family and the Quadras | Their card slots, `9` to `E` |
 | `PDS_LC` | The LC family | `0` |
 | `PDS_SE30` | The SE/30 | `0` |
@@ -391,14 +391,15 @@ pub enum DeviceModel {
     Mac400KDrive, Mac800KDrive, Mac800KPwmDrive, MacSuperDrive,
     DisplayCard824, MacIIVideoCard, SE30Video, CompactVideo, PortableVideo,
     V8Video, SonoraVideo, DafbVideo, MemcJrVideo, DjMemcVideo,
-    AppleIIePdsCard, UniDisk35, Apple525Drive,
+    AppleIIePdsCard, UniDisk35, Apple525Drive, CivicVideo, NewAgeDrive,
+    #[cfg(feature = "ethernet")] BuiltInMace,
 }
 ```
 
 A workspace file stores a device model as text, by the name of its variant:
 `"model": "ScsiHardDisk"`. So a variant of this enum must not be renamed once released.
 
-A device model is one piece of hardware. The built-in colour videos are five device models, one
+A device model is one piece of hardware. The built-in colour videos are six device models, one
 per chip, as each chip has its own monitors and VRAM sizes:
 
 | Device model | Chip | On |
@@ -408,6 +409,7 @@ per chip, as each chip has its own monitors and VRAM sizes:
 | `DafbVideo` | DAFB | Quadra 700 |
 | `MemcJrVideo` | MEMCjr | LC 475 |
 | `DjMemcVideo` | djMEMC | Quadra 800 |
+| `CivicVideo` | Civic | Quadra 840AV |
 
 Each device model has one static `ModelInfo`, in its own source file. The frontend reads it to
 learn about a device model before any device of it exists:

@@ -30,6 +30,7 @@ use snow_core::emulator::comm::{EmulatorSpeed, UserMessageType};
 use snow_core::emulator::comm::{GuestScreen, MemoryNotifierRange};
 use snow_core::emulator::save::{SaveHeader, load_state_header};
 use snow_core::mac::MacModel;
+use snow_core::mac::quadra::video_in::VideoInput;
 use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::SerialBridgeConfig;
 use snow_core::tickable::Ticks;
@@ -949,6 +950,30 @@ impl SnowGui {
                             }
                         }
                     });
+                    if self.emu.get_model() == Some(MacModel::Quadra840AV) {
+                        if let Some(mut on) = self.emu.host_sound_input()
+                            && ui
+                                .checkbox(&mut on, "Sound input from host microphone")
+                                .on_hover_text(
+                                    "Lets the Mac record from the host's default sound input. \
+                                     Off, it records silence.",
+                                )
+                                .changed()
+                        {
+                            self.emu.set_host_sound_input(on);
+                        }
+                        ui.menu_button("Video input", |ui| {
+                            let current = self.emu.video_input().clone();
+                            for input in VideoInput::iter() {
+                                if input == VideoInput::Camera && !crate::camera::available() {
+                                    continue;
+                                }
+                                if ui.radio(current == input, input.to_string()).clicked() {
+                                    self.emu.set_video_input(input);
+                                }
+                            }
+                        });
+                    }
                 }
             });
 

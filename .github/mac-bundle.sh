@@ -44,6 +44,9 @@ PlistBuddy Snow.app/Contents/Info.plist -c "add CFBundlePackageType string APPL"
 PlistBuddy Snow.app/Contents/Info.plist -c "add NSHumanReadableCopyright string Copyright Thomas W. - thomas@thomasw.dev"
 
 PlistBuddy Snow.app/Contents/Info.plist -c "add LSMinimumSystemVersion string 10.15"
+# The Quadra 840AV records from the host's sound input, and takes its video input from the camera
+PlistBuddy Snow.app/Contents/Info.plist -c "add NSMicrophoneUsageDescription string 'Snow records the sound input of the emulated Mac from it.'"
+PlistBuddy Snow.app/Contents/Info.plist -c "add NSCameraUsageDescription string 'Snow gives the picture to the video input of the emulated Mac.'"
 
 # Bundle dylibs
 #dylibbundler -od -b -x Snow.app/Contents/MacOS/Snow -d Snow.app/Contents/Frameworks/ -p @rpath -s /Users/runner/work/Panda3DS/Panda3DS/VULKAN_SDK/lib

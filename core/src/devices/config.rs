@@ -32,6 +32,8 @@ pub mod built_in {
     pub const VIDEO: &str = "video";
     /// The machine's own Ethernet controller
     pub const ETHERNET: &str = "ethernet";
+    /// The machine's own floppy drive, on a controller that isn't on the `SWIM` bus
+    pub const FLOPPY: &str = "floppy";
 }
 
 /// One device, as described in a list of devices: where it is, which device it is, and what

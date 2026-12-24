@@ -1,7 +1,9 @@
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
-use snow_core::renderer::{AudioBuffer, AudioProvider, AudioReceiver, AudioSink, ChannelAudioSink};
+use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use snow_core::renderer::{
+    AudioBuffer, AudioProvider, AudioReceiver, AudioSink, AudioSource, ChannelAudioSink,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -231,6 +233,204 @@ impl AudioSink for CpalAudioStreamSink {
     }
 }
 
+/// The host's default sound input, open while the machine records, at the rate and with the
+/// channels the machine asked for.
+///
+/// A thread of its own opens and closes it: opening an input can take a while, and with some
+/// devices, such as a Bluetooth headset, it stalls the output for a moment too. It stays open for
+/// a little while after the machine stops recording, as a machine may stop and start again soon.
+pub struct CpalAudioSource {
+    shared: Arc<SourceShared>,
+}
+
+#[derive(Default)]
+struct SourceShared {
+    /// The machine records
+    wanted: AtomicBool,
+    /// The source is gone: the thread ends
+    quit: AtomicBool,
+    samples: Mutex<VecDeque<f32>>,
+}
+
+/// The user lets the machines record from the host's input. Off, the input stays closed, and a
+/// machine records nothing: opening an input can upset some devices.
+static HOST_INPUT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_host_input(on: bool) {
+    HOST_INPUT.store(on, Ordering::Release);
+}
+
+pub fn host_input() -> bool {
+    HOST_INPUT.load(Ordering::Acquire)
+}
+
+/// How long the input stays open after the machine stopped recording
+const SOURCE_LINGER: Duration = Duration::from_secs(2);
+
+impl CpalAudioSource {
+    fn new(freq: i32, channels: u8) -> Result<Self> {
+        let shared = Arc::new(SourceShared::default());
+        let thread_shared = shared.clone();
+        let (freq, channels) = (freq as u32, usize::from(channels));
+        std::thread::Builder::new()
+            .name("sound input".into())
+            .spawn(move || Self::run(&thread_shared, freq, channels))?;
+        Ok(Self { shared })
+    }
+
+    /// Opens the input while it is wanted, and closes it once it hasn't been for a while
+    fn run(shared: &Arc<SourceShared>, freq: u32, channels: usize) {
+        let mut stream: Option<Stream> = None;
+        let mut failed = false;
+        let mut unwanted_since: Option<std::time::Instant> = None;
+        while !shared.quit.load(Ordering::Acquire) {
+            if !host_input() {
+                // Switched off: closed at once
+                stream = None;
+                failed = false;
+                unwanted_since = None;
+            } else if shared.wanted.load(Ordering::Acquire) {
+                unwanted_since = None;
+                // Tried once each time the machine starts recording
+                if stream.is_none() && !failed {
+                    match Self::open(shared, freq, channels) {
+                        Ok(s) => stream = Some(s),
+                        Err(e) => {
+                            log::error!("Sound input: {:#}", e);
+                            failed = true;
+                        }
+                    }
+                }
+            } else {
+                failed = false;
+                if stream.is_some()
+                    && unwanted_since
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        >= SOURCE_LINGER
+                {
+                    stream = None;
+                    unwanted_since = None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn open(shared: &Arc<SourceShared>, freq: u32, channels: usize) -> Result<Stream> {
+        let device = cpal::default_host()
+            .default_input_device()
+            .ok_or_else(|| anyhow!("No default audio input device"))?;
+        // At the rate the machine wants, if the device has it. On macOS a stream sets its
+        // device's rate, and the output, which may be on the same device (a USB headset), runs at
+        // that rate already: another rate would break the output's stream.
+        let default = device
+            .default_input_config()
+            .map_err(|e| anyhow!("No input config: {}", e))?;
+        let supported = device
+            .supported_input_configs()
+            .ok()
+            .and_then(|mut configs| {
+                configs.find_map(|c| {
+                    (c.sample_format() == default.sample_format())
+                        .then(|| c.try_with_sample_rate(freq))
+                        .flatten()
+                })
+            })
+            .unwrap_or(default);
+        let config = supported.config();
+        log::info!(
+            "Sound input: device={:?} freq={} channels={} format={:?}",
+            device.description().ok(),
+            config.sample_rate,
+            config.channels,
+            supported.sample_format()
+        );
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => Self::build::<f32>(shared, &device, &config, freq, channels),
+            SampleFormat::I16 => Self::build::<i16>(shared, &device, &config, freq, channels),
+            SampleFormat::I32 => Self::build::<i32>(shared, &device, &config, freq, channels),
+            SampleFormat::U16 => Self::build::<u16>(shared, &device, &config, freq, channels),
+            f => Err(anyhow!("Unsupported input sample format {:?}", f)),
+        }?;
+        stream
+            .play()
+            .map_err(|e| anyhow!("Failed to start audio input: {}", e))?;
+        Ok(stream)
+    }
+
+    fn build<T>(
+        shared: &Arc<SourceShared>,
+        device: &cpal::Device,
+        config: &StreamConfig,
+        freq: u32,
+        channels: usize,
+    ) -> Result<Stream>
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        let in_channels = usize::from(config.channels).max(1);
+        // Host frames for each frame given, and where the next one is between the last two, in
+        // 1/65536ths
+        let step = (u64::from(config.sample_rate) << 16) / u64::from(freq);
+        let mut pos = 0u64;
+        let mut prev = vec![0.0f32; channels];
+        let limit = freq as usize * channels;
+        let shared = shared.clone();
+        device
+            .build_input_stream(
+                config,
+                move |data: &[T], _: &cpal::InputCallbackInfo| {
+                    // While it lingers, nobody takes what it records
+                    if !shared.wanted.load(Ordering::Relaxed) || !host_input() {
+                        return;
+                    }
+                    let mut samples = shared.samples.lock().unwrap();
+                    for frame in data.chunks_exact(in_channels) {
+                        // Mono goes to both channels, channels past those wanted are dropped
+                        let cur: Vec<f32> = (0..channels)
+                            .map(|ch| frame[ch.min(in_channels - 1)].to_sample::<f32>())
+                            .collect();
+                        while pos < 1 << 16 {
+                            let t = pos as f32 / 65536.0;
+                            samples.extend(prev.iter().zip(&cur).map(|(a, b)| a + (b - a) * t));
+                            pos += step;
+                        }
+                        pos -= 1 << 16;
+                        prev = cur;
+                    }
+                    // Nobody takes them: keep a second
+                    if samples.len() > limit {
+                        let excess = samples.len() - limit;
+                        samples.drain(..excess);
+                    }
+                },
+                |err| log::error!("Sound input error: {}", err),
+                None,
+            )
+            .map_err(|e| anyhow!("Failed to build audio input stream: {}", e))
+    }
+}
+
+impl Drop for CpalAudioSource {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Release);
+    }
+}
+
+impl AudioSource for CpalAudioSource {
+    fn set_active(&self, active: bool) {
+        // What was recorded before belongs to no recording
+        self.shared.samples.lock().unwrap().clear();
+        self.shared.wanted.store(active, Ordering::Release);
+    }
+
+    fn read(&self, into: &mut VecDeque<f32>) {
+        into.extend(self.shared.samples.lock().unwrap().drain(..));
+    }
+}
+
 pub struct CpalAudioProvider {
     streams: Vec<Arc<CpalAudioStream>>,
 }
@@ -285,5 +485,9 @@ impl AudioProvider for CpalAudioProvider {
         self.streams.push(stream.clone());
         let stream_sink = CpalAudioStreamSink { stream };
         Ok(Box::new(stream_sink))
+    }
+
+    fn create_source(&mut self, freq: i32, channels: u8) -> Result<Box<dyn AudioSource>> {
+        Ok(Box::new(CpalAudioSource::new(freq, channels)?))
     }
 }

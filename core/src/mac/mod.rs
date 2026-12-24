@@ -17,6 +17,7 @@ use pds::Pds;
 use portable::bus::MacPortableBus;
 use quadra::bus::Quadra700Bus;
 use quadra::q800_bus::Quadra800Bus;
+use quadra::q840av_bus::Quadra840AvBus;
 use scsi::bus::ScsiBus;
 use swim::chain::Chain;
 
@@ -115,6 +116,8 @@ pub enum MacModel {
     Quadra700,
     /// Macintosh Quadra 800
     Quadra800,
+    /// Macintosh Quadra 840AV
+    Quadra840AV,
 }
 
 #[allow(clippy::match_like_matches_macro)]
@@ -167,6 +170,8 @@ impl MacModel {
         ("05ad753fb594e656cf078023ec189e09e2a7655a780de993b75b8c51ed6b09ca", &[Self::Quadra800]),
         // Macintosh Quadra 800, Centris 610 and 650 (older)
         ("7d9cb8c3bae0e26171adf9f24bedf10bf6371ae3c9bdbcdfd3b94e5350099fb6", &[Self::Quadra800]),
+        // Macintosh Quadra 840AV and Centris/Quadra 660AV
+        ("1b94f0654a540392d4bf5edbad7638cc23dfb27708d4bedbae16ff34b6354d46", &[Self::Quadra840AV]),
     ];
 
     pub const fn has_adb(self) -> bool {
@@ -194,6 +199,7 @@ impl MacModel {
             Self::Quadra700 => 8 * 1024 * 1024,
             Self::LC475 => 36 * 1024 * 1024,
             Self::Quadra800 => 40 * 1024 * 1024,
+            Self::Quadra840AV => 32 * 1024 * 1024,
         }
     }
 
@@ -297,6 +303,16 @@ impl MacModel {
                 72 * 1024 * 1024,
                 136 * 1024 * 1024,
             ],
+            // Four pairs of SIMM sockets, each pair a bank of 4, 8 or 16 MB. The ROM
+            // takes full banks of 16 MB, then a smaller one.
+            Self::Quadra840AV => &[
+                8 * 1024 * 1024,
+                16 * 1024 * 1024,
+                24 * 1024 * 1024,
+                32 * 1024 * 1024,
+                64 * 1024 * 1024,
+                128 * 1024 * 1024,
+            ],
         }
     }
 
@@ -315,7 +331,8 @@ impl MacModel {
             | Self::LCIII
             | Self::Quadra700
             | Self::LC475
-            | Self::Quadra800 => true,
+            | Self::Quadra800
+            | Self::Quadra840AV => true,
         }
     }
 
@@ -352,6 +369,8 @@ impl MacModel {
             | Self::LCII
             | Self::Quadra700 => &[("1", MacSuperDrive), ("2", MacSuperDrive)],
             Self::LCIII | Self::LC475 | Self::Quadra800 => &[("1", MacSuperDrive)],
+            // The New Age controller, which takes no drive yet
+            Self::Quadra840AV => &[],
         }
     }
 
@@ -444,9 +463,10 @@ impl MacModel {
     }
 
     /// Whether the machine has the floppy controller of the `SWIM` bus, an IWM or a SWIM.
-    /// Every Mac has one.
+    /// The Quadra 840AV has the New Age controller instead, with its drive on the `Built-in`
+    /// bus.
     pub const fn has_swim(self) -> bool {
-        true
+        !matches!(self, Self::Quadra840AV)
     }
 
     /// The devices on the logic board of this model, by the id of their slot on the `Built-in`
@@ -468,6 +488,7 @@ impl MacModel {
             Self::LC475 => Lc475Bus::BUILT_IN,
             Self::Quadra700 => Quadra700Bus::BUILT_IN,
             Self::Quadra800 => Quadra800Bus::BUILT_IN,
+            Self::Quadra840AV => Quadra840AvBus::BUILT_IN,
         }
     }
 
@@ -483,7 +504,13 @@ impl MacModel {
     pub const fn has_hd20_port(self) -> bool {
         !matches!(
             self,
-            Self::LC | Self::LCII | Self::LCIII | Self::LC475 | Self::Quadra700 | Self::Quadra800
+            Self::LC
+                | Self::LCII
+                | Self::LCIII
+                | Self::LC475
+                | Self::Quadra700
+                | Self::Quadra800
+                | Self::Quadra840AV
         )
     }
 
@@ -527,7 +554,7 @@ impl MacModel {
             | Self::Portable15MB => M68000,
             Self::MacII | Self::MacIIFDHD | Self::LC => M68020,
             Self::MacIIx | Self::MacIIcx | Self::SE30 | Self::LCII | Self::LCIII => M68030,
-            Self::Quadra700 | Self::LC475 | Self::Quadra800 => M68040,
+            Self::Quadra700 | Self::LC475 | Self::Quadra800 | Self::Quadra840AV => M68040,
         }
     }
 
@@ -569,6 +596,8 @@ impl MacModel {
             // ID pins PA6, PA4, PA2 and PA1: $12, the Quadra 800. PA1 high
             // also tells the ROM that the RAM has both data buses.
             Self::Quadra800 => via::RegisterA(0x93),
+            // No ID pins: the machine is identified by the YMCA ID pins
+            Self::Quadra840AV => via::RegisterA(0x80),
         }
     }
 
@@ -578,7 +607,7 @@ impl MacModel {
             Self::MacII | Self::MacIIFDHD | Self::MacIIx => &["9", "A", "B", "C", "D", "E"],
             Self::MacIIcx => &["9", "A", "B"],
             Self::Quadra700 => &["D", "E"],
-            Self::Quadra800 => &["C", "D", "E"],
+            Self::Quadra800 | Self::Quadra840AV => &["C", "D", "E"],
             _ => &[],
         }
     }
@@ -596,7 +625,8 @@ impl MacModel {
             | Self::Classic
             | Self::LC
             | Self::LCII
-            | Self::LCIII => panic!("Invalid operation for this model"),
+            | Self::LCIII
+            | Self::Quadra840AV => panic!("Invalid operation for this model"),
             Self::MacII | Self::MacIIFDHD | Self::MacIIcx => macii::via2::RegisterB(0xFF),
             Self::MacIIx | Self::SE30 => macii::via2::RegisterB(0x87),
             Self::Quadra700 | Self::LC475 | Self::Quadra800 => macii::via2::RegisterB(0xCF),
@@ -665,6 +695,7 @@ impl Display for MacModel {
                 Self::Quadra700 => "Macintosh Quadra 700",
                 Self::LC475 => "Macintosh LC 475",
                 Self::Quadra800 => "Macintosh Quadra 800",
+                Self::Quadra840AV => "Macintosh Quadra 840AV",
             }
         )
     }

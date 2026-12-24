@@ -104,6 +104,8 @@ impl Bus {
     pub fn slot_label(&self, slot: &str) -> String {
         if matches!(self.kind, BusKind::Scsi) {
             format!("SCSI ID #{}", slot)
+        } else if self.kind == BusKind::BuiltIn && slot == built_in::FLOPPY {
+            "Floppy".to_string()
         } else {
             format!("{} #{}", self.title, slot)
         }
@@ -324,6 +326,10 @@ pub enum DeviceModel {
     DaynaPortEsi30,
     UniDisk35,
     Apple525Drive,
+    CivicVideo,
+    NewAgeDrive,
+    #[cfg(feature = "ethernet")]
+    BuiltInMace,
 }
 
 impl DeviceModel {
@@ -354,6 +360,10 @@ impl DeviceModel {
             Self::DafbVideo => &quadra::dafb::INFO,
             Self::MemcJrVideo => &quadra::dafb::INFO_MEMCJR,
             Self::DjMemcVideo => &quadra::dafb::INFO_DJMEMC,
+            Self::CivicVideo => &quadra::civic::INFO,
+            Self::NewAgeDrive => &quadra::newage::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::BuiltInMace => &ethernet::mace::INFO,
             Self::AppleIIePdsCard => &pds_iie::INFO,
             #[cfg(feature = "ethernet")]
             Self::AppleEthernetLc => &ethernet::appl_lc_sonic::INFO,
