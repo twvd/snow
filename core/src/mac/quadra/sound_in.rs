@@ -16,6 +16,10 @@ pub const IN_RATE: Ticks = 48_000;
 /// Samples are kept for this long more than a frame, as the host's come in bursts
 const IN_DELAY_MS: Ticks = 50;
 
+/// After this long without anything from the host, its input is off: no microphone, or
+/// recording from it isn't allowed
+const QUIET_MS: Ticks = 500;
+
 #[derive(Default)]
 pub struct SoundIn {
     source: Option<Box<dyn AudioSource>>,
@@ -26,6 +30,8 @@ pub struct SoundIn {
     primed: bool,
     /// The noise of an input with nothing on it
     noise: u32,
+    /// How long, in samples at IN_RATE of the Mac's time, the host has sent nothing
+    quiet: Ticks,
 }
 
 impl SoundIn {
@@ -42,9 +48,16 @@ impl SoundIn {
         self.active = active;
         self.host.clear();
         self.primed = false;
+        self.quiet = 0;
         if let Some(source) = &self.source {
             source.set_active(active);
         }
+    }
+
+    /// The Mac records what the host's input sends. The host records in real time, so the
+    /// emulation can't run faster than that without running out.
+    pub fn live(&self) -> bool {
+        self.active && self.source.is_some() && self.quiet < IN_RATE * QUIET_MS / 1000
     }
 
     /// A frame of `count` samples at `rate`, left and right, with the gains of Singer in
@@ -58,12 +71,18 @@ impl SoundIn {
         live: bool,
         out: &mut Vec<[i16; 2]>,
     ) {
+        let before = self.host.len();
         if let Some(source) = &self.source {
             source.read(&mut self.host);
         }
         let have = self.host.len() / 2;
         let step = IN_RATE as f64 / rate as f64;
         let want = (count as f64 * step).ceil() as usize;
+        if self.host.len() > before {
+            self.quiet = 0;
+        } else {
+            self.quiet = self.quiet.saturating_add(want as Ticks);
+        }
         let target = want + (IN_RATE * IN_DELAY_MS / 1000) as usize;
         if have >= target {
             self.primed = true;
@@ -174,5 +193,22 @@ mod tests {
         host.lock().unwrap().extend([0.0; 2 * 48_000]);
         input.frame(480, 48_000, [0, 0], true, &mut out);
         assert_eq!(input.host.len(), 2 * (480 + 2400 - 480));
+    }
+
+    #[test]
+    fn live_while_the_host_sends() {
+        let (mut input, host) = recorder();
+        let mut out = vec![];
+        assert!(input.live());
+        // Half a second of the Mac's time without anything: the host's input is off
+        for _ in 0..50 {
+            input.frame(480, 48_000, [0, 0], true, &mut out);
+        }
+        assert!(!input.live());
+        host.lock().unwrap().extend([0.0; 2 * 480]);
+        input.frame(480, 48_000, [0, 0], true, &mut out);
+        assert!(input.live());
+        input.set_active(false);
+        assert!(!input.live());
     }
 }

@@ -300,11 +300,15 @@ impl Psc {
             if self.out_clock >= self.frequency {
                 self.out_clock -= self.frequency;
                 let samples = self.out_sample(ram);
-                let play = match self.pace {
-                    SoundPace::Always => true,
-                    SoundPace::WhenSounding => !self.out.is_silent() || samples != self.last_out,
-                    SoundPace::Never => false,
-                };
+                // Recording from the host holds the emulation to its real time too
+                let play = self.input.live()
+                    || match self.pace {
+                        SoundPace::Always => true,
+                        SoundPace::WhenSounding => {
+                            !self.out.is_silent() || samples != self.last_out
+                        }
+                        SoundPace::Never => false,
+                    };
                 self.last_out = samples;
                 if play {
                     // A full sink only means the host plays behind
