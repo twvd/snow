@@ -2,6 +2,8 @@ pub mod flux;
 pub mod loaders;
 mod macformat;
 
+pub use macformat::MacFormatDecoder;
+
 use std::collections::HashMap;
 
 use rand::Rng;

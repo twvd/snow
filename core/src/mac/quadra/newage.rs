@@ -836,10 +836,18 @@ impl FloppyFunction for NewAge {
         self.eject_at = None;
     }
 
-    /// A blank disk: its sectors all zero, for the Mac to initialize
+    /// A disk image: a GCR one with its sectors read back from its bitstream, else a blank
+    /// disk, its sectors all zero, for the Mac to initialize
     fn insert_image(&mut self, image: Box<FloppyImage>, read_only: bool) -> Result<()> {
         let size = image.get_type().get_logical_size();
-        let mut disk = Disk::from_image(&vec![0; size], None, read_only)?;
+        let decoded = match image.get_type() {
+            FloppyType::Mac400K | FloppyType::Mac800K => {
+                snow_floppy::MacFormatDecoder::decode(image.as_ref())?
+            }
+            _ => None,
+        };
+        let data = decoded.map_or_else(|| vec![0; size], |(data, _)| data);
+        let mut disk = Disk::from_image(&data, None, read_only)?;
         disk.title = image.get_title().to_string();
         self.writeback = false;
         self.insert(disk);
@@ -1144,5 +1152,26 @@ mod tests {
     fn second_drive_is_absent() {
         let mut fdc = NewAge::new(FREQ);
         assert_eq!(command(&mut fdc, &[CMD_SENSE_DRIVE, 1]), [SDS_NO_DRIVE]);
+    }
+
+    #[test]
+    fn a_gcr_image_is_read_back_into_sectors() {
+        use snow_floppy::loaders::FloppyImageLoader;
+        let image = snow_floppy::loaders::Moof::load(
+            include_bytes!("../../../../frontend_egui/assets/BlueSCSI Toolbox.moof"),
+            None,
+        )
+        .unwrap();
+        let mut fdc = NewAge::new(FREQ);
+        fdc.insert_image(Box::new(image), true).unwrap();
+        let disk = fdc.disk.as_ref().unwrap();
+        assert_eq!(disk.format, Format::Gcr800K);
+        // An HFS disk: the master directory block's signature, 'BD', in block 2
+        assert_eq!(&disk.data[0x400..0x402], b"BD");
+
+        // A blank one is all zeros, for the Mac to initialize
+        let blank = FloppyImage::new(FloppyType::Mac800K, "blank");
+        fdc.insert_image(Box::new(blank), false).unwrap();
+        assert!(fdc.disk.as_ref().unwrap().data.iter().all(|&b| b == 0));
     }
 }

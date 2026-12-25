@@ -926,9 +926,12 @@ impl EmulatorState {
             return false;
         };
 
-        // Find a free floppy drive
+        // Find a free floppy drive: one that takes the bitstream images, or one that reads
+        // the sectors of an 800K disk back from them
         for drive in self.floppy_slots() {
-            if drive.takes_mac_images() && drive.status.ejected {
+            let takes =
+                drive.takes_mac_images() || drive.info.blank_formats.contains(&FloppyType::Mac800K);
+            if takes && drive.status.ejected {
                 sender
                     .send(EmulatorCommand::InsertFloppyImage(
                         drive.bus,
