@@ -316,6 +316,23 @@ impl<const C16M: bool> NativeClock<C16M> {
         Self::sync(acc, self.native_clockgen, 1, 0, C::CYCLE)
     }
 
+    /// Wait states of an access to a device that decides itself when it
+    /// ends: `end` gets the native tick, counted since boot, in which the
+    /// access starts, and returns the one at which it ends. The access
+    /// starts after acc.pending CPU ticks, which need not have been ticked
+    /// through the bus yet.
+    pub fn native_waits<C: CpuBus>(
+        &self,
+        acc: &BusAccess<C>,
+        end: impl FnOnce(Ticks) -> Ticks,
+    ) -> WaitTicks {
+        let (partial_tick, ticks_done) = self.native_clockgen.advance_and_wrap(acc.pending);
+        let start = self.native_ticks + ticks_done;
+        partial_tick
+            .in_ticks_until_out_ticks(end(start) - start)
+            .saturating_sub(C::CYCLE)
+    }
+
     /// Start of a VIA access cycle: the same, on a VIA tick instead of a
     /// native tick, with or without overclocking.
     ///
@@ -678,6 +695,21 @@ mod tests {
             DeviceCycle::Stall(2)
         ));
         assert_eq!(clock.scale_dev16_waits(0, 2), 8);
+    }
+
+    #[test]
+    fn native_waits() {
+        // Ends 4 native ticks after the next multiple of 4
+        let end = |start: Ticks| start.next_multiple_of(4) + 4;
+        let mut clock = NativeClock::<false>::new(1000);
+        run(&mut clock, 3);
+        // Starts at native tick 5 and ends at 12: 7 ticks, 3 of them waits
+        assert_eq!(clock.native_waits(&read(2), end), 3);
+        let mut clock = NativeClock::<false>::new(1000);
+        clock.set_cpu_frequency(2000);
+        run(&mut clock, 6);
+        // Starts half way into native tick 4, ends at 8: 7 CPU ticks to go
+        assert_eq!(clock.native_waits(&read(3), end), 3);
     }
 
     #[test]
