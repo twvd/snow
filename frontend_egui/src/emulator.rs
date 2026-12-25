@@ -709,6 +709,13 @@ impl EmulatorState {
             return;
         };
 
+        if crate::audio_cpal::input_knocked_out_device() {
+            log::warn!(
+                "The audio device {} went away just after its input opened: sound input from the host switched off",
+                device_id
+            );
+        }
+
         let Ok(new_provider) = CpalAudioProvider::new() else {
             return;
         };

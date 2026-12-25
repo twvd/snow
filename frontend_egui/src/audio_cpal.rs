@@ -264,6 +264,24 @@ pub fn host_input() -> bool {
     HOST_INPUT.load(Ordering::Acquire)
 }
 
+/// When the input last opened
+static INPUT_OPENED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A device that goes away this soon after its input opened was knocked off by it
+const INPUT_KNOCKOUT: Duration = Duration::from_secs(3);
+
+/// The default output went away. If the input had just opened, opening it is what made the
+/// device go (some USB headsets reset when their microphone starts): the input is switched off,
+/// or it would open again as soon as the device is back, over and over. True if it did.
+pub fn input_knocked_out_device() -> bool {
+    let opened = INPUT_OPENED.lock().unwrap().take();
+    if host_input() && opened.is_some_and(|t| t.elapsed() < INPUT_KNOCKOUT) {
+        set_host_input(false);
+        return true;
+    }
+    false
+}
+
 /// How long the input stays open after the machine stopped recording
 const SOURCE_LINGER: Duration = Duration::from_secs(2);
 
@@ -294,7 +312,10 @@ impl CpalAudioSource {
                 // Tried once each time the machine starts recording
                 if stream.is_none() && !failed {
                     match Self::open(shared, freq, channels) {
-                        Ok(s) => stream = Some(s),
+                        Ok(s) => {
+                            stream = Some(s);
+                            *INPUT_OPENED.lock().unwrap() = Some(std::time::Instant::now());
+                        }
                         Err(e) => {
                             log::error!("Sound input: {:#}", e);
                             failed = true;
