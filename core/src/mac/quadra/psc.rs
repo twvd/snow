@@ -586,8 +586,11 @@ impl Psc {
             if val & CTRL_PAUSE != 0 {
                 *ctrl |= CTRL_FROZEN;
             }
+            // A flush ends the current set with what it has moved: it is done, as when its
+            // count runs out, which the Mac waits for
             if val & CTRL_FLUSH != 0 {
-                self.dma_sets[c][usize::from(*ctrl & CTRL_SET)].cmd &= !CMD_ENABLED;
+                let set = &mut self.dma_sets[c][usize::from(*ctrl & CTRL_SET)];
+                set.cmd = (set.cmd & !CMD_ENABLED) | CMD_IF;
                 *ctrl = (*ctrl ^ CTRL_SET) | CTRL_PAUSE | CTRL_FROZEN;
             }
         } else {
@@ -690,7 +693,8 @@ impl Psc {
 
     /// The SCC channels: a byte at a time while the SCC's request pin asks for one in the
     /// direction the set moves, going on in the other set when one runs out. Channel A's
-    /// transmit channel follows /DTR//REQ, which only transmits.
+    /// transmit channel sends while the transmitter takes bytes: the serial driver of Mac OS
+    /// keeps /W//REQ A on the receiver and /DTR//REQ A off.
     pub fn scc_dma(&mut self, scc: &mut Scc, ram: &mut dyn DmaOps) {
         for (c, ch) in [
             (DMA_SCCA, SccCh::A),
@@ -701,7 +705,7 @@ impl Psc {
                 let set = &mut self.dma_sets[c][s];
                 let to_mem = set.cmd & CMD_DIR != 0;
                 let asks = if c == DMA_SCCA_TX {
-                    !to_mem && scc.dtr_req(ch)
+                    !to_mem && scc.tx_ready(ch)
                 } else {
                     match scc.wreq(ch) {
                         Some(DmaRequest::Rx(asks)) => to_mem && asks,
@@ -1198,26 +1202,48 @@ mod tests {
     }
 
     #[test]
-    fn scc_transmit_dma_on_both_request_pins() {
+    fn scc_transmit_dma_on_the_transmitter_and_the_request_pin() {
         let mut psc = Psc::new(40_000_000);
         let mut scc = Scc::new(crate::mac::scc::RTXC_FREQUENCY);
         let mut ram = Ram(vec![0; 0x400]);
         ram.0[0x300..0x303].copy_from_slice(b"abc");
         ram.0[0x340..0x342].copy_from_slice(b"de");
-        // Nothing moves while the pins aren't DMA requests
+        // Nothing moves while the transmitter is off and the pins aren't asking for it
         arm(&mut psc, 6, 0, 0x300, 3, CMD_ENABLED);
         arm(&mut psc, 5, 0, 0x340, 2, CMD_ENABLED);
         psc.scc_dma(&mut scc, &mut ram);
         assert!(scc.take_tx(SccCh::A).is_empty());
         assert!(scc.take_tx(SccCh::B).is_empty());
 
-        // /DTR//REQ A for channel 6, /W//REQ B on the transmitter for channel 5
-        scc_wr(&mut scc, SccCh::A, 14, 0x04);
+        // As the serial driver of Mac OS 8.1 sets up the modem port: /W//REQ A on the
+        // receiver, /DTR//REQ A off, the transmitter on. Channel 6 sends as it takes bytes.
+        scc_wr(&mut scc, SccCh::A, 1, 0xE4);
+        scc_wr(&mut scc, SccCh::A, 14, 0x01);
+        scc_wr(&mut scc, SccCh::A, 5, 0xEA);
+        // /W//REQ B on the transmitter for channel 5
         scc_wr(&mut scc, SccCh::B, 1, 0xC0);
         psc.scc_dma(&mut scc, &mut ram);
         assert_eq!(scc.take_tx(SccCh::A), b"abc");
         assert_eq!(scc.take_tx(SccCh::B), b"de");
         assert_eq!(psc.read(0x10C8, 2) as u16 & (CMD_IF | CMD_ENABLED), CMD_IF);
+    }
+
+    #[test]
+    fn a_flush_ends_the_set_as_the_serial_driver_waits_for() {
+        // As the serial driver of Mac OS 8.1 does when a program opens the modem port
+        let mut psc = Psc::new(40_000_000);
+        psc.write(0x1088, 2, 0x9200);
+        psc.write(0x1098, 2, 0x9200);
+        psc.write(0xC40, 2, 0x9000);
+        psc.write(0xC40, 2, 0x0400);
+        psc.write(0x1080, 4, 0x1A_F000);
+        psc.write(0x1084, 4, 0x800);
+        psc.write(0x1088, 2, 0x8800);
+        assert_eq!(psc.read(0xC40, 2) as u16 & CTRL_CIRQ, 0);
+        psc.write(0xC40, 2, 0x8200);
+        assert_ne!(psc.read(0xC40, 2) as u16 & CTRL_CIRQ, 0);
+        assert_eq!(psc.read(0x1088, 2) as u16 & (CMD_IF | CMD_ENABLED), CMD_IF);
+        assert_eq!(psc.read(0x1084, 4), 0x800);
     }
 
     #[test]

@@ -1043,6 +1043,11 @@ impl Scc {
         !self.ch[ch.to_usize().unwrap()].tx_queue.is_empty()
     }
 
+    /// Whether the transmitter takes a byte: it is enabled, and its buffer is always empty
+    pub fn tx_ready(&self, ch: SccCh) -> bool {
+        self.ch[ch.to_usize().unwrap()].tx_enable
+    }
+
     /// The /W//REQ pin of a channel set up as a DMA request asks for a transfer: on the
     /// receiver, a character is there to take; on the transmitter, the buffer is empty,
     /// which it always is. None if the pin isn't a DMA request.
