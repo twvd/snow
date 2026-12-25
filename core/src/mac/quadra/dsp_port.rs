@@ -6,8 +6,12 @@
 //! sound frame gives it a pulse on IR1; a frame whose pulse it hasn't taken yet is an overrun.
 //! A change of its BIO0 pin rings the host on level 5.
 //!
-//! Of its peripherals, the timer and the BIO pins are here, as the on-chip MMIO words; the
-//! serial I/O and the DMA are not.
+//! Of its peripherals, the timer and the BIO pins are here, as the on-chip MMIO words. The
+//! serial I/O and its DMA have their registers, but nothing moves: on the 840AV nothing is
+//! connected to the serial pins (sound comes and goes through the PSC's buffers in RAM, the
+//! GeoPort through the SCC and the PSC's DMA), so no serial clock ever shifts a bit. The output
+//! buffer reads empty, the input buffer never fills, and the DMA counters stay where they are
+//! set.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +32,12 @@ const MMIO_TIMER: u32 = 0x414;
 const MMIO_BIOC: u32 = 0x418;
 const MMIO_BIO: u32 = 0x41C;
 
+/// The serial I/O's input and output buffers and its control, and its DMA's input and output
+/// pointers and counters and its control
+const MMIO_IBUF: u32 = 0x404;
+const MMIO_SIO: std::ops::RangeInclusive<u32> = 0x404..=0x40C;
+const MMIO_DMA: std::ops::RangeInclusive<u32> = 0x420..=0x430;
+
 /// tcon: the timer counts, and reloads when it reaches 0
 const TCON_RUN: u8 = 0x01;
 const TCON_RELOAD: u8 = 0x02;
@@ -46,6 +56,13 @@ pub struct DspPort {
     timer_reload: u32,
     bioc: u8,
     bio: u8,
+    /// The serial I/O's and its DMA's registers, from $404 to $430 a word each; ibuf reads
+    /// what last came in, which is nothing
+    #[serde(default)]
+    sio: [u32; 12],
+    /// The DSP has been seen setting them up, for the log
+    #[serde(skip)]
+    sio_seen: bool,
 }
 
 impl Default for DspPort {
@@ -60,6 +77,8 @@ impl Default for DspPort {
             timer_reload: 0,
             bioc: 0,
             bio: 0,
+            sio: [0; 12],
+            sio_seen: false,
         }
     }
 }
@@ -82,6 +101,7 @@ impl DspPort {
             core.reset(0);
         }
         self.bio = 0;
+        self.sio = [0; 12];
         self.dead = false;
         self.owed = 0;
     }
@@ -106,6 +126,10 @@ impl DspPort {
             MMIO_TIMER => self.timer_count,
             MMIO_BIOC => u32::from(self.bioc),
             MMIO_BIO => self.bio_read(),
+            MMIO_IBUF => 0,
+            o if MMIO_SIO.contains(&o) || MMIO_DMA.contains(&o) => {
+                self.sio[((o - MMIO_IBUF) / 4) as usize]
+            }
             _ => 0,
         }
     }
@@ -153,6 +177,19 @@ impl DspPort {
                 let rang = (bio ^ self.bio) & 1 != 0;
                 self.bio = bio;
                 return rang;
+            }
+            o if MMIO_SIO.contains(&o) || MMIO_DMA.contains(&o) => {
+                let reg = &mut self.sio[((o - MMIO_IBUF) / 4) as usize];
+                *reg = (*reg & !mask) | (data & mask);
+                if !self.sio_seen {
+                    self.sio_seen = true;
+                    log::info!(
+                        "DSP3210 sets up its serial I/O or DMA ({:03X} = {:08X}): nothing is \
+                         connected to its serial pins",
+                        o,
+                        *reg
+                    );
+                }
             }
             _ => (),
         }
@@ -280,5 +317,25 @@ mod tests {
         assert!(port.running);
         port.set_held(true);
         assert!(!port.running);
+    }
+
+    #[test]
+    fn serial_and_dma_registers_keep_what_is_set() {
+        let mut port = DspPort::default();
+        let ioc = CHIP_BASE + 0x40C;
+        let odp = CHIP_BASE + 0x424;
+        port.mmio_write(ioc, 0x0001_2345, 4);
+        port.mmio_write(odp, 0x0010_0000, 4);
+        // A byte write keeps the rest of the word
+        port.mmio_write(odp + 3, 0x80, 1);
+        assert_eq!(port.mmio_read(ioc, 4), 0x0001_2345);
+        assert_eq!(port.mmio_read(odp, 4), 0x0010_0080);
+        // Nothing comes in, whatever is written to the input buffer
+        port.mmio_write(CHIP_BASE + 0x404, 0x55, 4);
+        assert_eq!(port.mmio_read(CHIP_BASE + 0x404, 4), 0);
+        // A reset clears them
+        port.set_held(true);
+        port.set_held(false);
+        assert_eq!(port.mmio_read(ioc, 4), 0);
     }
 }

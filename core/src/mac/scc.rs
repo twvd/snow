@@ -121,7 +121,12 @@ bitfield! {
         pub tx_ie: bool @ 1,
         pub parity_special: bool @ 2,
         pub rx_ie: u8 @ 3..=4,
-        // 3 bits WAIT/DMA stuff
+        /// /W//REQ follows the receiver (else the transmitter)
+        pub wreq_rx: bool @ 5,
+        /// /W//REQ is a DMA request (else a wait)
+        pub wreq_request: bool @ 6,
+        /// /W//REQ is enabled
+        pub wreq_enable: bool @ 7,
     }
 }
 
@@ -209,6 +214,13 @@ bitfield! {
     }
 }
 
+/// What a DMA request pin of the SCC asks for, and whether it asks now
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaRequest {
+    Rx(bool),
+    Tx(bool),
+}
+
 #[derive(
     Debug, ToPrimitive, Eq, PartialEq, Copy, Clone, Serialize, Deserialize, strum::EnumIter,
 )]
@@ -240,6 +252,13 @@ struct SccChannel {
     dcd_ie: bool,
 
     reg15: u8,
+
+    /// The /W//REQ pin setup, WR1 bits 5-7
+    #[serde(default)]
+    wreq: u8,
+    /// The /DTR//REQ pin is a transmit DMA request (WR14 bit 2)
+    #[serde(default)]
+    dtr_req: bool,
 
     /// Local loopback (WR14 bit 4)
     loopback: bool,
@@ -640,6 +659,7 @@ impl Scc {
             }
             1 => {
                 let r = WrReg1(val);
+                self.ch[chi].wreq = val & 0xE0;
                 self.ch[chi].tx_ie = r.tx_ie();
                 self.ch[chi].ext_ie = r.ext_ie();
 
@@ -761,6 +781,8 @@ impl Scc {
                         ch.tx_ip = false;
                         ch.ext_ip = false;
                         ch.loopback = false;
+                        ch.wreq = 0;
+                        ch.dtr_req = false;
                         ch.tx_underrun = true;
                         ch.rx_queue.clear();
                         ch.tx_queue.clear();
@@ -782,6 +804,7 @@ impl Scc {
             }
             14 => {
                 self.ch[chi].loopback = val & (1 << 4) != 0;
+                self.ch[chi].dtr_req = val & (1 << 2) != 0;
 
                 let enable = val & (1 << 0) != 0;
                 if enable && !self.ch[chi].brg_enable {
@@ -1018,6 +1041,38 @@ impl Scc {
 
     pub fn has_tx_data(&self, ch: SccCh) -> bool {
         !self.ch[ch.to_usize().unwrap()].tx_queue.is_empty()
+    }
+
+    /// The /W//REQ pin of a channel set up as a DMA request asks for a transfer: on the
+    /// receiver, a character is there to take; on the transmitter, the buffer is empty,
+    /// which it always is. None if the pin isn't a DMA request.
+    pub fn wreq(&self, ch: SccCh) -> Option<DmaRequest> {
+        let c = &self.ch[ch.to_usize().unwrap()];
+        let r = WrReg1(c.wreq);
+        if !r.wreq_enable() || !r.wreq_request() {
+            return None;
+        }
+        Some(if r.wreq_rx() {
+            DmaRequest::Rx(!c.sdlc && !c.rx_queue.is_empty())
+        } else {
+            DmaRequest::Tx(true)
+        })
+    }
+
+    /// The /DTR//REQ pin of a channel set up as a transmit DMA request asks for a byte: the
+    /// transmit buffer is empty, which it always is
+    pub fn dtr_req(&self, ch: SccCh) -> bool {
+        self.ch[ch.to_usize().unwrap()].dtr_req
+    }
+
+    /// A DMA read of the receive buffer
+    pub fn dma_read(&mut self, ch: SccCh) -> u8 {
+        self.read_data(ch)
+    }
+
+    /// A DMA write of the transmit buffer
+    pub fn dma_write(&mut self, ch: SccCh, val: u8) {
+        self.write_data(ch, val);
     }
 
     pub fn decode_addr(addr: Address) -> (SccCh, bool) {
@@ -1313,5 +1368,31 @@ mod tests {
         // The frame ends
         scc.write(0, 0xC0);
         assert!(scc.is_rx_ready_for_data(SccCh::B));
+    }
+
+    #[test]
+    fn dma_request_pins() {
+        let mut scc = async_scc(0x00);
+        assert_eq!(scc.wreq(SccCh::B), None);
+        assert!(!scc.dtr_req(SccCh::B));
+        // /W//REQ: enabled, a DMA request, on the receiver
+        wr(&mut scc, 1, 0xE0);
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Rx(false)));
+        scc.push_rx(SccCh::B, b"z");
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Rx(true)));
+        assert_eq!(scc.dma_read(SccCh::B), b'z');
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Rx(false)));
+        // On the transmitter, whose buffer is always empty
+        wr(&mut scc, 1, 0xC0);
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Tx(true)));
+        scc.dma_write(SccCh::B, b'q');
+        assert_eq!(scc.take_tx(SccCh::B), b"q");
+        // /DTR//REQ, WR14 bit 2
+        wr(&mut scc, 14, 0x04);
+        assert!(scc.dtr_req(SccCh::B));
+        // A channel reset (WR9 $40 for B) turns both off
+        wr(&mut scc, 9, 0x40);
+        assert_eq!(scc.wreq(SccCh::B), None);
+        assert!(!scc.dtr_req(SccCh::B));
     }
 }

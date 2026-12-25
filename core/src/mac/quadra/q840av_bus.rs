@@ -532,7 +532,11 @@ impl Quadra840AvBus {
                 self.psc.via2_write(offset, val);
                 Some(())
             }
-            io::SCC..=io::SCC_END => Self::dev_write(addr, val, self.scc.write(addr >> 1, val)),
+            io::SCC..=io::SCC_END => {
+                Self::dev_write(addr, val, self.scc.write(addr >> 1, val));
+                self.scc_dma();
+                Some(())
+            }
             io::SCSI..=io::SCSI_END => {
                 Self::dev_write(addr, val, self.scsi.write(offset, val));
                 self.scsi_dma();
@@ -592,6 +596,7 @@ impl Quadra840AvBus {
     fn psc_write(&mut self, addr: Address, len: u32, val: u32) -> Option<()> {
         self.psc.write((addr & Self::IO_MASK) - io::PSC, len, val);
         self.scsi_dma();
+        self.scc_dma();
         self.dsp.set_held(self.psc.dsp_held());
         Some(())
     }
@@ -663,6 +668,17 @@ impl Quadra840AvBus {
             writes: &mut self.dma_writes,
         };
         self.psc.scsi_dma(&mut self.scsi, &mut dma);
+    }
+
+    /// Lets the PSC's SCC channels move what the SCC's request pins ask for
+    fn scc_dma(&mut self) {
+        let mut dma = Dma {
+            ram: &mut self.ram,
+            rom: &self.rom,
+            overlay: self.overlay,
+            writes: &mut self.dma_writes,
+        };
+        self.psc.scc_dma(&mut self.scc, &mut dma);
     }
 
     /// An access to the I/O area
@@ -1061,6 +1077,7 @@ impl Tickable for Quadra840AvBus {
         self.nubus.tick(native_ticks, ctx, &mut nubus_dma)?;
         self.scsi.tick(native_ticks, ctx)?;
         self.scsi_dma();
+        self.scc_dma();
 
         // The DSP, in slices of 100 µs
         if self.dsp.running {

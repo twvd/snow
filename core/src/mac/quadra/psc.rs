@@ -25,7 +25,9 @@
 //! command in the high word of the third long. A channel moves data with its
 //! current set, and goes on with the other one when that one is ready, so the
 //! driver can arm the next transfer while one runs. Channel 0 is the SCSI,
-//! 1 and 2 the Ethernet receive and transmit, 3 the floppy.
+//! 1 and 2 the Ethernet receive and transmit, 3 the floppy, 4 and 5 the SCC's
+//! channels A and B on their /W//REQ pins, 6 channel A's transmitter on its
+//! /DTR//REQ pin (Apple's driver receives on 4 and transmits on 5 and 6).
 //!
 //! DSPOVERRUN, at $21C, holds the DSP3210 in reset, and records a sound frame
 //! whose pulse the DSP hadn't taken yet; the machine runs the DSP (see
@@ -38,6 +40,7 @@ use crate::debuggable::Debuggable;
 use crate::emulator::comm::EmulatorSpeed;
 use crate::mac::dma::DmaOps;
 use crate::mac::quadra::sound_in::SoundIn;
+use crate::mac::scc::{DmaRequest, Scc, SccCh};
 use crate::mac::scsi::esp::Esp;
 use crate::mac::sound::audiopath::{AudioPath, Panning};
 use crate::mac::sound::rate_converter::RateConverter;
@@ -115,6 +118,9 @@ const DMA_SCSI: usize = 0;
 const DMA_ENET_RX: usize = 1;
 const DMA_ENET_TX: usize = 2;
 const DMA_FDC: usize = 3;
+const DMA_SCCA: usize = 4;
+const DMA_SCCB: usize = 5;
+const DMA_SCCA_TX: usize = 6;
 
 /// DMA channel control. Written with bit 15 set, the bits written are set,
 /// else they are cleared; it reads with bit 15 set.
@@ -682,6 +688,46 @@ impl Psc {
         done
     }
 
+    /// The SCC channels: a byte at a time while the SCC's request pin asks for one in the
+    /// direction the set moves, going on in the other set when one runs out. Channel A's
+    /// transmit channel follows /DTR//REQ, which only transmits.
+    pub fn scc_dma(&mut self, scc: &mut Scc, ram: &mut dyn DmaOps) {
+        for (c, ch) in [
+            (DMA_SCCA, SccCh::A),
+            (DMA_SCCB, SccCh::B),
+            (DMA_SCCA_TX, SccCh::A),
+        ] {
+            while let Some(s) = self.dma_ready_set(c) {
+                let set = &mut self.dma_sets[c][s];
+                let to_mem = set.cmd & CMD_DIR != 0;
+                let asks = if c == DMA_SCCA_TX {
+                    !to_mem && scc.dtr_req(ch)
+                } else {
+                    match scc.wreq(ch) {
+                        Some(DmaRequest::Rx(asks)) => to_mem && asks,
+                        Some(DmaRequest::Tx(asks)) => !to_mem && asks,
+                        None => false,
+                    }
+                };
+                if !asks {
+                    break;
+                }
+                if to_mem {
+                    ram.write(set.addr, &[scc.dma_read(ch)]);
+                } else {
+                    let mut b = [0];
+                    ram.read(set.addr, &mut b);
+                    scc.dma_write(ch, b[0]);
+                }
+                set.addr = set.addr.wrapping_add(1);
+                set.count -= 1;
+                if set.count == 0 {
+                    self.dma_set_done(c);
+                }
+            }
+        }
+    }
+
     /// A received Ethernet frame, into the next 2 KB slot of the receive channel: the four
     /// status bytes, each in both bytes of a word, then the frame. The count is in slots.
     /// Returns false if the channel has no room.
@@ -1108,5 +1154,89 @@ mod tests {
         assert_eq!(psc.read(0x1008, 2), 0x0E00);
         psc.write(0x1008, 2, 0x0200);
         assert_eq!(psc.read(0x1008, 2), 0x0C00);
+    }
+
+    /// Arms set `s` of channel `c`: its address, count and command bits
+    fn arm(psc: &mut Psc, c: u32, s: u32, addr: u32, count: u32, cmd: u16) {
+        let set = 0x1000 + 0x20 * c + 0x10 * s;
+        psc.write(set, 4, addr);
+        psc.write(set + 4, 4, count);
+        psc.write(set + 8, 2, 0x8000 | u32::from(cmd));
+    }
+
+    /// An SCC register of a channel: A's control port at 1, B's at 0
+    fn scc_wr(scc: &mut Scc, ch: SccCh, reg: u8, val: u8) {
+        let port = if ch == SccCh::A { 1 } else { 0 };
+        crate::bus::BusMember::write(scc, port, reg);
+        crate::bus::BusMember::write(scc, port, val);
+    }
+
+    #[test]
+    fn scc_receive_dma_goes_on_in_the_other_set() {
+        let mut psc = Psc::new(40_000_000);
+        let mut scc = Scc::new(crate::mac::scc::RTXC_FREQUENCY);
+        let mut ram = Ram(vec![0; 0x400]);
+        // The receiver on, 8 bits; /W//REQ A: enabled, a DMA request, on the receiver
+        scc_wr(&mut scc, SccCh::A, 3, 0xC1);
+        scc_wr(&mut scc, SccCh::A, 1, 0xE0);
+        psc.write(0xC40, 2, 0x8000 | u32::from(CTRL_CIE));
+        arm(&mut psc, 4, 0, 0x100, 4, CMD_ENABLED | CMD_DIR | CMD_IE);
+        arm(&mut psc, 4, 1, 0x200, 8, CMD_ENABLED | CMD_DIR);
+        psc.scc_dma(&mut scc, &mut ram);
+        assert_eq!(&ram.0[0x100..0x104], [0; 4]);
+
+        scc.push_rx(SccCh::A, b"hello!");
+        psc.scc_dma(&mut scc, &mut ram);
+        assert_eq!(&ram.0[0x100..0x104], b"hell");
+        assert_eq!(&ram.0[0x200..0x202], b"o!");
+        // The first set is done and interrupts, the second goes on
+        assert_eq!(psc.read(0x1088, 2) as u16 & (CMD_IF | CMD_ENABLED), CMD_IF);
+        assert_eq!(psc.read(0x1094, 4), 6);
+        assert_eq!(psc.read(0x1090, 4), 0x202);
+        assert_ne!(psc.read(0xC40, 2) as u16 & CTRL_CIRQ, 0);
+        assert_eq!(psc.dma_irq_status(), 0x8000_0000 >> 4);
+    }
+
+    #[test]
+    fn scc_transmit_dma_on_both_request_pins() {
+        let mut psc = Psc::new(40_000_000);
+        let mut scc = Scc::new(crate::mac::scc::RTXC_FREQUENCY);
+        let mut ram = Ram(vec![0; 0x400]);
+        ram.0[0x300..0x303].copy_from_slice(b"abc");
+        ram.0[0x340..0x342].copy_from_slice(b"de");
+        // Nothing moves while the pins aren't DMA requests
+        arm(&mut psc, 6, 0, 0x300, 3, CMD_ENABLED);
+        arm(&mut psc, 5, 0, 0x340, 2, CMD_ENABLED);
+        psc.scc_dma(&mut scc, &mut ram);
+        assert!(scc.take_tx(SccCh::A).is_empty());
+        assert!(scc.take_tx(SccCh::B).is_empty());
+
+        // /DTR//REQ A for channel 6, /W//REQ B on the transmitter for channel 5
+        scc_wr(&mut scc, SccCh::A, 14, 0x04);
+        scc_wr(&mut scc, SccCh::B, 1, 0xC0);
+        psc.scc_dma(&mut scc, &mut ram);
+        assert_eq!(scc.take_tx(SccCh::A), b"abc");
+        assert_eq!(scc.take_tx(SccCh::B), b"de");
+        assert_eq!(psc.read(0x10C8, 2) as u16 & (CMD_IF | CMD_ENABLED), CMD_IF);
+    }
+
+    #[test]
+    fn scc_dma_moves_only_the_way_the_pin_asks() {
+        let mut psc = Psc::new(40_000_000);
+        let mut scc = Scc::new(crate::mac::scc::RTXC_FREQUENCY);
+        let mut ram = Ram(vec![0; 0x400]);
+        // /W//REQ A on the receiver, but the set transmits
+        scc_wr(&mut scc, SccCh::A, 3, 0xC1);
+        scc_wr(&mut scc, SccCh::A, 1, 0xE0);
+        arm(&mut psc, 4, 0, 0x100, 4, CMD_ENABLED);
+        scc.push_rx(SccCh::A, b"x");
+        psc.scc_dma(&mut scc, &mut ram);
+        assert!(scc.take_tx(SccCh::A).is_empty());
+        assert_eq!(psc.read(0x1084, 4), 4);
+        // A wait, not a request: nothing either
+        scc_wr(&mut scc, SccCh::A, 1, 0xA0);
+        arm(&mut psc, 4, 0, 0x100, 4, CMD_ENABLED | CMD_DIR);
+        psc.scc_dma(&mut scc, &mut ram);
+        assert_eq!(ram.0[0x100], 0);
     }
 }
