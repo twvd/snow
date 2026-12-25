@@ -577,6 +577,23 @@ impl Dsp3210 {
         self.waiting
     }
 
+    /// Asleep, with nothing left to change from one slot to the next: no interrupt to wake
+    /// it, the pulses on the EXT pins over, no DA write in flight, and the DAU pipeline
+    /// settled. A slot of it then does nothing, so any number of them may be skipped.
+    pub fn asleep_steady(&self) -> bool {
+        let flags = ((self.ps >> 4) & 0xF) as u8;
+        self.waiting
+            && self.pending_vector().is_none()
+            && self.ext_pulse.iter().all(|&p| p == 0)
+            && self.da_wr.iter().all(|w| !w.live)
+            && self.dau_flag_pipe.iter().all(|&f| f == flags)
+            && self.a_pipe.iter().all(|a| {
+                a.iter()
+                    .zip(&self.a)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            })
+    }
+
     /// Whether an interrupt of `vector` is pending
     pub fn is_pending(&self, vector: usize) -> bool {
         self.pending & (1 << vector) != 0
@@ -2080,5 +2097,24 @@ mod tests {
         d.step(&mut h);
         assert_eq!(d.level, Level::Interrupt);
         assert_eq!(d.cur_insn, 0x200 + 8 * VEC_EXT1 as u32);
+    }
+
+    #[test]
+    fn asleep_steady_once_the_pulses_are_over() {
+        let waiti = (0x27 << 26) | (1 << 24) | (6 << 21) | (1 << 10) | 10;
+        let (mut d, mut h) = dsp(&[waiti]);
+        d.step(&mut h);
+        assert_eq!(d.step(&mut h), Step::Waiti);
+        // A pulse on a masked pin doesn't wake it, but changes the pins while it lasts
+        d.ext_pulse(VEC_EXT1, 4);
+        assert!(!d.asleep_steady());
+        for _ in 0..8 {
+            assert_eq!(d.step(&mut h), Step::Waiti);
+        }
+        assert!(d.asleep_steady());
+        // An interrupt that would wake it
+        d.emr = 1 << VEC_TIMER;
+        d.request_interrupt(VEC_TIMER);
+        assert!(!d.asleep_steady());
     }
 }

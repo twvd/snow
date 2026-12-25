@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bus::Address;
 use crate::debuggable::Debuggable;
+use crate::emulator::comm::EmulatorSpeed;
 use crate::mac::dma::DmaOps;
 use crate::mac::quadra::sound_in::SoundIn;
 use crate::mac::scsi::esp::Esp;
@@ -146,6 +147,15 @@ struct DmaSet {
     cmd: u16,
 }
 
+/// When the PSC's sound output goes to the host
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SoundPace {
+    #[default]
+    Always,
+    WhenSounding,
+    Never,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Psc {
     /// Frequency of the ticks the PSC is given
@@ -175,6 +185,13 @@ pub struct Psc {
     snd_frames: Ticks,
     /// The output, converted to OUT_RATE, and the ticks into its current sample
     out: AudioPath,
+    /// When the output goes to the host. The host's queue takes it at the rate it plays, which
+    /// holds the emulation to the speed of the real machine.
+    #[serde(skip)]
+    pace: SoundPace,
+    /// The last output sample
+    #[serde(skip)]
+    last_out: [i16; 2],
     out_src: [RateConverter; 2],
     out_clock: Ticks,
     /// The host's sound input, and a frame of it
@@ -208,6 +225,8 @@ impl Psc {
             snd_clock: 0,
             snd_frames: 0,
             out: AudioPath::default(),
+            pace: SoundPace::Always,
+            last_out: [0; 2],
             out_src: Default::default(),
             out_clock: 0,
             input: SoundIn::default(),
@@ -281,8 +300,16 @@ impl Psc {
             if self.out_clock >= self.frequency {
                 self.out_clock -= self.frequency;
                 let samples = self.out_sample(ram);
-                // A full sink only means the host plays behind
-                let _ = self.out.push(samples, Panning::STEREO, 0.0);
+                let play = match self.pace {
+                    SoundPace::Always => true,
+                    SoundPace::WhenSounding => !self.out.is_silent() || samples != self.last_out,
+                    SoundPace::Never => false,
+                };
+                self.last_out = samples;
+                if play {
+                    // A full sink only means the host plays behind
+                    let _ = self.out.push(samples, Panning::STEREO, 0.0);
+                }
             }
         }
 
@@ -372,6 +399,19 @@ impl Psc {
                 .convert(step as u16, || Some(playing[ch]))
                 .unwrap_or(0)
         })
+    }
+
+    /// Sends the output to the host as `speed` wants: at the speed of the real machine
+    /// always, only while there is sound, or never, as the emulation then runs as fast as
+    /// it can
+    pub fn set_speed(&mut self, speed: EmulatorSpeed) {
+        self.pace = match speed {
+            EmulatorSpeed::Accurate => SoundPace::Always,
+            EmulatorSpeed::Dynamic => SoundPace::WhenSounding,
+            EmulatorSpeed::Uncapped | EmulatorSpeed::Video | EmulatorSpeed::FastForward(_) => {
+                SoundPace::Never
+            }
+        };
     }
 
     pub fn set_sink(&mut self, sink: Box<dyn AudioSink>) {
@@ -958,6 +998,30 @@ mod tests {
         fn is_empty(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn sound_goes_to_the_host_as_the_speed_wants() {
+        let mut psc = Psc::new(OUT_RATE);
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        psc.set_sink(Box::new(Capture(captured.clone())));
+        let mut ram = Ram(vec![0; 0x2000]);
+        psc.write(REG_SINGER_CTL, 4, 0);
+        psc.write(REG_SND_OUT_BASE, 4, 0x100);
+        psc.write(REG_SND_SIZE, 2, 0x200);
+        psc.write(REG_SND_COM, 2, 0x0400 | u32::from(SNDCOM_OUTEN));
+        // Uncapped, nothing holds the emulation back
+        psc.set_speed(EmulatorSpeed::Uncapped);
+        psc.tick(8192, &mut ram);
+        assert!(captured.lock().unwrap().is_empty());
+        // Dynamic, silence doesn't either
+        psc.set_speed(EmulatorSpeed::Dynamic);
+        psc.tick(8192, &mut ram);
+        assert!(captured.lock().unwrap().is_empty());
+        // Accurate, it all goes
+        psc.set_speed(EmulatorSpeed::Accurate);
+        psc.tick(8192, &mut ram);
+        assert!(!captured.lock().unwrap().is_empty());
     }
 
     #[test]

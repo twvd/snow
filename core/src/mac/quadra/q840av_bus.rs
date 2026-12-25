@@ -386,6 +386,7 @@ impl Quadra840AvBus {
     pub fn after_deserialize(&mut self) {
         self.civic.render().unwrap();
         self.psc.after_deserialize();
+        self.psc.set_speed(self.speed);
     }
 
     pub fn model(&self) -> MacModel {
@@ -604,9 +605,10 @@ impl Quadra840AvBus {
         let Some(mut core) = self.dsp.core.take() else {
             return;
         };
-        let steps = self.dsp.owed / BUS_FREQUENCY;
+        let mut steps = self.dsp.owed / BUS_FREQUENCY;
         self.dsp.owed %= BUS_FREQUENCY;
-        for _ in 0..steps {
+        while steps > 0 {
+            steps -= 1;
             let st = core.step(self);
             if self.dsp.timer_on() {
                 self.dsp.timer_tick(&mut core);
@@ -614,6 +616,14 @@ impl Quadra840AvBus {
                 // Asleep: nothing is owed
                 self.dsp.owed = 0;
                 break;
+            }
+            if st == Step::Waiti && core.asleep_steady() {
+                // Asleep with the timer running: nothing happens but its count, up to the
+                // slot it interrupts in, which runs one at a time again
+                let left = self.dsp.timer_slots_left(&core).unwrap_or(steps + 1);
+                let skip = steps.min(left - 1);
+                self.dsp.timer_skip(skip);
+                steps -= skip;
             }
             if matches!(st, Step::Breakpoint | Step::DoubleError) {
                 log::warn!("DSP3210 stopped ({:?}) at {:08X}", st, core.cur_insn());
@@ -752,6 +762,7 @@ impl Quadra840AvBus {
     pub fn set_speed(&mut self, speed: EmulatorSpeed) {
         info!("Emulation speed: {:?}", speed);
         self.speed = speed;
+        self.psc.set_speed(speed);
     }
 
     /// Frequency of the bus of the real hardware, without overclocking

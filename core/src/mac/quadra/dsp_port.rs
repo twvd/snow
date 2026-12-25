@@ -159,6 +159,23 @@ impl DspPort {
         false
     }
 
+    /// How many slots the timer counts before it interrupts, if it runs. Run out, it asks
+    /// for its interrupt in every slot, which changes nothing while that is pending.
+    pub fn timer_slots_left(&self, core: &Dsp3210) -> Option<u64> {
+        if self.tcon & TCON_RUN == 0 || self.timer_count == 0 && core.is_pending(VEC_TIMER) {
+            return None;
+        }
+        Some(u64::from(self.timer_count.max(1)))
+    }
+
+    /// Counts `slots` slots at once, fewer than timer_slots_left()
+    pub fn timer_skip(&mut self, slots: u64) {
+        if self.tcon & TCON_RUN != 0 && self.timer_count > 0 {
+            debug_assert!(slots < u64::from(self.timer_count));
+            self.timer_count -= slots as u32;
+        }
+    }
+
     /// The timer counts an instruction slot, if it runs. At 0 it interrupts, and starts over if
     /// it reloads.
     pub fn timer_tick(&mut self, core: &mut Dsp3210) {
@@ -237,6 +254,22 @@ mod tests {
         port.timer_tick(&mut core);
         assert!(core.is_pending(VEC_TIMER));
         assert_eq!(port.mmio_read(CHIP_BASE + MMIO_TIMER, 4), 3);
+    }
+
+    #[test]
+    fn timer_skips_up_to_its_interrupt() {
+        let mut port = DspPort::default();
+        let mut core = Dsp3210::new();
+        assert_eq!(port.timer_slots_left(&core), None);
+        port.mmio_write(CHIP_BASE + MMIO_TIMER, 10, 4);
+        port.mmio_write(CHIP_BASE + MMIO_TCON, TCON_RUN.into(), 4);
+        assert_eq!(port.timer_slots_left(&core), Some(10));
+        port.timer_skip(9);
+        assert!(!core.is_pending(VEC_TIMER));
+        port.timer_tick(&mut core);
+        assert!(core.is_pending(VEC_TIMER));
+        // Run out, with its interrupt pending, a slot changes nothing
+        assert_eq!(port.timer_slots_left(&core), None);
     }
 
     #[test]
