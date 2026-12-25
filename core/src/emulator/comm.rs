@@ -152,6 +152,9 @@ pub enum EmulatorCommand {
     /// `VideoInput::Camera`. Only the Quadra 840AV has one.
     #[serde(skip)]
     SetVideoInput(VideoInput, Option<Arc<dyn VideoSource>>),
+    /// Plugs a GeoPort Telecom Adapter into the modem port, or unplugs it. Only the Quadra
+    /// 840AV has the GeoPort hardware it needs; other machines ignore it.
+    SetGeoPort(bool),
 }
 
 /// Emulator speed tweak

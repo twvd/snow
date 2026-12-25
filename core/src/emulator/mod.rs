@@ -1905,6 +1905,11 @@ impl Tickable for Emulator {
                             self.user_error("This machine has no video input");
                         }
                     }
+                    EmulatorCommand::SetGeoPort(on) => {
+                        if let EmulatorConfig::Quadra840AV(cpu) = &mut self.config {
+                            cpu.bus.quadra840av_mut().set_geoport(on);
+                        }
+                    }
                     EmulatorCommand::ReplaceAudioProvider(audio_provider) => {
                         self.set_audio_provider(audio_provider)?;
                     }

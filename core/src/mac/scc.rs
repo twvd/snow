@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use super::geoport::GeoPortAdapter;
 use crate::{
     bus::{Address, BusMember},
     tickable::Ticks,
@@ -333,6 +334,10 @@ pub struct Scc {
 
     /// Master interrupt control (register 9)
     mic: WrReg9,
+
+    /// A GeoPort Telecom Adapter on channel A
+    #[serde(default)]
+    geoport: Option<GeoPortAdapter>,
 }
 
 impl Scc {
@@ -423,6 +428,11 @@ impl Scc {
 
     fn write_data(&mut self, ch: SccCh, val: u8) {
         let chi = ch.to_usize().unwrap();
+        if ch == SccCh::A
+            && let Some(pod) = &mut self.geoport
+        {
+            pod.tx(val, self.rtxc_elapsed);
+        }
         // In SDLC mode the LocalTalk bridge extracts complete packets
         // from the byte stream, so have the emulator poll it right away:
         // the driver's CTS poll window is too short to wait for the next
@@ -526,6 +536,12 @@ impl Scc {
 
     fn read_ctrl(&mut self, ch: SccCh) -> u8 {
         let chi = ch.to_usize().unwrap();
+        if ch == SccCh::A
+            && self.reg == 0
+            && let Some(pod) = &mut self.geoport
+        {
+            pod.rx_poll(self.rtxc_elapsed);
+        }
 
         // Determine RX char available based on mode
         let rx_char_avail = if self.ch[chi].sdlc {
@@ -659,6 +675,14 @@ impl Scc {
             }
             1 => {
                 let r = WrReg1(val);
+                // The receiver asks for DMA, with its interrupts off
+                if ch == SccCh::A
+                    && val & 0xE0 == 0xE0
+                    && val & 0x18 == 0
+                    && let Some(pod) = &mut self.geoport
+                {
+                    pod.rx_dma(self.rtxc_elapsed, self.rtxc_frequency);
+                }
                 self.ch[chi].wreq = val & 0xE0;
                 self.ch[chi].tx_ie = r.tx_ie();
                 self.ch[chi].ext_ie = r.ext_ie();
@@ -735,6 +759,11 @@ impl Scc {
             }
             5 => {
                 let r = WrReg5(val);
+                if ch == SccCh::A
+                    && let Some(pod) = &mut self.geoport
+                {
+                    pod.dtr(r.dtr());
+                }
                 let was_tx_enabled = self.ch[chi].tx_enable;
                 self.ch[chi].tx_enable = r.tx_enable();
                 self.ch[chi].tx_ip = false;
@@ -889,6 +918,13 @@ impl Scc {
         let clocks = self.rtxc_clock / frequency;
         self.rtxc_clock -= clocks * frequency;
         self.rtxc_elapsed += clocks;
+        if let Some(pod) = &mut self.geoport {
+            let held = self.ch[0].rx_queue.len();
+            let out = pod.tick(self.rtxc_elapsed, self.rtxc_frequency, held);
+            if !out.is_empty() {
+                self.push_rx(SccCh::A, &out);
+            }
+        }
         for ch in &mut self.ch {
             ch.lt_rx_quiet = ch.lt_rx_quiet.saturating_add(clocks);
         }
@@ -1041,6 +1077,24 @@ impl Scc {
 
     pub fn has_tx_data(&self, ch: SccCh) -> bool {
         !self.ch[ch.to_usize().unwrap()].tx_queue.is_empty()
+    }
+
+    /// Connects a GeoPort Telecom Adapter to channel A, or takes it away
+    pub fn set_geoport(&mut self, on: bool) {
+        if on != self.geoport.is_some() {
+            self.geoport = on.then(GeoPortAdapter::default);
+        }
+    }
+
+    pub fn geoport(&self) -> bool {
+        self.geoport.is_some()
+    }
+
+    /// Whether the GeoPort adapter's clock lets channel A send another byte
+    pub fn geoport_take_tx_credit(&mut self) -> bool {
+        self.geoport
+            .as_mut()
+            .is_some_and(|pod| pod.take_tx_credit())
     }
 
     /// Whether the transmitter takes a byte: it is enabled, and its buffer is always empty

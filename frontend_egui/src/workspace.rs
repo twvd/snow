@@ -337,6 +337,9 @@ pub struct Workspace {
     /// Serial bridges per SCC channel (index 0 = Channel A, index 1 = Channel B)
     pub serial_bridges: [Option<SerialBridgeConfig>; 2],
 
+    /// A GeoPort Telecom Adapter on the modem port (Quadra 840AV)
+    pub geoport: bool,
+
     /// The Apple IIe joystick bindings; None to use those of the settings
     #[serde(deserialize_with = "deserialize_bindings_lenient")]
     pub iie_joystick_bindings: Option<JoyBindings>,
@@ -423,6 +426,7 @@ impl Default for Workspace {
             shader_configs: Vec::new(),
             ethernet_link_type: Lenient::Read(EthernetLinkType::default()),
             serial_bridges: [None, None],
+            geoport: false,
             iie_joystick_bindings: None,
             nat_network: None,
             #[cfg(feature = "afp_server")]

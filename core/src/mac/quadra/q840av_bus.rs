@@ -256,6 +256,10 @@ impl DmaOps for Dma<'_> {
     }
 }
 
+/// The DSP's BIO pin that a GeoPort adapter on the modem port pulls high: the GeoPort software
+/// finds the adapter there, or tells that it is not connected
+const GEOPORT_BIO: u8 = 1 << 3;
+
 #[derive(Serialize, Deserialize)]
 pub struct Quadra840AvBus {
     /// Interrupt level, until a tick of the bus or an access to the I/O area
@@ -412,6 +416,12 @@ impl Quadra840AvBus {
             Err(e) => log::info!("No sound input: {:#}", e),
         }
         Ok(())
+    }
+
+    /// Plugs a GeoPort Telecom Adapter into the modem port, or unplugs it: see `mac::geoport`
+    pub fn set_geoport(&mut self, on: bool) {
+        self.scc.set_geoport(on);
+        self.dsp.set_pins(if on { GEOPORT_BIO } else { 0 });
     }
 
     /// Where the video input's picture comes from: see `Civic::set_video_input()`
@@ -944,7 +954,10 @@ impl Bus<Address, Byte> for Quadra840AvBus {
 
         self.via1 = Via::new(self.model);
         self.psc.reset();
+        // A GeoPort adapter stays plugged in
+        let geoport = self.scc.geoport();
         self.scc = Scc::new(SCC_RTXC_FREQUENCY);
+        self.scc.set_geoport(geoport);
         self.civic.reset();
         self.nubus.reset();
         self.scsi.reset();

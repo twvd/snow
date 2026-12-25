@@ -1623,6 +1623,13 @@ impl EmulatorState {
         Ok(sender.send(EmulatorCommand::SerialBridgeEnable(ch, config))?)
     }
 
+    /// Plugs a GeoPort Telecom Adapter into the modem port of a Quadra 840AV, or unplugs it
+    pub fn set_geoport(&self, on: bool) {
+        if let Some(ref sender) = self.cmdsender {
+            let _ = sender.send(EmulatorCommand::SetGeoPort(on));
+        }
+    }
+
     pub fn disable_serial_bridge(&self, ch: SccCh) -> Result<()> {
         let Some(ref sender) = self.cmdsender else {
             return Ok(());

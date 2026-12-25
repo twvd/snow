@@ -141,6 +141,10 @@ const CMD_DIR: u16 = 0x0200;
 const CMD_TERMCNT: u16 = 0x0400;
 const CMD_ENABLED: u16 = 0x0800;
 const CMD_IE: u16 = 0x1000;
+/// Circular mode, as the GeoPort's serial layer uses it: set 0 moves the data, and when its
+/// count runs out it starts over from set 1's address and count and sets IF. PAUSE in the
+/// channel's control holds it.
+const CMD_CIRCULAR: u16 = 0x4000;
 
 /// A received Ethernet frame takes 2 KB of the buffer, its status first
 pub const ENET_RX_SLOT: usize = 0x800;
@@ -701,11 +705,23 @@ impl Psc {
             (DMA_SCCB, SccCh::B),
             (DMA_SCCA_TX, SccCh::A),
         ] {
-            while let Some(s) = self.dma_ready_set(c) {
+            loop {
+                let circular = self.dma_sets[c][0].cmd & CMD_CIRCULAR != 0;
+                let s = if circular {
+                    if self.dma_ctrl[c] & CTRL_PAUSE != 0 || self.dma_sets[c][0].count == 0 {
+                        break;
+                    }
+                    0
+                } else if let Some(s) = self.dma_ready_set(c) {
+                    s
+                } else {
+                    break;
+                };
                 let set = &mut self.dma_sets[c][s];
                 let to_mem = set.cmd & CMD_DIR != 0;
                 let asks = if c == DMA_SCCA_TX {
-                    !to_mem && scc.tx_ready(ch)
+                    // A circular stream goes out at the pace of the GeoPort adapter's clock
+                    !to_mem && scc.tx_ready(ch) && (!circular || scc.geoport_take_tx_credit())
                 } else {
                     match scc.wreq(ch) {
                         Some(DmaRequest::Rx(asks)) => to_mem && asks,
@@ -725,7 +741,14 @@ impl Psc {
                 }
                 set.addr = set.addr.wrapping_add(1);
                 set.count -= 1;
-                if set.count == 0 {
+                if set.count == 0 && circular {
+                    let (addr, count) = (self.dma_sets[c][1].addr, self.dma_sets[c][1].count);
+                    let set = &mut self.dma_sets[c][0];
+                    set.addr = addr;
+                    set.count = count;
+                    set.cmd |= CMD_IF;
+                    self.dma_update_irq();
+                } else if set.count == 0 {
                     self.dma_set_done(c);
                 }
             }
@@ -880,7 +903,8 @@ impl Psc {
                     4 => set.count = merge(set.count),
                     // Bit 15 tells whether the bits written are set or cleared
                     8 if mask & 0xFFFF_0000 != 0 => {
-                        let bits = (val >> 16) as u16 & (CMD_IE | CMD_ENABLED | CMD_DIR | CMD_IF);
+                        let bits = (val >> 16) as u16
+                            & (CMD_IE | CMD_ENABLED | CMD_DIR | CMD_IF | CMD_CIRCULAR);
                         if val & 0x8000_0000 != 0 {
                             set.cmd |= bits;
                         } else {
@@ -1264,5 +1288,30 @@ mod tests {
         arm(&mut psc, 4, 0, 0x100, 4, CMD_ENABLED | CMD_DIR);
         psc.scc_dma(&mut scc, &mut ram);
         assert_eq!(ram.0[0x100], 0);
+    }
+
+    #[test]
+    fn circular_receive_starts_over_from_set_1() {
+        // As the GeoPort's serial layer sets up channel 4
+        let mut psc = Psc::new(40_000_000);
+        let mut scc = Scc::new(crate::mac::scc::RTXC_FREQUENCY);
+        let mut ram = Ram(vec![0; 0x400]);
+        scc_wr(&mut scc, SccCh::A, 3, 0xC1);
+        scc_wr(&mut scc, SccCh::A, 1, 0xE0);
+        psc.write(0xC40, 2, 0x8400);
+        psc.write(0x1090, 4, 0x200);
+        psc.write(0x1080, 4, 0x200);
+        psc.write(0x1094, 4, 4);
+        psc.write(0x1084, 4, 4);
+        psc.write(0x1088, 2, 0xD200);
+        scc.push_rx(SccCh::A, b"abcdef");
+        // Paused: nothing moves
+        psc.scc_dma(&mut scc, &mut ram);
+        assert_eq!(ram.0[0x200], 0);
+        psc.write(0xC40, 2, 0x0400);
+        psc.scc_dma(&mut scc, &mut ram);
+        assert_eq!(&ram.0[0x200..0x204], b"efcd");
+        assert_eq!(psc.read(0x1084, 4), 2);
+        assert_ne!(psc.read(0x1088, 2) as u16 & CMD_IF, 0);
     }
 }

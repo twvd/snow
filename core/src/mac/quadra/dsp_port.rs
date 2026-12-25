@@ -4,7 +4,8 @@
 //! is its external memory from 0, its on-chip window is at $50030000, and the Mac's I/O from
 //! $50800000 is at $F0000000. DSPRESET in the PSC's DSPOVERRUN register holds it in reset. Each
 //! sound frame gives it a pulse on IR1; a frame whose pulse it hasn't taken yet is an overrun.
-//! A change of its BIO0 pin rings the host on level 5.
+//! A change of its BIO0 pin rings the host on level 5. BIO3 is high when a GeoPort adapter is on
+//! the modem port.
 //!
 //! Of its peripherals, the timer and the BIO pins are here, as the on-chip MMIO words. The
 //! serial I/O and its DMA have their registers, but nothing moves: on the 840AV nothing is
@@ -56,6 +57,9 @@ pub struct DspPort {
     timer_reload: u32,
     bioc: u8,
     bio: u8,
+    /// The levels the outside drives on the BIO pins that are inputs
+    #[serde(default)]
+    pins_in: u8,
     /// The serial I/O's and its DMA's registers, from $404 to $430 a word each; ibuf reads
     /// what last came in, which is nothing
     #[serde(default)]
@@ -77,6 +81,7 @@ impl Default for DspPort {
             timer_reload: 0,
             bioc: 0,
             bio: 0,
+            pins_in: 0,
             sio: [0; 12],
             sio_seen: false,
         }
@@ -111,9 +116,15 @@ impl DspPort {
         self.tcon & TCON_RUN != 0
     }
 
+    /// The levels the outside drives on the BIO pins: a GeoPort adapter on the modem port
+    /// pulls BIO3 high
+    pub fn set_pins(&mut self, pins: u8) {
+        self.pins_in = pins;
+    }
+
     /// The BIO register reads each pin, then its output bit
     fn bio_read(&self) -> u32 {
-        let pins = self.bio & self.bioc;
+        let pins = (self.bio & self.bioc) | (self.pins_in & !self.bioc);
         (0..8).fold(0, |v, i| {
             v | (u32::from((pins >> i) & 1) << (2 * i))
                 | (u32::from((self.bio >> i) & 1) << (2 * i + 1))
