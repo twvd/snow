@@ -37,6 +37,8 @@ PlistBuddy Snow.app/Contents/Info.plist -c "add NSHighResolutionCapable bool tru
 PlistBuddy Snow.app/Contents/version.plist -c "add ProjectName string Snow"
 
 PlistBuddy Snow.app/Contents/Info.plist -c "add CFBundleExecutable string Snow"
+# Without an identifier, macOS knows of no app to show the microphone and camera indicators for
+PlistBuddy Snow.app/Contents/Info.plist -c "add CFBundleIdentifier string dev.thomasw.snow"
 PlistBuddy Snow.app/Contents/Info.plist -c "add CFBundleDevelopmentRegion string en"
 PlistBuddy Snow.app/Contents/Info.plist -c "add CFBundleInfoDictionaryVersion string 6.0"
 PlistBuddy Snow.app/Contents/Info.plist -c "add CFBundleName string Snow"
