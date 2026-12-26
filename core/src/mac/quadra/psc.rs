@@ -212,6 +212,9 @@ pub struct Psc {
 
     /// DMA registers
     dma_ctrl: [u16; DMA_CHANNELS],
+    /// A circular channel is in the second of its two blocks
+    #[serde(default)]
+    circ_second: [bool; DMA_CHANNELS],
     dma_sets: [[DmaSet; 2]; DMA_CHANNELS],
 }
 
@@ -242,6 +245,7 @@ impl Psc {
             input: SoundIn::default(),
             recorded: vec![],
             dma_ctrl: [0; DMA_CHANNELS],
+            circ_second: [false; DMA_CHANNELS],
             dma_sets: [[DmaSet::default(); 2]; DMA_CHANNELS],
         };
         psc.reset();
@@ -717,6 +721,7 @@ impl Psc {
                 } else {
                     break;
                 };
+                let rest = self.dma_sets[c][1].count & 3;
                 let set = &mut self.dma_sets[c][s];
                 let to_mem = set.cmd & CMD_DIR != 0;
                 let asks = if c == DMA_SCCA_TX {
@@ -741,8 +746,18 @@ impl Psc {
                 }
                 set.addr = set.addr.wrapping_add(1);
                 set.count -= 1;
-                if set.count == 0 && circular {
-                    let (addr, count) = (self.dma_sets[c][1].addr, self.dma_sets[c][1].count);
+                // A circular channel moves whole 4-byte frames, in two blocks that take
+                // turns: set 1's address, and that plus its count rounded up to 4. The
+                // GeoPort's serial layer gives a count of $142 and reads $140 bytes at its
+                // base and at base + $144.
+                if circular && set.count <= rest {
+                    let (base, count) = (self.dma_sets[c][1].addr, self.dma_sets[c][1].count);
+                    self.circ_second[c] = !self.circ_second[c];
+                    let addr = if self.circ_second[c] {
+                        base.wrapping_add((count + 3) & !3)
+                    } else {
+                        base
+                    };
                     let set = &mut self.dma_sets[c][0];
                     set.addr = addr;
                     set.count = count;
@@ -912,6 +927,10 @@ impl Psc {
                         }
                     }
                     _ => (),
+                }
+                // A new set 0 address: a circular channel starts with its first block
+                if reg & 0x1C == 0 {
+                    self.circ_second[c] = false;
                 }
                 self.dma_update_irq();
             }
@@ -1291,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn circular_receive_starts_over_from_set_1() {
+    fn circular_receive_takes_turns_in_two_blocks() {
         // As the GeoPort's serial layer sets up channel 4
         let mut psc = Psc::new(40_000_000);
         let mut scc = Scc::new(crate::mac::scc::RTXC_FREQUENCY);
@@ -1310,7 +1329,7 @@ mod tests {
         assert_eq!(ram.0[0x200], 0);
         psc.write(0xC40, 2, 0x0400);
         psc.scc_dma(&mut scc, &mut ram);
-        assert_eq!(&ram.0[0x200..0x204], b"efcd");
+        assert_eq!(&ram.0[0x200..0x206], b"abcdef");
         assert_eq!(psc.read(0x1084, 4), 2);
         assert_ne!(psc.read(0x1088, 2) as u16 & CMD_IF, 0);
     }

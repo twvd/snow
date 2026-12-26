@@ -1074,6 +1074,10 @@ impl Tickable for Quadra840AvBus {
             writes: &mut self.dma_writes,
         };
         let frame = self.psc.tick(native_ticks, &mut dma);
+        if frame {
+            // The GeoPort adapter's samples run on the Mac's sound clock
+            self.scc.geoport_frame();
+        }
         #[cfg(feature = "ethernet")]
         {
             let mut enet = EnetDma {

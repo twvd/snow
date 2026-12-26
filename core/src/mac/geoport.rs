@@ -19,7 +19,8 @@ use crate::tickable::Ticks;
 
 /// The ID packet, for the original adapter
 const ID_PACKET: [u8; 7] = {
-    let id = [0x00, 0x01, 0x00, 0x02];
+    // Mode 4: 4-byte frames, a sample each way at 8 kHz
+    let id = [0x00, 0x01, 0x00, 0x04];
     let sum = 0xFFu8
         .wrapping_add(id[0])
         .wrapping_add(id[1])
@@ -29,7 +30,7 @@ const ID_PACKET: [u8; 7] = {
 };
 
 /// Bytes a second of the stream, each way
-const STREAM_RATE: Ticks = 19200;
+const STREAM_RATE: Ticks = 32000;
 
 /// Bytes the receiver may hold before the adapter waits for the Mac to take them
 const RX_ROOM: usize = 16;
@@ -52,6 +53,343 @@ pub struct GeoPortAdapter {
     /// When the stream's next byte is due, while it runs
     stream: Option<Ticks>,
     tx_credit: u32,
+    #[serde(skip)]
+    phase: u32,
+    /// Where the next byte from the Mac falls in its frame, once the stream's sync is past
+    #[serde(skip)]
+    tx_pos: Option<u8>,
+    #[serde(skip)]
+    tx_hi: u8,
+    #[serde(skip)]
+    line: Line,
+    /// The Mac's sound frames clock the stream: the last frame's time, the time between
+    /// frames, the bytes due by the last frame, and the bytes made due since the stream began
+    #[serde(skip)]
+    frame_at: Option<Ticks>,
+    #[serde(skip)]
+    frame_period: Ticks,
+    #[serde(skip)]
+    frame_target: u64,
+    #[serde(skip)]
+    made_due: u64,
+    /// Bytes due that the receiver had no room for yet
+    #[serde(skip)]
+    rx_pending: u32,
+}
+
+/// Bytes of the stream in a sound frame, each way: 80 frames of 4 bytes
+const FRAME_BYTES: u64 = 320;
+
+/// How far the stream's bytes run behind the sound frames. The DSP refills the block the
+/// PSC's DMA sends from at each frame; this many bytes behind, the DMA never takes a block
+/// the DSP is still writing (found by testing two machines on one line).
+const FRAME_PHASE: u64 = 36;
+
+/// Samples of delay on a call, 40 ms: the far end's samples wait in the inbox until it holds
+/// this many, so the two machines' clocks needn't match
+const LINE_DELAY: usize = 320;
+
+/// The most the inbox holds, 0.2 s
+const LINE_INBOX_MAX: usize = 1600;
+
+/// A switchboard joining the lines of the emulators in this process: a line that has dialled
+/// is put through to another line
+#[derive(Debug, Default)]
+struct Exchange {
+    /// Samples for the line, from the line it is put through to
+    inbox: std::collections::VecDeque<i16>,
+    /// The inbox has filled to its delay: samples are taken from it
+    primed: bool,
+    peer: Option<std::sync::Weak<std::sync::Mutex<Self>>>,
+}
+
+type Port = std::sync::Arc<std::sync::Mutex<Exchange>>;
+
+static SWITCHBOARD: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Exchange>>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn new_port() -> Port {
+    let port = Port::default();
+    let mut sb = SWITCHBOARD.lock().unwrap();
+    sb.retain(|w| w.strong_count() > 0);
+    sb.push(std::sync::Arc::downgrade(&port));
+    port
+}
+
+/// Puts a line through to another line that isn't busy; true if there was one
+fn put_through(port: &Port) -> bool {
+    let lines: Vec<Port> = SWITCHBOARD
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    for other in lines {
+        if std::sync::Arc::ptr_eq(&other, port) {
+            continue;
+        }
+        {
+            let mut o = other.lock().unwrap();
+            if o.peer.is_some() {
+                continue;
+            }
+            o.peer = Some(std::sync::Arc::downgrade(port));
+            o.inbox.clear();
+        }
+        let mut me = port.lock().unwrap();
+        me.peer = Some(std::sync::Arc::downgrade(&other));
+        me.inbox.clear();
+        drop(me);
+        return true;
+    }
+    false
+}
+
+/// The phone line behind the adapter: a dial tone until the modem dials, then ringback
+#[derive(Debug)]
+struct Line {
+    port: Port,
+    state: LineState,
+    /// Samples since the state began
+    t: u32,
+    dtmf: Dtmf,
+    /// The rx frame being sent: its sample
+    sample: u16,
+    noise: u32,
+    echo: std::collections::VecDeque<i16>,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            port: new_port(),
+            state: LineState::default(),
+            t: 0,
+            dtmf: Dtmf::default(),
+            sample: 0,
+            noise: 1,
+            echo: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LineState {
+    #[default]
+    DialTone,
+    /// Digits have come; ringback starts when they stop
+    Dialling,
+    Ringback,
+    /// Put through to another line
+    Connected,
+}
+
+/// Samples a second on the line
+const LINE_RATE: u32 = 8000;
+
+impl Line {
+    fn tone(t: u32, f1: f64, f2: f64) -> i16 {
+        let t = f64::from(t) / f64::from(LINE_RATE);
+        let v = ((2.0 * std::f64::consts::PI * f1 * t).sin()
+            + (2.0 * std::f64::consts::PI * f2 * t).sin())
+            * 4000.0;
+        v as i16
+    }
+
+    /// The next sample to the Mac, with the echo and the faint noise of a real line: the
+    /// modem's software measures the line's levels, and a level of exactly 0 hangs its DSP
+    /// code
+    fn next(&mut self) -> i16 {
+        const NOISE: i32 = 128;
+        let v = self.next_clean();
+        // The hybrid's echo of what the Mac sends, 1 ms on, at -20 dB
+        let echo = self
+            .echo
+            .get(self.echo.len().wrapping_sub(8))
+            .copied()
+            .unwrap_or(0)
+            / 10;
+        self.noise = self.noise.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let n = ((((self.noise >> 16) & 0xFFFF) as i32 * (2 * NOISE + 1)) >> 16) - NOISE;
+        v.saturating_add(echo).saturating_add(n as i16)
+    }
+
+    fn next_clean(&mut self) -> i16 {
+        self.t = self.t.wrapping_add(1);
+        // Another line put through to this one
+        if self.state != LineState::Connected && self.port.lock().unwrap().peer.is_some() {
+            log::info!("GeoPort line: put through");
+            self.state = LineState::Connected;
+        }
+        match self.state {
+            LineState::Connected => {
+                let mut p = self.port.lock().unwrap();
+                if !p.primed {
+                    if p.inbox.len() < LINE_DELAY {
+                        return 0;
+                    }
+                    p.primed = true;
+                }
+                p.inbox.pop_front().unwrap_or_else(|| {
+                    // The far end fell behind: wait for the delay to fill again
+                    p.primed = false;
+                    0
+                })
+            }
+            LineState::DialTone => Self::tone(self.t, 350.0, 440.0),
+            LineState::Dialling => {
+                // 3 s after the last digit, the far end rings
+                if self.dtmf.since_digit > 3 * LINE_RATE {
+                    if put_through(&self.port) {
+                        log::info!("GeoPort line: dialled {}, put through", self.dtmf.digits);
+                        self.state = LineState::Connected;
+                    } else {
+                        log::info!("GeoPort line: dialled {}, ringing", self.dtmf.digits);
+                        self.state = LineState::Ringback;
+                    }
+                    self.t = 0;
+                }
+                0
+            }
+            // 2 s on, 4 s off
+            LineState::Ringback => {
+                if self.t % (6 * LINE_RATE) < 2 * LINE_RATE {
+                    Self::tone(self.t, 440.0, 480.0)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// A sample from the Mac
+    fn heard(&mut self, v: i16) {
+        self.echo.push_back(v);
+        if self.echo.len() > 8 {
+            self.echo.pop_front();
+        }
+        if self.state == LineState::Connected {
+            let peer = self
+                .port
+                .lock()
+                .unwrap()
+                .peer
+                .as_ref()
+                .and_then(|w| w.upgrade());
+            if let Some(peer) = peer {
+                let mut p = peer.lock().unwrap();
+                p.inbox.push_back(v);
+                while p.inbox.len() > LINE_INBOX_MAX {
+                    p.inbox.pop_front();
+                }
+                drop(p);
+            }
+            return;
+        }
+        if let Some(d) = self.dtmf.feed(v) {
+            log::debug!("GeoPort line: digit {}", d);
+            if self.state == LineState::DialTone {
+                self.state = LineState::Dialling;
+                self.t = 0;
+            }
+        }
+    }
+}
+
+/// A DTMF detector: Goertzel filters over blocks of 205 samples
+#[derive(Debug, Default)]
+struct Dtmf {
+    block: Vec<i16>,
+    /// The digit the last block heard, and the one before
+    last: Option<char>,
+    held: Option<char>,
+    digits: String,
+    since_digit: u32,
+}
+
+impl Dtmf {
+    const N: usize = 205;
+    const LOW: [f64; 4] = [697.0, 770.0, 852.0, 941.0];
+    const HIGH: [f64; 4] = [1209.0, 1336.0, 1477.0, 1633.0];
+    const KEYS: [[char; 4]; 4] = [
+        ['1', '2', '3', 'A'],
+        ['4', '5', '6', 'B'],
+        ['7', '8', '9', 'C'],
+        ['*', '0', '#', 'D'],
+    ];
+
+    /// The power of a tone in the block, as a share of the mean square
+    fn power(x: &[i16], f: f64) -> f64 {
+        let k = 2.0 * (2.0 * std::f64::consts::PI * f / f64::from(LINE_RATE)).cos();
+        let (mut a, mut b) = (0.0, 0.0);
+        for &v in x {
+            let n = f64::from(v) + k * a - b;
+            b = a;
+            a = n;
+        }
+        let n = x.len() as f64;
+        2.0 * (k * a).mul_add(-b, a.mul_add(a, b * b)) / (n * n)
+    }
+
+    /// Takes a sample; returns a digit when one starts
+    fn feed(&mut self, v: i16) -> Option<char> {
+        self.since_digit = self.since_digit.saturating_add(1);
+        self.block.push(v);
+        if self.block.len() < Self::N {
+            return None;
+        }
+        let x = std::mem::take(&mut self.block);
+        let ms = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64;
+        let best = |fs: &[f64; 4]| {
+            fs.iter()
+                .enumerate()
+                .map(|(i, &f)| (i, Self::power(&x, f)))
+                .fold((0, 0.0), |m, p| if p.1 > m.1 { p } else { m })
+        };
+        let (lo, plo) = best(&Self::LOW);
+        let (hi, phi) = best(&Self::HIGH);
+        let now =
+            (ms > 300.0 * 300.0 && plo + phi > 0.25 * ms && plo > 0.08 * ms && phi > 0.08 * ms)
+                .then_some(Self::KEYS[lo][hi]);
+        let prev = self.last;
+        self.last = now;
+        // Two blocks alike make a digit; a gap between digits
+        if let Some(d) = now
+            && now == prev
+            && self.held != now
+        {
+            self.held = now;
+            self.since_digit = 0;
+            self.digits.push(d);
+            return now;
+        }
+        if now.is_none() && prev.is_none() {
+            self.held = None;
+        }
+        None
+    }
+}
+
+impl GeoPortAdapter {
+    /// A byte of the stream from the Mac: frames of a 16-bit big-endian sample and two
+    /// control bytes, after a 5A
+    fn stream_byte(&mut self, val: u8) {
+        match self.tx_pos {
+            None => {
+                if val == 0x5A {
+                    self.tx_pos = Some(0);
+                }
+            }
+            Some(pos) => {
+                match pos {
+                    2 => self.tx_hi = val,
+                    3 => self.line.heard(i16::from_be_bytes([self.tx_hi, val])),
+                    _ => (),
+                }
+                self.tx_pos = Some((pos + 1) % 4);
+            }
+        }
+    }
 }
 
 impl GeoPortAdapter {
@@ -77,6 +415,11 @@ impl GeoPortAdapter {
         }
     }
 
+    /// The receiver came on: the stream goes on from the start of a frame
+    pub fn rx_on(&mut self) {
+        self.phase = self.phase.div_ceil(4) * 4 % 32000;
+    }
+
     /// The driver polls RR0: the ID packet comes now
     pub fn rx_poll(&mut self, now: Ticks) {
         if self.awake && self.reply == Some(Reply::Unread) {
@@ -86,8 +429,14 @@ impl GeoPortAdapter {
 
     /// A byte from the Mac
     pub fn tx(&mut self, val: u8, now: Ticks) {
-        if self.awake && val == 0xA5 && self.stream.is_none() {
+        if self.stream.is_some() {
+            self.stream_byte(val);
+        } else if self.awake && val == 0xA5 {
             self.stream = Some(now);
+            self.made_due = 0;
+            self.rx_pending = 0;
+            self.tx_pos = None;
+            self.line = Line::default();
         }
     }
 
@@ -96,6 +445,39 @@ impl GeoPortAdapter {
         let ok = self.tx_credit > 0;
         self.tx_credit = self.tx_credit.saturating_sub(1);
         ok
+    }
+
+    /// A sound frame of the Mac began: the stream runs on the sound clock
+    pub fn frame(&mut self, now: Ticks) {
+        if let Some(last) = self.frame_at {
+            let p = now - last;
+            // A frame that comes late (the sound engine stopped) doesn't set the period
+            if self.frame_period == 0 || p < 2 * self.frame_period {
+                self.frame_period = p;
+            }
+            self.frame_target += FRAME_BYTES;
+        }
+        self.frame_at = Some(now);
+    }
+
+    /// The bytes due by `now` from the frame clock, FRAME_PHASE bytes behind the frames
+    fn frame_due(&self, now: Ticks) -> Option<u64> {
+        let at = self.frame_at?;
+        if self.frame_period == 0 {
+            return None;
+        }
+        let shift = (u128::from(FRAME_PHASE) * self.frame_period as u128 / u128::from(FRAME_BYTES))
+            as Ticks;
+        let (base, since) = if now - at >= shift {
+            (self.frame_target, now - at - shift)
+        } else {
+            (
+                self.frame_target.saturating_sub(FRAME_BYTES),
+                now - at + self.frame_period - shift,
+            )
+        };
+        let into = (since as u128 * FRAME_BYTES as u128 / self.frame_period as u128) as u64;
+        Some(base + into.min(FRAME_BYTES))
     }
 
     /// Passes the time: returns what the adapter sends. `rx_held` is what the receiver holds.
@@ -107,17 +489,42 @@ impl GeoPortAdapter {
             self.reply = None;
             out.extend_from_slice(&ID_PACKET);
         }
+        let framed = self.frame_due(now);
         if let Some(next) = self.stream.as_mut() {
             let step = frequency / STREAM_RATE;
             let mut due = 0;
-            while *next + step <= now {
-                *next += step;
-                due += 1;
+            if let Some(target) = framed {
+                if self.made_due == 0 {
+                    self.made_due = target.max(1);
+                }
+                due = target.saturating_sub(self.made_due) as u32;
+                self.made_due += u64::from(due);
+                *next = now;
+            } else {
+                while *next + step <= now {
+                    *next += step;
+                    due += 1;
+                }
             }
             self.tx_credit = (self.tx_credit + due).min(TX_CREDIT_MAX);
-            // A silent line
+            // The line: 4-byte frames at 8 kHz, the other channel's sample (silent), then
+            // the line's, 16-bit big-endian
             let room = RX_ROOM.saturating_sub(rx_held + out.len());
-            out.resize(out.len() + room.min(due as usize), 0);
+            self.rx_pending += due;
+            let n = room.min(self.rx_pending as usize);
+            self.rx_pending -= n as u32;
+            for _ in 0..n {
+                if self.phase.is_multiple_of(4) {
+                    self.line.sample = self.line.next() as u16;
+                }
+                let w = self.line.sample;
+                out.push(match self.phase % 4 {
+                    2 => (w >> 8) as u8,
+                    3 => w as u8,
+                    _ => 0,
+                });
+                self.phase = (self.phase + 1) % 32000;
+            }
         }
         out
     }
@@ -127,11 +534,39 @@ impl GeoPortAdapter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hears_dtmf_digits() {
+        let mut line = Line::default();
+        let mut t = 0;
+        for d in "1234567890".chars() {
+            let (r, c) = (0..16)
+                .map(|i| (i / 4, i % 4))
+                .find(|&(r, c)| Dtmf::KEYS[r][c] == d)
+                .unwrap();
+            for _ in 0..800 {
+                line.heard(Line::tone(t, Dtmf::LOW[r], Dtmf::HIGH[c]));
+                t += 1;
+            }
+            for _ in 0..800 {
+                line.heard(0);
+                t += 1;
+            }
+        }
+        assert_eq!(line.dtmf.digits, "1234567890");
+        assert_eq!(line.state, LineState::Dialling);
+        // The dial tone isn't a digit
+        let mut line = Line::default();
+        for t in 0..8000 {
+            line.heard(Line::tone(t, 350.0, 440.0));
+        }
+        assert!(line.dtmf.digits.is_empty());
+    }
+
     const FREQ: Ticks = 3_686_400;
 
     #[test]
     fn id_packet_checksum() {
-        assert_eq!(ID_PACKET, [0xA5, 0x5A, 0x00, 0x01, 0x00, 0x02, 0x02]);
+        assert_eq!(ID_PACKET, [0xA5, 0x5A, 0x00, 0x01, 0x00, 0x04, 0x04]);
     }
 
     #[test]
@@ -172,12 +607,33 @@ mod tests {
         pod.tick(0, FREQ, 0);
         pod.tx(0xA5, 0);
         let step = FREQ / STREAM_RATE;
-        assert_eq!(pod.tick(step * 4, FREQ, 0), [0; 4]);
+        assert_eq!(pod.tick(step * 4, FREQ, 0).len(), 4);
         assert!(pod.take_tx_credit());
         // The receiver is full: the adapter waits
         assert!(pod.tick(step * 8, FREQ, RX_ROOM).is_empty());
         pod.dtr(false);
         assert!(!pod.take_tx_credit());
         assert!(pod.tick(step * 100, FREQ, 0).is_empty());
+    }
+
+    /// On the sound clock, a frame of the Mac's sound brings 80 4-byte frames of the line
+    #[test]
+    fn stream_runs_on_the_sound_frames() {
+        const P: Ticks = FREQ / 100;
+        let mut pod = GeoPortAdapter::default();
+        pod.dtr(true);
+        pod.rx_poll(0);
+        pod.tick(0, FREQ, 0);
+        pod.tx(0xA5, 0);
+        let mut per_frame = vec![];
+        for f in 0..4 {
+            pod.frame(f * P);
+            let mut n = 0;
+            for k in 1..=64 {
+                n += pod.tick(f * P + k * P / 64, FREQ, 0).len();
+            }
+            per_frame.push(n);
+        }
+        assert_eq!(&per_frame[2..], [FRAME_BYTES as usize; 2]);
     }
 }

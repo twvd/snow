@@ -703,6 +703,13 @@ impl Scc {
             3 => {
                 let r = WrReg3(val);
                 let was_rx_enabled = self.ch[chi].rx_enable;
+                if ch == SccCh::A
+                    && r.rx_enable()
+                    && !was_rx_enabled
+                    && let Some(pod) = &mut self.geoport
+                {
+                    pod.rx_on();
+                }
 
                 // Track SDLC address search mode for bridge filtering
                 self.ch[chi].sdlc_address_search_mode = r.sdlc_address_search();
@@ -1088,6 +1095,14 @@ impl Scc {
 
     pub fn geoport(&self) -> bool {
         self.geoport.is_some()
+    }
+
+    /// A sound frame of the Mac began: the GeoPort adapter runs on the sound clock
+    pub fn geoport_frame(&mut self) {
+        let now = self.rtxc_elapsed;
+        if let Some(pod) = &mut self.geoport {
+            pod.frame(now);
+        }
     }
 
     /// Whether the GeoPort adapter's clock lets channel A send another byte
