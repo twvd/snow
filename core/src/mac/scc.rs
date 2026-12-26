@@ -1105,6 +1105,11 @@ impl Scc {
         }
     }
 
+    /// Whether the GeoPort adapter streams the phone line
+    pub fn geoport_streaming(&self) -> bool {
+        self.geoport.as_ref().is_some_and(|pod| pod.streaming())
+    }
+
     /// Whether the GeoPort adapter's clock lets channel A send another byte
     pub fn geoport_take_tx_credit(&mut self) -> bool {
         self.geoport

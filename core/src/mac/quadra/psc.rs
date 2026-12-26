@@ -199,6 +199,9 @@ pub struct Psc {
     /// holds the emulation to the speed of the real machine.
     #[serde(skip)]
     pace: SoundPace,
+    /// A phone line is open on the GeoPort adapter: the far end runs in real time
+    #[serde(skip)]
+    line_open: bool,
     /// The last output sample
     #[serde(skip)]
     last_out: [i16; 2],
@@ -239,6 +242,7 @@ impl Psc {
             snd_frames: 0,
             out: AudioPath::default(),
             pace: SoundPace::Always,
+            line_open: false,
             last_out: [0; 2],
             out_src: Default::default(),
             out_clock: 0,
@@ -314,8 +318,10 @@ impl Psc {
             if self.out_clock >= self.frequency {
                 self.out_clock -= self.frequency;
                 let samples = self.out_sample(ram);
-                // Recording from the host holds the emulation to its real time too
+                // Recording from the host, or a phone line to another emulator, holds the
+                // emulation to its real time too
                 let play = self.input.live()
+                    || self.line_open
                     || match self.pace {
                         SoundPace::Always => true,
                         SoundPace::WhenSounding => {
@@ -422,6 +428,11 @@ impl Psc {
     /// Sends the output to the host as `speed` wants: at the speed of the real machine
     /// always, only while there is sound, or never, as the emulation then runs as fast as
     /// it can
+    /// Whether a phone line is open on the GeoPort adapter
+    pub fn set_line_open(&mut self, open: bool) {
+        self.line_open = open;
+    }
+
     pub fn set_speed(&mut self, speed: EmulatorSpeed) {
         self.pace = match speed {
             EmulatorSpeed::Accurate => SoundPace::Always,

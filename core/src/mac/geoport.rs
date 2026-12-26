@@ -85,12 +85,12 @@ const FRAME_BYTES: u64 = 320;
 /// the DSP is still writing (found by testing two machines on one line).
 const FRAME_PHASE: u64 = 36;
 
-/// Samples of delay on a call, 40 ms: the far end's samples wait in the inbox until it holds
-/// this many, so the two machines' clocks needn't match
-const LINE_DELAY: usize = 320;
+/// Samples of delay on a call, 120 ms: the far end's samples wait in the inbox until it holds
+/// this many, for the two emulators, each paced by its own sound output, run in bursts
+const LINE_DELAY: usize = 960;
 
-/// The most the inbox holds, 0.2 s
-const LINE_INBOX_MAX: usize = 1600;
+/// The most the inbox holds, 0.5 s
+const LINE_INBOX_MAX: usize = 4000;
 
 /// The UDP ports on 127.0.0.1 the lines listen on, each taking the first one free: a line that
 /// has dialled calls the others, and the first that isn't on a call answers. Any number dialled
@@ -128,6 +128,8 @@ struct Exchange {
     primed: bool,
     /// Samples for the far end, sent a datagram at a time
     outbox: Vec<i16>,
+    /// What came in besides audio, for the line
+    signals: Vec<Signal>,
 }
 
 impl Default for Exchange {
@@ -139,6 +141,7 @@ impl Default for Exchange {
             inbox: std::collections::VecDeque::new(),
             primed: false,
             outbox: Vec::new(),
+            signals: Vec::new(),
         }
     }
 }
@@ -200,11 +203,14 @@ impl Exchange {
         }
     }
 
-    /// Takes what came in: audio from the far end goes in the inbox
-    fn poll(&mut self) -> Vec<Signal> {
-        let mut out = Vec::new();
+    /// Takes what came in: audio from the far end goes in the inbox, the rest in `signals`
+    fn poll(&mut self) {
+        let out = &mut self.signals;
         let mut buf = [0u8; 2048];
-        while let Some(Ok((n, from))) = self.socket().map(|s| s.recv_from(&mut buf)) {
+        let Some(Some(sock)) = &self.socket else {
+            return;
+        };
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
             let msg = &buf[..n];
             if n < 5 || msg[..4] != MAGIC {
                 continue;
@@ -229,7 +235,6 @@ impl Exchange {
                 _ => (),
             }
         }
-        out
     }
 
     /// A sample from this end
@@ -244,13 +249,25 @@ impl Exchange {
         }
     }
 
-    /// A sample from the far end, LINE_DELAY behind
+    /// A sample from the far end, LINE_DELAY behind. With none there, the far end fell
+    /// behind: the line is the two machines' clock, as a real line's samples are the two
+    /// modems', so this end waits for it, up to LINE_WAIT. The samples on the way both ways
+    /// stay twice the delay, so the two ends never wait for each other at once.
     fn take(&mut self) -> i16 {
+        const LINE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
         if !self.primed {
             if self.inbox.len() < LINE_DELAY {
                 return 0;
             }
             self.primed = true;
+        }
+        if self.inbox.is_empty() && self.peer.is_some() {
+            let until = std::time::Instant::now() + LINE_WAIT;
+            while self.inbox.is_empty() && self.peer.is_some() && std::time::Instant::now() < until
+            {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                self.poll();
+            }
         }
         self.inbox.pop_front().unwrap_or_else(|| {
             // The far end fell behind: wait for the delay to fill again
@@ -345,7 +362,8 @@ impl Line {
         if !(self.t as usize).is_multiple_of(DATAGRAM_SAMPLES) {
             return;
         }
-        for sig in self.exchange.poll() {
+        self.exchange.poll();
+        for sig in std::mem::take(&mut self.exchange.signals) {
             match (sig, self.state) {
                 // Answered when not on a call
                 (Signal::Call(from), LineState::DialTone | LineState::Silent) => {
@@ -544,6 +562,11 @@ impl GeoPortAdapter {
         }
     }
 
+    /// Whether the stream of the phone line runs
+    pub fn streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
     /// The receiver came on: the stream goes on from the start of a frame
     pub fn rx_on(&mut self) {
         self.phase = self.phase.div_ceil(4) * 4 % 32000;
@@ -720,7 +743,7 @@ mod tests {
         );
         // A talks: B hears it, LINE_DELAY on
         let mut heard = 0;
-        for i in 0..LINE_RATE / 4 {
+        for i in 0..LINE_RATE / 2 {
             a.heard(1000);
             a.next_clean();
             if b.next_clean() == 1000 {
@@ -728,7 +751,7 @@ mod tests {
             }
             pause(i);
         }
-        assert!(heard > 1000, "{heard}");
+        assert!(heard > 2000, "{heard}");
         // A hangs up
         a.exchange.hang_up();
         for i in 0..LINE_RATE / 10 {
