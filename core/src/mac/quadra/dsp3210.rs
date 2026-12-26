@@ -794,6 +794,24 @@ impl Dsp3210 {
         if addr & (size - 1) != 0 {
             return None;
         }
+        // An aligned word lies all in the window or all in the memory: read it at once
+        if matches!(size, 1 | 2 | 4) {
+            let off = addr.wrapping_sub(self.window_base());
+            let (a, n) = (off as usize, size as usize);
+            let b: &[u8] = if off < CHIP_SIZE {
+                &self.chip[a..a + n]
+            } else {
+                h.mem().get(addr as usize..addr as usize + n)?
+            };
+            let big = self.pcw & PCW_BIG != 0;
+            return Some(match (n, big) {
+                (1, _) => u32::from(b[0]),
+                (2, true) => u32::from(u16::from_be_bytes([b[0], b[1]])),
+                (2, false) => u32::from(u16::from_le_bytes([b[0], b[1]])),
+                (_, true) => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                (_, false) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            });
+        }
         let mut v = 0;
         for i in 0..size {
             let shift = self.shift(size, i);
@@ -805,6 +823,28 @@ impl Dsp3210 {
     fn raw_write(&mut self, h: &mut dyn DspHost, addr: u32, size: u32, v: u32) -> bool {
         if addr & (size - 1) != 0 {
             return false;
+        }
+        if matches!(size, 1 | 2 | 4) {
+            let off = addr.wrapping_sub(self.window_base());
+            let n = size as usize;
+            let big = self.pcw & PCW_BIG != 0;
+            let bytes = if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            // The word's bytes are the low `size` of the value
+            let src = if big { &bytes[4 - n..] } else { &bytes[..n] };
+            let dst = if off < CHIP_SIZE {
+                &mut self.chip[off as usize..off as usize + n]
+            } else {
+                match h.mem().get_mut(addr as usize..addr as usize + n) {
+                    Some(d) => d,
+                    None => return false,
+                }
+            };
+            dst.copy_from_slice(src);
+            return true;
         }
         for i in 0..size {
             let shift = self.shift(size, i);
@@ -919,6 +959,9 @@ impl Dsp3210 {
     /// Overlays the bytes still in a store's window with their old values; the oldest store
     /// wins where windows overlap
     fn da_shadow_overlay(&self, addr: u32, size: u32, val: &mut u32) {
+        if !self.da_wr.iter().any(|w| w.live) {
+            return;
+        }
         for rem in (0..=3).rev() {
             for w in self.da_wr.iter().filter(|w| w.live && w.rem == rem) {
                 for i in 0..size {
