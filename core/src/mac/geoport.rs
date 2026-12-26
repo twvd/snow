@@ -92,63 +92,185 @@ const LINE_DELAY: usize = 320;
 /// The most the inbox holds, 0.2 s
 const LINE_INBOX_MAX: usize = 1600;
 
-/// A switchboard joining the lines of the emulators in this process: a line that has dialled
-/// is put through to another line
-#[derive(Debug, Default)]
+/// The UDP ports on 127.0.0.1 the lines listen on, each taking the first one free: a line that
+/// has dialled calls the others, and the first that isn't on a call answers. Any number dialled
+/// reaches another emulator on this computer whose modem is listening.
+const EXCHANGE_PORTS: std::ops::Range<u16> = 47_360..47_376;
+
+/// Samples of audio in a datagram, 5 ms
+const DATAGRAM_SAMPLES: usize = 40;
+
+/// The datagrams between lines: a magic, a kind, and for audio the samples, 16-bit LE
+const MAGIC: [u8; 4] = *b"SnwL";
+const MSG_CALL: u8 = 1;
+const MSG_ACCEPT: u8 = 2;
+const MSG_AUDIO: u8 = 3;
+const MSG_HANGUP: u8 = 4;
+
+/// What a line heard from the exchange
+#[derive(Debug, PartialEq, Eq)]
+enum Signal {
+    Call(std::net::SocketAddr),
+    Accept(std::net::SocketAddr),
+    Hangup,
+}
+
+/// A line's connection to the other lines
+#[derive(Debug)]
 struct Exchange {
-    /// Samples for the line, from the line it is put through to
+    ports: std::ops::Range<u16>,
+    /// Bound once the line is in use; None after a failed try
+    socket: Option<Option<std::net::UdpSocket>>,
+    peer: Option<std::net::SocketAddr>,
+    /// Samples from the far end
     inbox: std::collections::VecDeque<i16>,
     /// The inbox has filled to its delay: samples are taken from it
     primed: bool,
-    peer: Option<std::sync::Weak<std::sync::Mutex<Self>>>,
+    /// Samples for the far end, sent a datagram at a time
+    outbox: Vec<i16>,
 }
 
-type Port = std::sync::Arc<std::sync::Mutex<Exchange>>;
-
-static SWITCHBOARD: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Exchange>>>> =
-    std::sync::Mutex::new(Vec::new());
-
-fn new_port() -> Port {
-    let port = Port::default();
-    let mut sb = SWITCHBOARD.lock().unwrap();
-    sb.retain(|w| w.strong_count() > 0);
-    sb.push(std::sync::Arc::downgrade(&port));
-    port
-}
-
-/// Puts a line through to another line that isn't busy; true if there was one
-fn put_through(port: &Port) -> bool {
-    let lines: Vec<Port> = SWITCHBOARD
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
-    for other in lines {
-        if std::sync::Arc::ptr_eq(&other, port) {
-            continue;
+impl Default for Exchange {
+    fn default() -> Self {
+        Self {
+            ports: EXCHANGE_PORTS,
+            socket: None,
+            peer: None,
+            inbox: std::collections::VecDeque::new(),
+            primed: false,
+            outbox: Vec::new(),
         }
-        {
-            let mut o = other.lock().unwrap();
-            if o.peer.is_some() {
+    }
+}
+
+impl Exchange {
+    fn socket(&mut self) -> Option<&std::net::UdpSocket> {
+        let ports = self.ports.clone();
+        self.socket
+            .get_or_insert_with(|| {
+                let s = ports.into_iter().find_map(|p| {
+                    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, p)).ok()
+                });
+                match &s {
+                    Some(s) if s.set_nonblocking(true).is_ok() => {
+                        log::info!("GeoPort line: on the exchange at {:?}", s.local_addr());
+                    }
+                    _ => log::warn!("GeoPort line: no exchange port free"),
+                }
+                s
+            })
+            .as_ref()
+    }
+
+    fn send(&mut self, to: std::net::SocketAddr, kind: u8, samples: &[i16]) {
+        let Some(sock) = self.socket() else {
+            return;
+        };
+        let mut msg = Vec::with_capacity(5 + 2 * samples.len());
+        msg.extend_from_slice(&MAGIC);
+        msg.push(kind);
+        for v in samples {
+            msg.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = sock.send_to(&msg, to);
+    }
+
+    /// Calls every other line
+    fn call(&mut self) {
+        let Some(me) = self.socket().and_then(|s| s.local_addr().ok()) else {
+            return;
+        };
+        for p in self.ports.clone() {
+            if p != me.port() {
+                self.send((std::net::Ipv4Addr::LOCALHOST, p).into(), MSG_CALL, &[]);
+            }
+        }
+    }
+
+    fn connect(&mut self, peer: std::net::SocketAddr) {
+        self.peer = Some(peer);
+        self.inbox.clear();
+        self.primed = false;
+        self.outbox.clear();
+    }
+
+    fn hang_up(&mut self) {
+        if let Some(peer) = self.peer.take() {
+            self.send(peer, MSG_HANGUP, &[]);
+        }
+    }
+
+    /// Takes what came in: audio from the far end goes in the inbox
+    fn poll(&mut self) -> Vec<Signal> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Some(Ok((n, from))) = self.socket().map(|s| s.recv_from(&mut buf)) {
+            let msg = &buf[..n];
+            if n < 5 || msg[..4] != MAGIC {
                 continue;
             }
-            o.peer = Some(std::sync::Arc::downgrade(port));
-            o.inbox.clear();
+            match msg[4] {
+                MSG_CALL => out.push(Signal::Call(from)),
+                MSG_ACCEPT => out.push(Signal::Accept(from)),
+                MSG_HANGUP if self.peer == Some(from) => {
+                    self.peer = None;
+                    out.push(Signal::Hangup);
+                }
+                MSG_AUDIO if self.peer == Some(from) => {
+                    self.inbox.extend(
+                        msg[5..]
+                            .chunks_exact(2)
+                            .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                    );
+                    while self.inbox.len() > LINE_INBOX_MAX {
+                        self.inbox.pop_front();
+                    }
+                }
+                _ => (),
+            }
         }
-        let mut me = port.lock().unwrap();
-        me.peer = Some(std::sync::Arc::downgrade(&other));
-        me.inbox.clear();
-        drop(me);
-        return true;
+        out
     }
-    false
+
+    /// A sample from this end
+    fn put(&mut self, v: i16) {
+        let Some(peer) = self.peer else {
+            return;
+        };
+        self.outbox.push(v);
+        if self.outbox.len() >= DATAGRAM_SAMPLES {
+            let samples = std::mem::take(&mut self.outbox);
+            self.send(peer, MSG_AUDIO, &samples);
+        }
+    }
+
+    /// A sample from the far end, LINE_DELAY behind
+    fn take(&mut self) -> i16 {
+        if !self.primed {
+            if self.inbox.len() < LINE_DELAY {
+                return 0;
+            }
+            self.primed = true;
+        }
+        self.inbox.pop_front().unwrap_or_else(|| {
+            // The far end fell behind: wait for the delay to fill again
+            self.primed = false;
+            0
+        })
+    }
 }
 
-/// The phone line behind the adapter: a dial tone until the modem dials, then ringback
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        self.hang_up();
+    }
+}
+
+/// The phone line behind the adapter: a dial tone until the modem dials, then ringback until
+/// another line answers
 #[derive(Debug)]
 struct Line {
-    port: Port,
+    exchange: Exchange,
     state: LineState,
     /// Samples since the state began
     t: u32,
@@ -162,7 +284,7 @@ struct Line {
 impl Default for Line {
     fn default() -> Self {
         Self {
-            port: new_port(),
+            exchange: Exchange::default(),
             state: LineState::default(),
             t: 0,
             dtmf: Dtmf::default(),
@@ -182,6 +304,8 @@ enum LineState {
     Ringback,
     /// Put through to another line
     Connected,
+    /// The far end hung up
+    Silent,
 }
 
 /// Samples a second on the line
@@ -214,46 +338,63 @@ impl Line {
         v.saturating_add(echo).saturating_add(n as i16)
     }
 
+    /// What came from the exchange, every datagram's worth of samples
+    fn poll(&mut self) {
+        // On the exchange from the first sample, to be called
+        self.exchange.socket();
+        if !(self.t as usize).is_multiple_of(DATAGRAM_SAMPLES) {
+            return;
+        }
+        for sig in self.exchange.poll() {
+            match (sig, self.state) {
+                // Answered when not on a call
+                (Signal::Call(from), LineState::DialTone | LineState::Silent) => {
+                    log::info!("GeoPort line: a call from {}, put through", from);
+                    self.exchange.connect(from);
+                    self.exchange.send(from, MSG_ACCEPT, &[]);
+                    self.state = LineState::Connected;
+                }
+                (Signal::Accept(from), LineState::Ringback) => {
+                    log::info!("GeoPort line: {} answered", from);
+                    self.exchange.connect(from);
+                    self.state = LineState::Connected;
+                }
+                // A second line answered too late
+                (Signal::Accept(from), _) if self.exchange.peer != Some(from) => {
+                    self.exchange.send(from, MSG_HANGUP, &[]);
+                }
+                (Signal::Hangup, _) => {
+                    log::info!("GeoPort line: the far end hung up");
+                    self.state = LineState::Silent;
+                }
+                _ => (),
+            }
+        }
+    }
+
     fn next_clean(&mut self) -> i16 {
         self.t = self.t.wrapping_add(1);
-        // Another line put through to this one
-        if self.state != LineState::Connected && self.port.lock().unwrap().peer.is_some() {
-            log::info!("GeoPort line: put through");
-            self.state = LineState::Connected;
-        }
+        self.poll();
         match self.state {
-            LineState::Connected => {
-                let mut p = self.port.lock().unwrap();
-                if !p.primed {
-                    if p.inbox.len() < LINE_DELAY {
-                        return 0;
-                    }
-                    p.primed = true;
-                }
-                p.inbox.pop_front().unwrap_or_else(|| {
-                    // The far end fell behind: wait for the delay to fill again
-                    p.primed = false;
-                    0
-                })
-            }
+            LineState::Connected => self.exchange.take(),
+            LineState::Silent => 0,
             LineState::DialTone => Self::tone(self.t, 350.0, 440.0),
             LineState::Dialling => {
                 // 3 s after the last digit, the far end rings
                 if self.dtmf.since_digit > 3 * LINE_RATE {
-                    if put_through(&self.port) {
-                        log::info!("GeoPort line: dialled {}, put through", self.dtmf.digits);
-                        self.state = LineState::Connected;
-                    } else {
-                        log::info!("GeoPort line: dialled {}, ringing", self.dtmf.digits);
-                        self.state = LineState::Ringback;
-                    }
+                    log::info!("GeoPort line: dialled {}", self.dtmf.digits);
+                    self.state = LineState::Ringback;
                     self.t = 0;
                 }
                 0
             }
-            // 2 s on, 4 s off
+            // 2 s on, 4 s off; each ring calls the other lines again
             LineState::Ringback => {
-                if self.t % (6 * LINE_RATE) < 2 * LINE_RATE {
+                let ring = self.t % (6 * LINE_RATE);
+                if ring == 1 {
+                    self.exchange.call();
+                }
+                if ring < 2 * LINE_RATE {
                     Self::tone(self.t, 440.0, 480.0)
                 } else {
                     0
@@ -269,21 +410,7 @@ impl Line {
             self.echo.pop_front();
         }
         if self.state == LineState::Connected {
-            let peer = self
-                .port
-                .lock()
-                .unwrap()
-                .peer
-                .as_ref()
-                .and_then(|w| w.upgrade());
-            if let Some(peer) = peer {
-                let mut p = peer.lock().unwrap();
-                p.inbox.push_back(v);
-                while p.inbox.len() > LINE_INBOX_MAX {
-                    p.inbox.pop_front();
-                }
-                drop(p);
-            }
+            self.exchange.put(v);
             return;
         }
         if let Some(d) = self.dtmf.feed(v) {
@@ -400,6 +527,8 @@ impl GeoPortAdapter {
         } else if !high {
             self.stream = None;
             self.tx_credit = 0;
+            // The modem let go of the line
+            self.line.exchange.hang_up();
             // A wake-up nobody looked at goes unanswered
             if self.reply == Some(Reply::Unread) {
                 self.reply = None;
@@ -560,6 +689,53 @@ mod tests {
             line.heard(Line::tone(t, 350.0, 440.0));
         }
         assert!(line.dtmf.digits.is_empty());
+    }
+
+    /// A line that dialled reaches another through the exchange, and they hear each other
+    #[test]
+    fn a_call_through_the_exchange() {
+        let ports = 47_390..47_392;
+        let mut a = Line::default();
+        let mut b = Line::default();
+        a.exchange.ports = ports.clone();
+        b.exchange.ports = ports;
+        // B listens; A has dialled
+        b.next_clean();
+        a.state = LineState::Dialling;
+        a.dtmf.since_digit = 4 * LINE_RATE;
+        // Datagrams take a moment, even on this computer
+        let pause = |i: u32| {
+            if i as usize % DATAGRAM_SAMPLES == 0 {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        };
+        for i in 0..LINE_RATE {
+            a.next_clean();
+            b.next_clean();
+            pause(i);
+        }
+        assert_eq!(
+            (a.state, b.state),
+            (LineState::Connected, LineState::Connected)
+        );
+        // A talks: B hears it, LINE_DELAY on
+        let mut heard = 0;
+        for i in 0..LINE_RATE / 4 {
+            a.heard(1000);
+            a.next_clean();
+            if b.next_clean() == 1000 {
+                heard += 1;
+            }
+            pause(i);
+        }
+        assert!(heard > 1000, "{heard}");
+        // A hangs up
+        a.exchange.hang_up();
+        for i in 0..LINE_RATE / 10 {
+            b.next_clean();
+            pause(i);
+        }
+        assert_eq!(b.state, LineState::Silent);
     }
 
     const FREQ: Ticks = 3_686_400;
