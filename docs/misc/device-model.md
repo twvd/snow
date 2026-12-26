@@ -586,21 +586,22 @@ unsaved writes.
 ```rust
 pub trait FloppyFunction {
     fn status(&self) -> FloppyStatus;
-    fn load(&mut self, path: &Path, read_only: bool) -> Result<()>;
     fn eject(&mut self);
 
     // What only some drives can do, which the FloppyInfo of their ModelInfo says.
     // Refused by default.
-    fn insert_image(&mut self, image: Box<FloppyImage>, read_only: bool) -> Result<()>;
-    fn save(&mut self, path: &Path) -> Result<()>;
-    fn set_writeback(&mut self, enabled: bool) -> Result<()>;
     fn set_rpm_adjustment(&mut self, rpm: i32) -> Result<()>;
 
-    // Called by the emulator on every floppy drive. They do nothing by default.
-    // Writes the disk back to the file it came from, if write-back is on and a save is due
-    fn write_back(&mut self, force: bool) -> Result<()>;
-    // Takes the image of the last disk ejected, which the frontend can put back or save
-    fn take_ejected_image(&mut self) -> Option<Box<FloppyImage>>;
+    // Called by the floppy manager (see floppies.md).
+    // Puts a disk in the drive; a refused disk comes back
+    fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)>;
+    // Takes the disk ejected since the last call
+    fn take_ejected(&mut self) -> Option<AnyFloppyDisk>;
+    // Lends the disk in the drive, to save it or change its writeback
+    fn disk_mut(&mut self) -> Option<FloppyDiskMut<'_>>;
+    // What the drive did since the last call, such as stopping its motor
+    fn take_activity(&mut self) -> FloppyActivity;
+
     // Seeds the random bits of the drive, for runs that must repeat. None: random again.
     fn seed_weak_bits(&mut self, seed: Option<u64>);
 }
@@ -683,18 +684,15 @@ code path and names no device model. What a drive takes and can do beyond loadin
 as which blank disks it takes and whether it ever writes to its image (`writable`), is in the
 `FloppyInfo` of its `ModelInfo`, and what it can't do, it refuses.
 
-**The emulator calls two methods of `FloppyFunction` by itself**, and not for a command of the
-frontend:
+How a disk gets from an image file into a drive, and back, is in [floppies.md](floppies.md).
 
-- **`write_back()` saves a disk to the file it came from.** A drive only does so when the user
-  turned write-back on for that disk, with `set_writeback()`. The emulator calls `write_back()` on
-  every floppy drive after each batch of instructions and at each status update: the drive then
-  saves if its motor stopped since the last write. It calls it with `force` before the frontend
-  ejects a disk and when it quits: the drive then saves even while the disk turns. The emulator
-  shows a failed save to the user.
-- **`take_ejected_image()` gives the image of a disk that was ejected.** The emulator calls it at
-  each status update, and sends what it gets to the frontend in the `FloppyEjected` event. A drive
-  gives an image once.
+**The floppy manager works on every floppy drive by itself**, and not for a command of the frontend.
+After each batch of instructions, while the machine is paused, and at each status update, it writes
+back the disk of a drive whose motor stopped, or that wasn't written for a second, if the user
+turned writeback on for that disk. It takes the disks ejected since the last time, by the guest or
+the user, and writes each one back at once if its writeback is on. It keeps the last one of each
+drive, and tells the frontend with the `FloppyEjected` event. When the emulator quits, it writes the
+disks back even while they turn. The emulator shows a failed save to the user.
 
 **Status isn't state.** A device owns its state, such as a floppy drive's head position, and
 `status()` only reads it. Save states store the state with serde, the serialization library.
@@ -936,13 +934,13 @@ Some operations don't depend on the function, and some have no device to ask yet
 device in a slot, putting a device in an empty slot, and removing it. Those are asked of the bus,
 through `BusOps`, a trait each bus implements.
 
-For example, to load an image in the floppy drive in slot `1` of the `SWIM` bus, the emulator's
-device code goes through both:
+For example, to load an image in the CD-ROM drive at SCSI ID 3, the emulator's device code goes
+through both:
 
-1. `machine.bus_ops("SWIM")` → the bus, as a `BusOps`
-2. `bus.device("1")` → the drive in slot `1`, as a `DeviceOps`
-3. `device.function()` → the drive's function, a `FloppyFunction`
-4. `floppy.load(path, read_only)` → the image is loaded
+1. `machine.bus_ops("SCSI")` → the bus, as a `BusOps`
+2. `bus.device("3")` → the drive in slot `3`, as a `DeviceOps`
+3. `device.function()` → the drive's function, a `CdromFunction`
+4. `cdrom.load(path)` → the image is loaded
 
 The rest of this section is about `BusOps`.
 
@@ -1060,8 +1058,12 @@ pub(super) fn load_media(
     path: &Path,
     read_only: bool,
 ) -> Result<()> {
+    // A floppy drive takes its disks from the floppy manager (see floppies.md)
+    if self.floppy_in(bus, slot).is_ok() {
+        let mode = FloppyAccessMode::from_read_only(read_only);
+        return self.load_floppy(bus, slot, path, mode);
+    }
     match self.device_function(bus, slot)? {
-        FunctionMut::Floppy(floppy) => floppy.load(path, read_only),
         FunctionMut::Cdrom(cdrom) => cdrom.load(path),
         FunctionMut::HardDisk(disk) => disk.load(path),
         _ => bail!("This device takes no media"),
@@ -1069,8 +1071,8 @@ pub(super) fn load_media(
 }
 ```
 
-The same code serves a Mac drive, an Apple IIe Card drive and a SCSI CD-ROM drive: none of their
-device models is named.
+The same code serves every floppy drive, a SCSI CD-ROM drive and an HD20: none of their device
+models is named.
 
 **Only the emulator's device code calls `BusOps` and `DeviceOps`.** It uses them to ask for
 statuses, to run the frontend's commands, to make a machine and for the debugger.
@@ -1106,8 +1108,9 @@ a table of the last status it sent, one per slot of the bus list. Only the emula
 **The status pass** asks every device for its status, compares it with the table, and for each one
 that differs, updates the table and sends `EmulatorEvent::DeviceStatus(bus, slot, status)`. The
 comparison is done once, in one place: a device only returns its status. The pass runs every 500 ms
-while the machine runs, at the end of every emulator command that concerns a device, and when the
-bus list is built. A change the guest makes, such as ejecting a disk, shows within 500 ms.
+while the machine runs, every 100 ms while it is paused, at the end of every emulator command that
+concerns a device, and when the bus list is built. A change the guest makes, such as ejecting a disk,
+shows within 500 ms.
 
 **The two can't arrive out of order.** When the bus list is built, the emulator empties its table
 and sends the new list, then runs a pass, which sends every status again, since none is in the

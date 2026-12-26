@@ -4625,7 +4625,9 @@ mod tests {
             *b = (i / 512 + i * 3) as u8;
         }
         let unidisk = card.cpu.bus.state.get_mut().disk.smart_unidisk();
-        assert!(unidisk.insert(img.clone(), false));
+        let sectors = snow_floppy::FloppySectorData::new(&img, "disk").unwrap();
+        let disk = crate::devices::floppy_manager::FloppyDisk::sectors(sectors, None, false);
+        assert!(unidisk.insert_disk(Box::new(disk)).is_ok());
 
         // `$CEC1`: the bus reset.  Then INIT for unit 1 ($CE5E–$CE91):
         // command 5, 2 parameters, from the buffer at $0042, 9 bytes.

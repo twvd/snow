@@ -226,7 +226,6 @@ struct SccChannel {
     ext_ip: bool,
     tx_ip: bool,
     tx_ie: bool,
-    rx_ip: bool,
     /// TX underrun/EOM latch (RR0 bit 6): cleared by the WR0 crcreset
     /// 0b11 command, set by the SCC when a frame finishes transmitting
     tx_underrun: bool,
@@ -341,11 +340,7 @@ impl Scc {
         }
 
         self.ch[chi].first_char = false;
-        let val = self.ch[chi].rx_queue.pop_front().unwrap_or(0);
-        if self.ch[chi].rx_queue.is_empty() {
-            self.ch[chi].rx_ip = false;
-        }
-        val
+        self.ch[chi].rx_queue.pop_front().unwrap_or(0)
     }
 
     /// Read data byte in SDLC mode (LocalTalk)
@@ -418,9 +413,6 @@ impl Scc {
         if self.ch[chi].loopback {
             // Do local loopback
             self.ch[chi].rx_queue.push_back(val);
-            if self.mic.mie() && self.ch[chi].rx_int_mode != 0 {
-                self.ch[chi].rx_ip = true;
-            }
             return;
         }
 
@@ -496,6 +488,21 @@ impl Scc {
         }
     }
 
+    /// RR3's receive interrupt pending bit: the receive conditions that request the interrupt
+    /// in get_irq_pending. It follows the receiver, so reading the last character clears it:
+    /// the receive character available interrupt "is generated when a character is loaded
+    /// into the FIFO and is ready to be read" (Z8030/Z8530 SCC Technical Manual, Sep 1986,
+    /// chapter 4). NeXTSTEP's interrupt routine reads RR3 until it is 0, so a bit that stayed
+    /// set after the FIFO emptied held it there forever.
+    fn rx_int_pending(&self, chi: usize) -> bool {
+        if chi == 1 {
+            self.check_rx_interrupt(1)
+                || (self.ch[1].lt_end_of_frame && self.ch[1].rx_int_mode != 0)
+        } else {
+            self.check_rx_interrupt(0)
+        }
+    }
+
     /// Check if channel has RX data available (considers SDLC mode)
     fn has_rx_available(&self, chi: usize) -> bool {
         if self.ch[chi].sdlc {
@@ -546,10 +553,10 @@ impl Scc {
             (3, SccCh::A) => *RdReg3::default()
                 .with_b_ext_status_ip(self.ch[1].ext_ip)
                 .with_b_tx_ip(self.ch[1].tx_ip)
-                .with_b_rx_ip(self.ch[1].rx_ip)
+                .with_b_rx_ip(self.rx_int_pending(1))
                 .with_a_ext_status_ip(self.ch[0].ext_ip)
                 .with_a_tx_ip(self.ch[0].tx_ip)
-                .with_a_rx_ip(self.ch[0].rx_ip),
+                .with_a_rx_ip(self.rx_int_pending(0)),
             (10, _) => {
                 // Misc. status bits
                 0
@@ -597,7 +604,6 @@ impl Scc {
                     SccCommand::IntNextRx => {
                         // "Enable Int on next Rx char" - sets FirstChar flag
                         self.ch[chi].first_char = true;
-                        self.ch[chi].rx_ip = false;
                     }
                     SccCommand::SendAbort => {
                         // Abort SDLC frame in progress
@@ -757,7 +763,6 @@ impl Scc {
                         ch.first_char = false;
                         ch.tx_ie = false;
                         ch.ext_ie = false;
-                        ch.rx_ip = false;
                         ch.tx_ip = false;
                         ch.ext_ip = false;
                         ch.loopback = false;
@@ -893,6 +898,12 @@ impl Scc {
         }
     }
 
+    /// Whether the receiver is on (WR3 Rx Enable) and the guest has read every byte
+    pub fn rx_idle(&self, ch: SccCh) -> bool {
+        let chi = ch.to_usize().unwrap();
+        self.ch[chi].rx_enable && self.ch[chi].rx_queue.is_empty()
+    }
+
     pub fn push_rx(&mut self, ch: SccCh, data: &[u8]) {
         let chi = ch.to_usize().unwrap();
         // For LocalTalk/SDLC mode, push as a complete frame, queued while
@@ -907,10 +918,6 @@ impl Scc {
         }
 
         self.ch[chi].rx_queue.extend(data.iter());
-        // Set interrupt if enabled (rx_int_mode 1 or 2)
-        if self.mic.mie() && self.ch[chi].rx_int_mode != 0 {
-            self.ch[chi].rx_ip = true;
-        }
     }
 
     /// Push a complete LocalTalk/SDLC frame for reception
@@ -972,9 +979,6 @@ impl Scc {
         // Set chr_avail and first_char to signal data is ready and trigger interrupt
         self.ch[chi].lt_rx_chr_avail = true;
         self.ch[chi].first_char = true; // For interrupt mode 1 ("int on first char")
-        if self.mic.mie() && self.check_rx_interrupt(chi) {
-            self.ch[chi].rx_ip = true;
-        }
     }
 
     /// Check if there's a queued frame and start receiving it
@@ -1005,9 +1009,6 @@ impl Scc {
                 self.lt_rx_buff_advance(chi);
                 self.ch[chi].lt_rx_chr_avail = true;
                 self.ch[chi].first_char = true; // For interrupt mode 1
-                if self.mic.mie() && self.check_rx_interrupt(chi) {
-                    self.ch[chi].rx_ip = true;
-                }
             }
         }
     }

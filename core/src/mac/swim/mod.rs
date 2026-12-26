@@ -833,9 +833,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use snow_floppy::loaders::{FloppyImageLoader, Moof};
-    use snow_floppy::{Floppy, FloppyImage, FloppyType, TrackLength};
+    use snow_floppy::{Floppy, FloppyBitData, FloppyType, TrackLength};
 
     use super::*;
+    use crate::devices::floppy_manager::FloppyDisk;
     use crate::devices::{DeviceOps, FunctionConfig, FunctionMut, ModelInfo};
 
     const CA0H: Address = 1 << 9;
@@ -890,9 +891,10 @@ mod tests {
     }
 
     /// The controller with a disk turning in its first drive, which is ready
-    fn swim_with(drive: DriveType, image: FloppyImage) -> Swim {
+    fn swim_with(drive: DriveType, image: FloppyBitData) -> Swim {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[drive]);
-        swim.drive(0).disk_insert(image).unwrap();
+        swim.drive(0)
+            .disk_insert(FloppyDisk::bits(image, None, false));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
         swim
@@ -919,7 +921,7 @@ mod tests {
 
     #[test]
     fn iwm_bitstream_track_bit_for_bit() {
-        let mut image = FloppyImage::new(FloppyType::Mac800K, "");
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
         let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
             unreachable!()
         };
@@ -978,7 +980,7 @@ mod tests {
     }
 
     /// An 800K disk whose track under the head is a flux track, as a MOOF file has it
-    fn flux_image() -> FloppyImage {
+    fn flux_image() -> FloppyBitData {
         // The lengths of the transitions, in ticks: short, medium and long ones, one too
         // short to count and one past the longest in the specification
         const LENGTHS: [u8; 10] = [16, 32, 16, 48, 5, 16, 20, 36, 60, 16];
@@ -1030,9 +1032,11 @@ mod tests {
     #[test]
     fn a_byte_written_to_a_stopped_drive_stays() {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[DriveType::GCR800K]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         // The IWM writes, but the motor of the drive is off: the disk doesn't spin
         swim.read(ENABLE);
         swim.read(Q6H);
@@ -1052,7 +1056,7 @@ mod tests {
     #[test]
     fn ism_mfm_track_bit_for_bit() {
         // A disk with no transition at all: only what the test writes can be read
-        let mut image = FloppyImage::new(FloppyType::Mfm144M, "");
+        let mut image = FloppyBitData::new(FloppyType::Mfm144M, "");
         let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
             unreachable!()
         };
@@ -1402,7 +1406,7 @@ mod tests {
     fn drives_come_back_from_a_saved_state() {
         let mut swim = swim_with(
             DriveType::GCR800K,
-            FloppyImage::new(FloppyType::Mac800K, "saved"),
+            FloppyBitData::new(FloppyType::Mac800K, "saved"),
         );
         swim.tick(1000, ()).unwrap();
 

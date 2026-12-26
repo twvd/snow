@@ -8,7 +8,7 @@ use super::FloppyImageLoader;
 #[cfg(feature = "fluxfox")]
 use super::fluxfox::Fluxfox;
 use crate::macformat::MacFormatEncoder;
-use crate::{FloppyImage, FloppyType};
+use crate::{FloppyBitData, FloppyType};
 
 use anyhow::{Result, anyhow, bail};
 use binrw::io::Cursor;
@@ -100,7 +100,7 @@ impl DartHeader {
 pub struct Dart {}
 
 impl FloppyImageLoader for Dart {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
         let header = DartHeader::read(&mut cursor)?;
 
@@ -174,7 +174,7 @@ impl FloppyImageLoader for Dart {
             tags.extend_from_slice(&decompressed[(512 * 40)..((512 * 40) + (12 * 40))]);
         }
 
-        if floppytype == FloppyType::Mfm144M {
+        if floppytype.is_mfm() {
             #[cfg(feature = "fluxfox")]
             {
                 // Hand-off to Fluxfox

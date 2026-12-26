@@ -684,10 +684,11 @@ impl SwimChip {
 
 #[cfg(test)]
 mod tests {
-    use snow_floppy::{FloppyImage, FloppyType};
+    use snow_floppy::{FloppyBitData, FloppyType};
 
     use super::*;
     use crate::bus::BusMember;
+    use crate::devices::floppy_manager::FloppyDisk;
     use crate::mac::swim::drive::DriveType;
     use crate::tickable::Tickable;
 
@@ -722,9 +723,11 @@ mod tests {
     /// SWIM in ISM mode, a disk spinning in the first drive
     fn swim(setup: u8) -> Swim {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[DriveType::SuperDrive]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
 
@@ -902,14 +905,14 @@ mod tests {
             swim.write(reg(REG_PHASES), phases);
         }
         swim.tick(1, ()).unwrap();
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         swim.write(reg(REG_MODE_ONE), MODE_MOTOR | MODE_DRIVE1);
         for phases in PHASES_EJECT {
             swim.write(reg(REG_PHASES), phases);
         }
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -958,9 +961,11 @@ mod tests {
     #[test]
     fn swim2_enable_without_motoron() {
         let mut swim = Swim::new_swim2(16_000_000).with_drives(&[DriveType::SuperDrive]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.write(reg(REG_MODE_ONE), MODE_DRIVE1);
         swim.write(reg(REG_PHASES), PHASES_MOTOR_ON);
@@ -977,7 +982,7 @@ mod tests {
         swim.write(reg(REG_PHASES), PHASES_EJECT[0]);
         swim.write(reg(REG_PHASES), PHASES_EJECT[1]);
         swim.write(reg(REG_PHASES), PHASES_EJECT[0]);
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -990,7 +995,7 @@ mod tests {
         swim.write(reg(REG_MODE_ZERO), MODE_MOTOR | MODE_DRIVE1);
         swim.write(reg(REG_PHASES), PHASES_EJECT[0]);
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -1002,15 +1007,16 @@ mod tests {
         swim.reset();
         assert_eq!(swim.mode, SwimMode::Iwm);
         assert!(!swim.lstrb && !swim.ca0 && !swim.ca1 && !swim.ca2);
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         let mut swim2 = Swim::new_swim2(16_000_000).with_drives(&[DriveType::SuperDrive]);
-        swim2
-            .drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim2.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         swim2.reset();
         assert_eq!(swim2.mode, SwimMode::Ism);
-        assert!(swim2.drive(0).floppy_inserted);
+        assert!(swim2.drive(0).has_disk());
     }
 }

@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::{FloppyImageLoader, FloppyImageSaver};
 use crate::{
-    FLOPPY_MAX_SIDES, FLOPPY_MAX_TRACKS, Floppy, FloppyImage, FloppyType, OriginalTrackType,
+    FLOPPY_MAX_SIDES, FLOPPY_MAX_TRACKS, Floppy, FloppyBitData, FloppyType, OriginalTrackType,
     TrackLength, TrackType, built_info,
 };
 
@@ -68,12 +68,16 @@ impl TryFrom<MoofDiskType> for FloppyType {
     }
 }
 
-impl std::convert::From<FloppyType> for MoofDiskType {
-    fn from(value: FloppyType) -> Self {
+impl TryFrom<FloppyType> for MoofDiskType {
+    type Error = anyhow::Error;
+
+    fn try_from(value: FloppyType) -> std::result::Result<Self, Self::Error> {
         match value {
-            FloppyType::Mac400K => Self::SSDDGCR400k,
-            FloppyType::Mac800K => Self::DSDDGCR800k,
-            FloppyType::Mfm144M => Self::DSHDMFM144Mb,
+            FloppyType::Mac400K => Ok(Self::SSDDGCR400k),
+            FloppyType::Mac800K => Ok(Self::DSDDGCR800k),
+            FloppyType::Mfm144M => Ok(Self::DSHDMFM144Mb),
+            // The MOOF reference has no disk type for them
+            FloppyType::Mfm720K | FloppyType::Mfm288M => bail!("MOOF has no {} disk type", value),
         }
     }
 }
@@ -154,6 +158,15 @@ pub struct Moof {}
 impl Moof {
     const CHECKSUM: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
 
+    /// Whether `header`, the start of a MOOF file, says its disk is write-protected. The INFO
+    /// chunk is always the first, at byte 12, and its Write Protected byte is at byte 22 (MOOF
+    /// reference, "INFO Chunk").
+    pub fn write_protected(header: &[u8]) -> bool {
+        header.starts_with(b"MOOF\xFF\n\r\n")
+            && header.get(12..16) == Some(b"INFO".as_slice())
+            && header.get(22) == Some(&1)
+    }
+
     fn parse_meta(meta: &str) -> HashMap<&str, &str> {
         let mut result = HashMap::new();
 
@@ -169,7 +182,7 @@ impl Moof {
 }
 
 impl FloppyImageLoader for Moof {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
         let header = MoofHeader::read(&mut cursor)?;
         let checksum = Self::CHECKSUM.checksum(&data[12..]);
@@ -221,7 +234,7 @@ impl FloppyImageLoader for Moof {
             .copied()
             .unwrap_or_else(|| filename.unwrap_or_default());
 
-        let mut img = FloppyImage::new_empty(
+        let mut img = FloppyBitData::new_empty(
             info.disktype
                 .try_into()
                 .context(format!("Unsupported disk type: {:?}", info.disktype))?,
@@ -284,11 +297,10 @@ impl FloppyImageLoader for Moof {
             }
         }
 
-        // TODO save and write support for flux images
-        let has_flux = (0..FLOPPY_MAX_SIDES)
-            .any(|s| (0..FLOPPY_MAX_TRACKS).any(|t| img.get_track_type(s, t) == TrackType::Flux));
-        if !has_flux {
-            img.set_source_format(super::ImageType::MOOF);
+        // The write-protect tab of the disk (MOOF reference, "INFO Chunk": 1 = Floppy is write
+        // protected)
+        if info.writeprotect == 1 {
+            img.set_force_wp();
         }
 
         Ok(img)
@@ -296,7 +308,7 @@ impl FloppyImageLoader for Moof {
 }
 
 impl FloppyImageSaver for Moof {
-    fn write(img: &FloppyImage, w: &mut impl std::io::Write) -> Result<()> {
+    fn write(img: &FloppyBitData, w: &mut impl std::io::Write) -> Result<()> {
         let mut out = vec![];
         let mut cursor = Cursor::new(&mut out);
 
@@ -310,6 +322,14 @@ impl FloppyImageSaver for Moof {
         // Header
         MoofHeader { crc: 0xAAAA }.write(&mut cursor)?;
 
+        // A disk formatted as 720K has no MOOF disk type, whatever its type. A 720K disk
+        // formatted as GCR is a disk of that type.
+        let disktype = match (img.get_type(), img.formatted_type()) {
+            (_, FloppyType::Mfm720K) => FloppyType::Mfm720K,
+            (FloppyType::Mfm720K, formatted) => formatted,
+            (disktype, _) => disktype,
+        };
+
         // Info chunk
         MoofChunkHeader {
             id: *b"INFO",
@@ -318,14 +338,10 @@ impl FloppyImageSaver for Moof {
         .write(&mut cursor)?;
         MoofChunkInfo {
             version: 1,
-            disktype: img.get_type().into(),
+            disktype: disktype.try_into()?,
             writeprotect: 0,
             synchronized: 0,
-            optimal_bit_timing: if img.get_type() == FloppyType::Mfm144M {
-                8
-            } else {
-                16
-            },
+            optimal_bit_timing: if disktype.is_mfm() { 8 } else { 16 },
             creator: format!("Snow {}", built_info::PKG_VERSION),
             zero: 0,
             largest_track: img
@@ -426,5 +442,36 @@ impl FloppyImageSaver for Moof {
 
         w.write_all(&out)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FloppySectorData;
+
+    #[test]
+    fn a_moof_marked_write_protected_gives_a_write_protected_disk() {
+        let sectors = FloppySectorData::new(&vec![0; 819200], "").unwrap();
+        let mut out = vec![];
+        Moof::write(&sectors.encode().unwrap(), &mut out).unwrap();
+        assert!(!Moof::load(&out, None).unwrap().get_write_protect());
+
+        // The Write Protected byte of the INFO chunk, and the checksum of what follows the header
+        out[22] = 1;
+        let checksum = Moof::CHECKSUM.checksum(&out[12..]);
+        out[8..12].copy_from_slice(&checksum.to_le_bytes());
+        assert!(Moof::load(&out, None).unwrap().get_write_protect());
+    }
+
+    #[test]
+    fn a_720k_disk_formatted_as_gcr_is_saved_as_a_disk_of_that_type() {
+        let sectors = FloppySectorData::new(&vec![0; 819200], "").unwrap();
+        let mut bits = sectors.encode().unwrap();
+        bits.floppy_type = FloppyType::Mfm720K;
+        let mut out = vec![];
+        Moof::write(&bits, &mut out).unwrap();
+        let saved = Moof::load(&out, None).unwrap();
+        assert_eq!(saved.get_type(), FloppyType::Mac800K);
     }
 }

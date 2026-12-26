@@ -7,9 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use snow_floppy::{FloppyImage, FloppyType};
+use snow_floppy::FloppyType;
+
+use super::floppy_manager::{AnyFloppyDisk, FloppyActivity, FloppyDiskMut, FloppyForm};
 
 use crate::emulator::comm::EthernetCaptureStatus;
 use crate::mac::MacMonitor;
@@ -20,38 +22,30 @@ use crate::renderer::{AudioProvider, FrameReceiver};
 pub trait FloppyFunction {
     /// The live state of the drive. Called at each status update.
     fn status(&self) -> FloppyStatus;
-    /// Puts the disk of the image file `path` in the drive. Called when the user picks an
-    /// image.
-    fn load(&mut self, path: &Path, read_only: bool) -> Result<()>;
     /// Ejects the disk. Called when the user ejects it from the menu.
     fn eject(&mut self);
-    /// Puts the disk of an image already in memory in the drive, such as a blank disk. Called
-    /// when the user picks one. Refused by default.
-    fn insert_image(&mut self, _image: Box<FloppyImage>, _read_only: bool) -> Result<()> {
-        bail!("This drive takes no image from memory")
+    /// Puts a disk in the drive, of the form its `FloppyInfo` gives. A disk already there is
+    /// ejected first. Called by the floppy manager. A disk the drive refuses comes back, with
+    /// the reason. Refused by default.
+    fn insert(&mut self, disk: AnyFloppyDisk) -> Result<(), (AnyFloppyDisk, Error)> {
+        Err((disk, anyhow!("This drive takes no disk from memory")))
     }
-    /// Saves the disk to the image file `path`. Called when the user saves the disk. Refused
-    /// by default.
-    fn save(&mut self, _path: &Path) -> Result<()> {
-        bail!("This drive can't save its disk")
-    }
-    /// Turns write-back on or off: with it, the writes of the guest go to the file the disk
-    /// came from. Called when the user changes it. Refused by default.
-    fn set_writeback(&mut self, _enabled: bool) -> Result<()> {
-        bail!("This drive can't write its disk back")
-    }
-    /// Writes the disk back to the file it came from, if write-back is on and the drive has
-    /// stopped since the last write; with `force`, even while the disk turns. A disk that was
-    /// ejected with unsaved writes is written back too. Called by the emulator after each
-    /// batch of instructions, and with `force` before a menu eject and when it quits. Nothing
-    /// by default.
-    fn write_back(&mut self, _force: bool) -> Result<()> {
-        Ok(())
-    }
-    /// Takes the image of the last disk ejected, which the frontend can put back or save.
-    /// Called at each status update. None by default.
-    fn take_ejected_image(&mut self) -> Option<Box<FloppyImage>> {
+    /// Takes the disk that was ejected since the last call, by the guest or the user. Called
+    /// by the floppy manager after each batch of instructions, while the machine is paused, and
+    /// at each status update. None by default.
+    fn take_ejected(&mut self) -> Option<AnyFloppyDisk> {
         None
+    }
+    /// Lends the disk in the drive, if it has one. Called by the floppy manager to save it or
+    /// change its writeback. None by default.
+    fn disk_mut(&mut self) -> Option<FloppyDiskMut<'_>> {
+        None
+    }
+    /// Tells what the drive did since the last call, which decides when its disk is written
+    /// back. Called by the floppy manager after each batch of instructions, and while the
+    /// machine is paused. Nothing by default.
+    fn take_activity(&mut self) -> FloppyActivity {
+        FloppyActivity::default()
     }
     /// Makes the disk turn faster or slower, by `rpm` turns per minute. Called when the user
     /// changes the speed adjustment. Refused by default.
@@ -266,6 +260,11 @@ pub struct FloppyInfo {
     pub rpm_control: bool,
     /// It writes to its image
     pub writable: bool,
+    /// The form of floppy data it works on, which the floppy manager gives it
+    pub form: FloppyForm,
+    /// The types of disk a raw image shorter than a disk loads as: the smallest that holds it,
+    /// the rest blank. Some boot floppy images are such files. Empty: such a file is refused.
+    pub short_images: &'static [FloppyType],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,8 +280,12 @@ pub enum FloppyImages {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloppyStatus {
+    /// The number of the disk in the drive, which names it in the requests to save it
+    pub disk: Option<u32>,
     /// The title of the disk in the drive
     pub title: String,
+    /// The image file of the disk, None for a disk with no file, such as a blank disk
+    pub image: Option<PathBuf>,
     /// No disk is in the drive
     pub ejected: bool,
     /// The disk has writes that aren't saved to a file
@@ -291,6 +294,11 @@ pub struct FloppyStatus {
     pub writeback_supported: bool,
     /// Its writes go to that file
     pub writeback_enabled: bool,
+    /// The disk is write-protected, and the user can remove its write-protect
+    pub write_protect_removable: bool,
+    /// The number of the disk last ejected from the drive, if the floppy manager holds it: the
+    /// user can put it back or save it. Filled in by the emulator: a drive says None.
+    pub last_ejected: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

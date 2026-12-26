@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use crate::{Floppy, FloppyImage, FloppyType, OriginalTrackType, TrackLength};
+use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackLength};
 
 use anyhow::{Result, bail};
 use binrw::io::Cursor;
@@ -69,7 +69,7 @@ struct PayloadTrack {
 pub struct PRI {}
 
 impl FloppyImageLoader for PRI {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
 
         let mut tracks: HashMap<(usize, usize), (usize, &[u8])> = HashMap::new();
@@ -154,7 +154,7 @@ impl FloppyImageLoader for PRI {
             cursor.seek(SeekFrom::Start(startpos + u64::from(chunk.size) + 4))?;
         }
 
-        let mut img = FloppyImage::new_empty(
+        let mut img = FloppyBitData::new_empty(
             if tracks.keys().any(|&(s, _t)| s > 0) {
                 FloppyType::Mac800K
             } else {

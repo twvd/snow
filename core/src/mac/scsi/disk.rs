@@ -21,6 +21,12 @@ use crate::mac::scsi::target::{ScsiTarget, ScsiTargetCommon};
 
 pub const DISK_BLOCKSIZE: usize = 512;
 
+/// The geometry reported in the format device and rigid disk geometry pages. An image has
+/// none: these are classic values, and the cylinder count follows from the image size.
+const SECTORS_PER_TRACK: u8 = 63;
+const HEADS: u8 = 16;
+const ROTATION_RPM: u16 = 3600;
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct ScsiTargetDisk {
     common: ScsiTargetCommon,
@@ -241,7 +247,7 @@ impl ScsiTarget for ScsiTargetDisk {
                     0,                             // Alternate tracks per volume (MSB)
                     0,                             // Alternate tracks per volume (LSB)
                     0,                             // Sectors per track (MSB)
-                    0,                             // Sectors per track (LSB)
+                    SECTORS_PER_TRACK,             // Sectors per track (LSB)
                     (DISK_BLOCKSIZE >> 8) as u8,   // Bytes per physical sector (MSB)
                     (DISK_BLOCKSIZE & 0xFF) as u8, // Bytes per physical sector (LSB)
                     0,                             // Interleave (MSB)
@@ -252,6 +258,37 @@ impl ScsiTarget for ScsiTargetDisk {
                     0,                             // Cylinder skew factor (LSB)
                     0,                             // Flags
                     0,                             // Reserved
+                ])
+            }
+            0x04 => {
+                // Rigid disk drive geometry page (SCSI-2 9.3.3.7)
+                let track_blocks = usize::from(SECTORS_PER_TRACK) * usize::from(HEADS);
+                let cylinders = self.blocks().unwrap_or(0).div_ceil(track_blocks) as u32;
+                let [_, c2, c1, c0] = cylinders.to_be_bytes();
+                let [r1, r0] = ROTATION_RPM.to_be_bytes();
+                Some(vec![
+                    c2,    // Number of cylinders (MSB)
+                    c1,    // Number of cylinders
+                    c0,    // Number of cylinders (LSB)
+                    HEADS, // Number of heads
+                    c2,    // Starting cylinder, write precompensation (MSB)
+                    c1,    // (= cylinders: none)
+                    c0,    // Starting cylinder, write precompensation (LSB)
+                    c2,    // Starting cylinder, reduced write current (MSB)
+                    c1,    // (= cylinders: none)
+                    c0,    // Starting cylinder, reduced write current (LSB)
+                    0,     // Drive step rate (MSB)
+                    0,     // Drive step rate (LSB)
+                    0,     // Landing zone cylinder (MSB)
+                    0,     // Landing zone cylinder
+                    0,     // Landing zone cylinder (LSB)
+                    0,     // RPL
+                    0,     // Rotational offset
+                    0,     // Reserved
+                    r1,    // Medium rotation rate (MSB)
+                    r0,    // Medium rotation rate (LSB)
+                    0,     // Reserved
+                    0,     // Reserved
                 ])
             }
             0x30 => {
@@ -307,6 +344,11 @@ impl ScsiTarget for ScsiTargetDisk {
         // READ(6) and WRITE(6) are only left to the device when it has no storage
         if matches!(cmd[0], 0x08 | 0x0A) {
             return self.not_ready();
+        }
+        if cmd[0] == 0x1B {
+            // START STOP UNIT (SCSI-2 9.2.17). A stopped unit should refuse media access until
+            // started again; an image has no spindle, so the disk stays ready.
+            return Ok(ScsiCmdResult::Status(STATUS_GOOD));
         }
         log::error!("Unknown command {:02X}h", cmd[0]);
         self.common

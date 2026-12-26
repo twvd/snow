@@ -65,6 +65,12 @@ pub struct Lease {
     pub gateway_mac: EthernetAddress,
 }
 
+/// The host name of the emulated system with this Ethernet address
+pub fn host_name(mac: EthernetAddress) -> String {
+    let mac = mac.as_bytes();
+    format!("snow-{:02x}{:02x}{:02x}", mac[3], mac[4], mac[5])
+}
+
 /// Whether a frame from the emulated system is a request to a BOOTP or DHCP server
 pub fn is_request(packet: &[u8]) -> bool {
     let Ok(eth) = EthernetFrame::new_checked(packet) else {
@@ -209,9 +215,7 @@ pub fn reply(packet: &[u8], lease: &Lease) -> Option<Vec<u8>> {
         push_option(&mut bootp, OPT_SUBNET_MASK, &lease.netmask.octets());
         push_option(&mut bootp, OPT_ROUTER, &gw);
         push_option(&mut bootp, OPT_DNS, &gw);
-        let mac = chaddr.as_bytes();
-        let name = format!("snow-{:02x}{:02x}{:02x}", mac[3], mac[4], mac[5]);
-        push_option(&mut bootp, OPT_HOST_NAME, name.as_bytes());
+        push_option(&mut bootp, OPT_HOST_NAME, host_name(chaddr).as_bytes());
         if reply_type.is_some() && !inform {
             push_option(&mut bootp, OPT_LEASE_TIME, &LEASE_SECS.to_be_bytes());
         }

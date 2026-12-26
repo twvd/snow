@@ -23,6 +23,7 @@ use crate::cpu_m68k::{
     CpuM68000, CpuM68020, CpuM68030, CpuM68040, FPU_M68040, FPU_M68881, FPU_M68882, FPU_NONE,
 };
 use crate::debuggable::{Debuggable, DebuggableProperties};
+use crate::devices::floppy_manager::{FloppyManager, KeptFloppy};
 use crate::devices::{
     AppleIIeCardFunction, BusOps, DeviceConfig, DisplayHandle, FunctionConfig, FunctionMut,
     FunctionStatus, RefusedDevice, bus_id, complete_device_configs,
@@ -48,7 +49,7 @@ use crate::renderer::AudioProvider;
 use crate::tickable::{Tickable, Ticks};
 use crate::types::Byte;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use log::*;
 use std::fmt;
 
@@ -78,6 +79,17 @@ impl fmt::Display for MouseMode {
             Self::Absolute => write!(f, "Absolute (memory patching)"),
             Self::RelativeHw => write!(f, "Relative (hardware emulation)"),
             Self::Disabled => write!(f, "Disabled"),
+        }
+    }
+}
+
+impl MouseMode {
+    /// The name of the mode on this model: on a NeXT, absolute is a serial tablet
+    pub fn label(self, model: MacModel) -> String {
+        if self == Self::Absolute && model.is_next() {
+            "Absolute (tablet emulation)".to_string()
+        } else {
+            self.to_string()
         }
     }
 }
@@ -127,6 +139,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => &machine_target!(inner, quadra700, $($ref_target)*),
                         Self::LC475(inner) => &machine_target!(inner, lc475, $($ref_target)*),
                         Self::Quadra800(inner) => &machine_target!(inner, quadra800, $($ref_target)*),
+                        Self::NeXTstation(inner) => &machine_target!(inner, nextstation, $($ref_target)*),
                     }
                 }
             )*
@@ -145,6 +158,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => &mut machine_target!(inner, quadra700_mut, $($mut_ref_target)*),
                         Self::LC475(inner) => &mut machine_target!(inner, lc475_mut, $($mut_ref_target)*),
                         Self::Quadra800(inner) => &mut machine_target!(inner, quadra800_mut, $($mut_ref_target)*),
+                        Self::NeXTstation(inner) => &mut machine_target!(inner, nextstation_mut, $($mut_ref_target)*),
                     }
                 }
             )*
@@ -163,6 +177,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => machine_target!(inner, quadra700, $($immut_call_target)*),
                         Self::LC475(inner) => machine_target!(inner, lc475, $($immut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800, $($immut_call_target)*),
+                        Self::NeXTstation(inner) => machine_target!(inner, nextstation, $($immut_call_target)*),
                     }
                 }
             )*
@@ -181,6 +196,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => machine_target!(inner, quadra700_mut, $($mut_call_target)*),
                         Self::LC475(inner) => machine_target!(inner, lc475_mut, $($mut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800_mut, $($mut_call_target)*),
+                        Self::NeXTstation(inner) => machine_target!(inner, nextstation_mut, $($mut_call_target)*),
                     }
                 }
             )*
@@ -330,6 +346,8 @@ enum EmulatorConfig {
     LC475(Box<CpuM68040<MachineBus040>>),
     /// Macintosh Quadra 800 (68040)
     Quadra800(Box<CpuM68040<MachineBus040>>),
+    /// NeXTstation (68040)
+    NeXTstation(Box<CpuM68040<MachineBus040>>),
 }
 
 dispatch! {
@@ -428,6 +446,10 @@ pub struct MachineConfig<'a> {
     pub fpu_enabled: bool,
     /// The network of the NAT gateway
     pub nat: crate::devices::NatConfig,
+    /// The boot device of a NeXT. None: the one its NVRAM names.
+    pub next_boot_device: Option<crate::next::rtc::NextBootDevice>,
+    /// A serial tablet on a NeXT's port B, for the absolute mouse mode
+    pub next_tablet: bool,
 }
 
 impl<'a> MachineConfig<'a> {
@@ -442,6 +464,8 @@ impl<'a> MachineConfig<'a> {
             pmmu_enabled: false,
             fpu_enabled: false,
             nat: crate::devices::NatConfig::default(),
+            next_boot_device: None,
+            next_tablet: false,
         }
     }
 }
@@ -472,6 +496,10 @@ pub struct Emulator {
     last_update: Instant,
     /// The Apple IIe Card was in front at the last check
     iie_in_front: bool,
+    /// Does the file work for the floppy drives
+    floppies: FloppyManager,
+    /// The kept disks of the floppy manager, as last sent to the frontend
+    kept_floppies_sent: Vec<KeptFloppy>,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -629,6 +657,11 @@ impl Emulator {
                 let cpu = CpuM68040::new(MachineBus040::Quadra800(bus), FPU_M68040);
                 EmulatorConfig::Quadra800(Box::new(cpu))
             }
+            MacModel::NeXTstation | MacModel::NeXTstationColor => {
+                let bus = crate::next::bus::NextStationBus::new(machine, &devices);
+                let cpu = CpuM68040::new(MachineBus040::NeXTstation(bus), FPU_M68040);
+                EmulatorConfig::NeXTstation(Box::new(cpu))
+            }
         };
 
         config.cpu_reset()?;
@@ -643,6 +676,8 @@ impl Emulator {
             run: false,
             last_update: Instant::now(),
             iie_in_front: false,
+            floppies: FloppyManager::default(),
+            kept_floppies_sent: vec![],
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -770,6 +805,8 @@ impl Emulator {
             run: false,
             last_update: Instant::now(),
             iie_in_front: false,
+            floppies: FloppyManager::default(),
+            kept_floppies_sent: vec![],
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -793,6 +830,7 @@ impl Emulator {
         #[cfg(feature = "ethernet")]
         emu.share_nat();
         let buses = emu.buses();
+        emu.register_restored_floppies(&buses);
         emu.send_buses(buses)?;
         emu.status_update()?;
 
@@ -809,6 +847,23 @@ impl Emulator {
         );
 
         Ok((emu, displays))
+    }
+
+    /// Takes the floppy manager out of the emulator, with the disks it holds. Once the emulator
+    /// quits, the frontend gives them to the next one with `set_floppies()`. A disk in a drive
+    /// with writes that aren't saved is ejected first, so the manager holds it too.
+    pub fn take_floppies(&mut self) -> FloppyManager {
+        if let Err(e) = self.eject_unsaved_floppies() {
+            error!("Failed to eject the floppies with unsaved writes: {:#}", e);
+        }
+        std::mem::take(&mut self.floppies)
+    }
+
+    /// Gives the emulator the floppy manager of the one before it, before it runs
+    pub fn set_floppies(&mut self, floppies: FloppyManager) {
+        self.floppies = floppies;
+        let buses = self.buses.clone();
+        self.register_restored_floppies(&buses);
     }
 
     /// Sets a path to persist the PRAM in. If the file exists, it is loaded. Otherwise, an empty
@@ -843,7 +898,8 @@ impl Emulator {
     /// every 500 ms while the machine runs and after each command. A frontend that calls the
     /// emulator's methods itself calls this after it changed a device.
     pub fn status_update(&mut self) -> Result<()> {
-        self.send_ejected_floppies()?;
+        self.update_floppies(false)?;
+        self.send_kept_floppies()?;
         for (id, target) in self
             .config
             .scsi_mut()
@@ -1453,7 +1509,7 @@ impl Tickable for Emulator {
                     }
                     EmulatorCommand::Quit => {
                         info!("Emulator terminating");
-                        self.flush_pending_writebacks(true);
+                        self.update_floppies(true)?;
                         self.video_blank()?;
                         return Ok(0);
                     }
@@ -1462,11 +1518,20 @@ impl Tickable for Emulator {
                             card.set_game_port(port);
                         }
                     }
-                    EmulatorCommand::InsertFloppyImage(bus, slot, img, wp) => {
-                        let result = self
-                            .floppy_in(&bus, &slot)
-                            .and_then(|floppy| floppy.insert_image(img, wp));
-                        if let Err(e) = result {
+                    EmulatorCommand::InsertBlankFloppy(bus, slot, floppy_type) => {
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.insert_blank(info, drive, floppy_type)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::LoadFloppyBytes(bus, slot, bytes, wp) => {
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.load_bytes(info, drive, &bytes, wp)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
                         }
                         self.status_update()?;
@@ -1478,11 +1543,18 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
                     EmulatorCommand::SetFloppyWriteback(bus, slot, enabled) => {
-                        let result = self
-                            .floppy_in(&bus, &slot)
-                            .and_then(|floppy| floppy.set_writeback(enabled));
-                        if let Err(e) = result {
+                        let result = self.with_floppy(&bus, &slot, |_, _, drive| {
+                            let mut disk = drive.disk_mut().context("No disk in the drive")?;
+                            disk.set_writeback(enabled)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
                             self.user_error(&format!("{:#}", e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::RemoveFloppyWriteProtect(bus, slot) => {
+                        if let Err(e) = self.remove_floppy_write_protect(&bus, &slot) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
                         }
                         self.status_update()?;
                     }
@@ -1527,6 +1599,21 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::LoadFloppy(bus, slot, filename, mode) => {
+                        match self.load_floppy(&bus, &slot, &filename, mode) {
+                            Ok(_) => {
+                                info!("{} #{}: image '{}' loaded", bus, slot, filename.display());
+                            }
+                            Err(e) => {
+                                self.user_error(&format!(
+                                    "{}: {:#}",
+                                    self.slot_label(&bus, &slot),
+                                    e
+                                ));
+                            }
+                        }
+                        self.status_update()?;
+                    }
                     EmulatorCommand::BranchDisk(bus, slot, filename) => {
                         match self.branch_disk(&bus, &slot, &filename) {
                             Ok(_) => {
@@ -1547,22 +1634,61 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
-                    EmulatorCommand::SaveFloppy(bus, slot, filename) => {
+                    EmulatorCommand::ReinsertFloppy(bus, slot) => {
+                        let in_use = self.list_floppies_in_use(Some((&bus, &slot)));
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.reinsert(info, &bus, &slot, drive, &in_use)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::SaveFloppy(id, filename) => {
+                        let result = self.save_floppy(id, &filename, false);
+                        self.report_floppy_save(result, &filename);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::SaveFloppyCopy(id, filename) => {
+                        let result = self.save_floppy(id, &filename, true);
+                        self.report_floppy_save(result, &filename);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::InsertKeptFloppy(bus, slot, id, mode) => {
+                        let in_use = self.list_floppies_in_use(Some((&bus, &slot)));
+                        let result = self.with_floppy(&bus, &slot, |floppies, info, drive| {
+                            floppies.insert_kept_disk(info, drive, id, mode, &in_use)
+                        });
+                        if let Err(e) = result.and_then(|r| r) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::WriteKeptFloppy(id) => {
+                        let in_use = self.list_floppies_in_use(None);
+                        if let Err(e) = self.floppies.write_kept(id, &in_use) {
+                            self.user_error(&format!("Cannot write the floppy: {:#}", e));
+                        }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::WriteFloppy(bus, slot) => {
                         let result = self
-                            .floppy_in(&bus, &slot)
-                            .and_then(|floppy| floppy.save(&filename));
-                        if let Err(e) = result {
+                            .with_floppy(&bus, &slot, |floppies, _, drive| floppies.write(drive));
+                        if let Err(e) = result.and_then(|r| r) {
+                            let label = self.slot_label(&bus, &slot);
                             self.user_error(&format!(
-                                "Cannot save file '{}': {}",
-                                filename.file_name().unwrap_or_default().to_string_lossy(),
-                                e
-                            ));
-                        } else {
-                            self.user_success(&format!(
-                                "Saved floppy image as '{}'",
-                                filename.file_name().unwrap_or_default().to_string_lossy()
+                                "{}: Cannot write the floppy: {:#}",
+                                label, e
                             ));
                         }
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::ForgetKeptFloppy(id) => {
+                        self.floppies.forget_kept(id);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::ForgetAllKeptFloppies => {
+                        self.floppies.forget_all_kept();
                         self.status_update()?;
                     }
                     EmulatorCommand::Run => {
@@ -1707,6 +1833,11 @@ impl Tickable for Emulator {
                         self.config.cpu_set_vm_pflush_workaround(on);
                     }
                     EmulatorCommand::ProgKey => self.config.progkey(),
+                    EmulatorCommand::PowerKey => {
+                        if let EmulatorConfig::NeXTstation(cpu) = &mut self.config {
+                            cpu.bus.nextstation_mut().power_key();
+                        }
+                    }
                     EmulatorCommand::WriteRegister(reg, val) => {
                         match reg {
                             Register::PC => {
@@ -1999,9 +2130,8 @@ impl Tickable for Emulator {
                 self.poll_localtalk_bridge();
             }
 
-            // Honour any writeback requests raised during this tick batch
-            // (e.g. by the SWIM controller turning a drive motor off).
-            self.flush_pending_writebacks(false);
+            // Save the disks whose writeback is due, and take the disks the guest ejected
+            self.update_floppies(false)?;
 
             let iie_in_front = self.iie_card().is_some_and(|card| card.in_front());
             if iie_in_front != self.iie_in_front {
@@ -2011,6 +2141,11 @@ impl Tickable for Emulator {
             }
         } else {
             thread::sleep(Duration::from_millis(100));
+
+            // The writes made just before the pause are due during it: save them, and tell the
+            // frontend
+            self.update_floppies(false)?;
+            self.devices_update()?;
         }
 
         Ok(ticks)

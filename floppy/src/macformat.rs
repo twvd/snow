@@ -1,11 +1,11 @@
 use anyhow::{Result, bail};
 
-use crate::{Floppy, FloppyImage, FloppyType, OriginalTrackType};
+use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackType};
 
 pub struct MacFormatEncoder<'a> {
     data: &'a [u8],
     tags: Option<&'a [u8]>,
-    image: FloppyImage,
+    image: FloppyBitData,
 
     enc_track: usize,
     enc_side: usize,
@@ -181,7 +181,7 @@ impl<'a> MacFormatEncoder<'a> {
         let format = match self.image.floppy_type {
             FloppyType::Mac400K => 0x02,
             FloppyType::Mac800K => 0x22,
-            FloppyType::Mfm144M => todo!(),
+            FloppyType::Mfm144M | FloppyType::Mfm720K | FloppyType::Mfm288M => todo!(),
         };
         self.push_physical_enc(&[format]);
         checksum ^= format;
@@ -221,7 +221,7 @@ impl<'a> MacFormatEncoder<'a> {
         data: &'a [u8],
         tags: Option<&'a [u8]>,
         name: &str,
-    ) -> Result<FloppyImage> {
+    ) -> Result<FloppyBitData> {
         let mut encoder = Self::new(format, data, tags, name)?;
         encoder.run()?;
         Ok(encoder.image)
@@ -289,9 +289,328 @@ impl<'a> MacFormatEncoder<'a> {
         Ok(Self {
             data,
             tags,
-            image: FloppyImage::new_empty(format, title),
+            image: FloppyBitData::new_empty(format, title),
             enc_track: 0,
             enc_side: 0,
         })
+    }
+}
+
+/// A sector read from a GCR track
+struct Sector {
+    number: usize,
+    /// The format byte of its address field: the number of sides and the interleave
+    format: u8,
+    /// Its tag and data
+    contents: Vec<u8>,
+}
+
+/// Reads the sectors back from a GCR Macintosh format bitstream, the way a disk controller reads
+/// them
+pub struct MacFormatDecoder {
+    /// The 6 bits each on-disk byte stands for, `INVALID` for a byte that isn't one
+    dectable: [u8; 256],
+}
+
+impl MacFormatDecoder {
+    const INVALID: u8 = 0xFF;
+
+    /// Nibbles from an address mark to the data mark: past the end of the header and the gap
+    /// before the data, a data mark belongs to another sector
+    const DATA_MARK_WITHIN: usize = 64;
+
+    /// Nibbles of the encoded tag and data, and of the checksum
+    const DATA_NIBBLES: usize = 699;
+    const CHECKSUM_NIBBLES: usize = 4;
+
+    /// The bit of the format byte of an address field that is set for a two-sided format
+    const FORMAT_TWO_SIDED: u8 = 0x20;
+
+    fn new() -> Self {
+        let mut dectable = [Self::INVALID; 256];
+        for (value, &byte) in MacFormatEncoder::GCR_ENCTABLE.iter().enumerate() {
+            dectable[byte as usize] = value as u8;
+        }
+        Self { dectable }
+    }
+
+    /// The GCR type a disk is formatted as, from the format byte of the first sector on side 0
+    /// of track 0: 800K for a two-sided format, 400K for a one-sided one. A one-sided format
+    /// writes side 0 only, so the sectors that an earlier two-sided format left on side 1 don't
+    /// count. A disk with one side is 400K whatever its format byte says. None: no GCR sectors.
+    pub fn formatted_type(image: &FloppyBitData) -> Option<FloppyType> {
+        if image.get_track_type(0, 0) != TrackType::Bitstream {
+            return None;
+        }
+        let sectors = Self::new().find_sectors(&image.read_track_bytes(0, 0), 0, 0);
+        let first = sectors.first()?;
+        if first.format & Self::FORMAT_TWO_SIDED != 0 && image.get_side_count() > 1 {
+            Some(FloppyType::Mac800K)
+        } else {
+            Some(FloppyType::Mac400K)
+        }
+    }
+
+    /// The data and the tags of every sector, in logical order, of a disk of the type `format`.
+    /// Fails if a sector can't be read: the image would lose it.
+    pub fn decode(image: &FloppyBitData, format: FloppyType) -> Result<(Vec<u8>, Vec<u8>)> {
+        let sides = match format {
+            FloppyType::Mac400K => 1,
+            FloppyType::Mac800K => 2,
+            _ => bail!("Not a GCR disk: {}", format),
+        };
+        let decoder = Self::new();
+        let sectors = format.get_sector_count();
+        let mut data = vec![0; sectors * MacFormatEncoder::SECTOR_DATA_SIZE];
+        let mut tags = vec![0; sectors * MacFormatEncoder::SECTOR_TAG_SIZE];
+
+        let mut sector_offset = 0;
+        for track in 0..image.get_track_count() {
+            let count = MacFormatEncoder::SECTORS_PER_TRACK[track / 16];
+            for side in 0..sides {
+                if image.get_track_type(side, track) != TrackType::Bitstream {
+                    bail!("Track {} side {} is not a bitstream", track, side);
+                }
+                let mut found = vec![false; count];
+                let nibbles = image.read_track_bytes(side, track);
+                for sector in decoder.find_sectors(&nibbles, side, track) {
+                    if sector.number >= count || found[sector.number] {
+                        continue;
+                    }
+                    found[sector.number] = true;
+                    let (tag, sector_data) =
+                        sector.contents.split_at(MacFormatEncoder::SECTOR_TAG_SIZE);
+                    let n = sector_offset + sector.number;
+                    tags[n * MacFormatEncoder::SECTOR_TAG_SIZE..]
+                        [..MacFormatEncoder::SECTOR_TAG_SIZE]
+                        .copy_from_slice(tag);
+                    data[n * MacFormatEncoder::SECTOR_DATA_SIZE..]
+                        [..MacFormatEncoder::SECTOR_DATA_SIZE]
+                        .copy_from_slice(sector_data);
+                }
+                if let Some(missing) = found.iter().position(|&f| !f) {
+                    bail!(
+                        "Track {} side {}: sector {} can't be read",
+                        track,
+                        side,
+                        missing
+                    );
+                }
+                sector_offset += count;
+            }
+        }
+        Ok((data, tags))
+    }
+
+    /// The 6-bit values of `nibbles`, None if one isn't a valid on-disk byte
+    fn decode_nibbles(&self, nibbles: &[u8]) -> Option<Vec<u8>> {
+        nibbles
+            .iter()
+            .map(|&b| match self.dectable[b as usize] {
+                Self::INVALID => None,
+                v => Some(v),
+            })
+            .collect()
+    }
+
+    /// The sectors of a track with a good header and data
+    fn find_sectors(&self, nibbles: &[u8], side: usize, track: usize) -> Vec<Sector> {
+        let mut out = vec![];
+        let mut i = 0;
+        while let Some(at) = find(&nibbles[i..], MacFormatEncoder::ADDRESS_MARK) {
+            let header_at = i + at + MacFormatEncoder::ADDRESS_MARK.len();
+            i = header_at;
+            // Track, sector, side, format and checksum
+            let Some(header) = nibbles
+                .get(header_at..header_at + 5)
+                .and_then(|h| self.decode_nibbles(h))
+            else {
+                continue;
+            };
+            if header[0] ^ header[1] ^ header[2] ^ header[3] != header[4] {
+                continue;
+            }
+            let header_track = usize::from(header[0]) | (usize::from(header[2] & 1) << 6);
+            let header_side = usize::from(header[2] >> 5) & 1;
+            if header_track != track || header_side != side {
+                continue;
+            }
+            let sector = usize::from(header[1]);
+            let window_end = (header_at + Self::DATA_MARK_WITHIN).min(nibbles.len());
+            let Some(mark) = find(&nibbles[header_at..window_end], MacFormatEncoder::DATA_MARK)
+            else {
+                continue;
+            };
+            let field_at = header_at + mark + MacFormatEncoder::DATA_MARK.len();
+            let field_len = 1 + Self::DATA_NIBBLES + Self::CHECKSUM_NIBBLES;
+            let Some(field) = nibbles
+                .get(field_at..field_at + field_len)
+                .and_then(|f| self.decode_nibbles(f))
+            else {
+                continue;
+            };
+            if usize::from(field[0]) != sector {
+                continue;
+            }
+            if let Some(contents) = Self::decode_sector_data(&field[1..]) {
+                out.push(Sector {
+                    number: sector,
+                    format: header[3],
+                    contents,
+                });
+            }
+        }
+        out
+    }
+
+    /// Undoes `MacFormatEncoder::encode_sector_data()`: the 524 bytes of tag and data from the
+    /// 6-bit values of the field, None if the checksum doesn't match
+    fn decode_sector_data(values: &[u8]) -> Option<Vec<u8>> {
+        const GROUPS: usize = MacFormatEncoder::SECTOR_SIZE / 3 + 1;
+
+        let mut out = Vec::with_capacity(MacFormatEncoder::SECTOR_SIZE);
+        let (mut c1, mut c2, mut c3) = (0u32, 0u32, 0u32);
+        let mut v = values.iter().copied();
+        for group in 0..GROUPS {
+            let w4 = v.next()?;
+            let b1 = v.next()? | ((w4 << 2) & 0xC0);
+            let b2 = v.next()? | ((w4 << 4) & 0xC0);
+
+            c1 = (c1 & 0xFF) << 1;
+            if c1 & 0x100 != 0 {
+                c1 += 1;
+            }
+            let val = b1 ^ c1 as u8;
+            c3 += u32::from(val);
+            if c1 & 0x100 != 0 {
+                c3 += 1;
+                c1 &= 0xFF;
+            }
+            out.push(val);
+
+            let val = b2 ^ c3 as u8;
+            c2 += u32::from(val);
+            if c3 > 0xFF {
+                c2 += 1;
+                c3 &= 0xFF;
+            }
+            out.push(val);
+
+            if group == GROUPS - 1 {
+                break;
+            }
+            let b3 = v.next()? | ((w4 << 6) & 0xC0);
+            let val = b3 ^ c2 as u8;
+            c1 += u32::from(val);
+            if c2 > 0xFF {
+                c1 += 1;
+                c2 &= 0xFF;
+            }
+            out.push(val);
+        }
+        let c4 = ((c1 & 0xC0) >> 6) | ((c2 & 0xC0) >> 4) | ((c3 & 0xC0) >> 2);
+        let checksum = [c4, c3, c2, c1].map(|c| c as u8 & 0x3F);
+        (v.collect::<Vec<_>>() == checksum).then_some(out)
+    }
+}
+
+/// Where `pattern` first starts in `bytes`
+fn find(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
+    bytes.windows(pattern.len()).position(|w| w == pattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TrackLength;
+
+    fn random(len: usize) -> Vec<u8> {
+        let mut rng = rand::rng();
+        (0..len).map(|_| rand::Rng::random(&mut rng)).collect()
+    }
+
+    #[test]
+    fn sectors_read_back_as_written() {
+        for format in [FloppyType::Mac400K, FloppyType::Mac800K] {
+            let data = random(format.get_logical_size());
+            let tags = random(format.get_sector_count() * 12);
+            let image = MacFormatEncoder::encode(format, &data, Some(&tags), "").unwrap();
+            let (read_data, read_tags) = MacFormatDecoder::decode(&image, format).unwrap();
+            assert!(read_data == data, "{:?}", format);
+            assert!(read_tags == tags, "{:?}", format);
+        }
+    }
+
+    #[test]
+    fn an_800k_disk_formatted_one_sided_reads_as_400k() {
+        let data = random(FloppyType::Mac400K.get_logical_size());
+        let one_sided = MacFormatEncoder::encode(FloppyType::Mac400K, &data, None, "").unwrap();
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
+        assert_eq!(image.formatted_type(), FloppyType::Mac800K);
+        for track in 0..one_sided.get_track_count() {
+            let TrackLength::Bits(len) = one_sided.get_track_length(0, track) else {
+                unreachable!()
+            };
+            for i in 0..len {
+                image.set_track_bit(0, track, i, one_sided.get_track_bit(0, track, i));
+            }
+        }
+        let format = image.formatted_type();
+        assert_eq!(format, FloppyType::Mac400K);
+        let (read_data, _) = MacFormatDecoder::decode(&image, format).unwrap();
+        assert!(read_data == data);
+    }
+
+    #[test]
+    fn an_800k_disk_reformatted_one_sided_reads_as_400k() {
+        // Side 1 keeps the sectors of the earlier two-sided format
+        let old = random(FloppyType::Mac800K.get_logical_size());
+        let mut image = MacFormatEncoder::encode(FloppyType::Mac800K, &old, None, "").unwrap();
+        let data = random(FloppyType::Mac400K.get_logical_size());
+        let one_sided = MacFormatEncoder::encode(FloppyType::Mac400K, &data, None, "").unwrap();
+        for track in 0..one_sided.get_track_count() {
+            let TrackLength::Bits(len) = one_sided.get_track_length(0, track) else {
+                unreachable!()
+            };
+            image.set_actual_track_length(0, track, len);
+            for i in 0..len {
+                image.set_track_bit(0, track, i, one_sided.get_track_bit(0, track, i));
+            }
+        }
+        let format = image.formatted_type();
+        assert_eq!(format, FloppyType::Mac400K);
+        let (read_data, _) = MacFormatDecoder::decode(&image, format).unwrap();
+        assert!(read_data == data);
+    }
+
+    #[test]
+    fn a_sector_across_the_start_of_a_track_is_read() {
+        let format = FloppyType::Mac800K;
+        let data = random(format.get_logical_size());
+        let mut image = MacFormatEncoder::encode(format, &data, None, "").unwrap();
+        // Turn track 5 side 1 so that its first sector straddles the start of the track
+        let TrackLength::Bits(len) = image.get_track_length(1, 5) else {
+            unreachable!()
+        };
+        let bits: Vec<bool> = (0..len).map(|i| image.get_track_bit(1, 5, i)).collect();
+        for (i, bit) in bits.iter().cycle().skip(len - 2000).take(len).enumerate() {
+            image.set_track_bit(1, 5, i, *bit);
+        }
+        let (read_data, _) = MacFormatDecoder::decode(&image, format).unwrap();
+        assert!(read_data == data);
+    }
+
+    #[test]
+    fn a_damaged_sector_fails_the_decode() {
+        let format = FloppyType::Mac400K;
+        let data = random(format.get_logical_size());
+        let mut image = MacFormatEncoder::encode(format, &data, None, "").unwrap();
+        // Flip bits in the middle of the first sector's data field: its checksum fails
+        for i in 2000..2008 {
+            let bit = image.get_track_bit(0, 3, i);
+            image.set_track_bit(0, 3, i, !bit);
+        }
+        let e = MacFormatDecoder::decode(&image, format).unwrap_err();
+        assert!(e.to_string().starts_with("Track 3 side 0: sector"), "{}", e);
     }
 }

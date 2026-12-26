@@ -3,6 +3,7 @@
 //! See docs/misc/device-model.md.
 
 mod config;
+pub mod floppy_manager;
 mod function;
 
 pub use config::*;
@@ -324,6 +325,11 @@ pub enum DeviceModel {
     DaynaPortEsi30,
     UniDisk35,
     Apple525Drive,
+    NextMonoVideo,
+    NextColorVideo,
+    #[cfg(feature = "ethernet")]
+    NextEthernet,
+    NextFloppyDrive,
 }
 
 impl DeviceModel {
@@ -363,6 +369,11 @@ impl DeviceModel {
             Self::DaynaPortEsi30 => &ethernet::dayna_si30::INFO,
             Self::UniDisk35 => &pds_iie::unidisk::INFO,
             Self::Apple525Drive => &pds_iie::disk::INFO,
+            Self::NextMonoVideo => &crate::next::video::INFO,
+            Self::NextColorVideo => &crate::next::video_color::INFO,
+            #[cfg(feature = "ethernet")]
+            Self::NextEthernet => &crate::next::enet::INFO,
+            Self::NextFloppyDrive => &crate::next::floppy::INFO,
         }
     }
 }
@@ -396,6 +407,8 @@ pub(crate) enum MadeDevice {
     Nubus(Box<dyn NubusSlot>),
     /// A card for a processor-direct slot
     Pds(Box<dyn PdsSlot>),
+    /// The floppy drive of a NeXT
+    NextFloppy(Box<crate::next::floppy::NextFloppyDrive>),
 }
 
 /// The ROM file a device model needs, which the user provides

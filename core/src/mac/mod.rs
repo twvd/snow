@@ -114,6 +114,10 @@ pub enum MacModel {
     Quadra700,
     /// Macintosh Quadra 800
     Quadra800,
+    /// NeXTstation (mono, 68040 25 MHz, non-Turbo)
+    NeXTstation,
+    /// NeXTstation Color (68040 25 MHz, non-Turbo)
+    NeXTstationColor,
 }
 
 #[allow(clippy::match_like_matches_macro)]
@@ -166,6 +170,8 @@ impl MacModel {
         ("05ad753fb594e656cf078023ec189e09e2a7655a780de993b75b8c51ed6b09ca", &[Self::Quadra800]),
         // Macintosh Quadra 800, Centris 610 and 650 (older)
         ("7d9cb8c3bae0e26171adf9f24bedf10bf6371ae3c9bdbcdfd3b94e5350099fb6", &[Self::Quadra800]),
+        // NeXT ROM Rev 2.5 v66
+        ("1b753890b67095b73e104c939ddf62eca9e7d0aedde5108e3893b0ed9d8000a4", &[Self::NeXTstation, Self::NeXTstationColor]),
     ];
 
     pub const fn has_adb(self) -> bool {
@@ -193,6 +199,7 @@ impl MacModel {
             Self::Quadra700 => 8 * 1024 * 1024,
             Self::LC475 => 36 * 1024 * 1024,
             Self::Quadra800 => 40 * 1024 * 1024,
+            Self::NeXTstation | Self::NeXTstationColor => 32 * 1024 * 1024,
         }
     }
 
@@ -296,6 +303,11 @@ impl MacModel {
                 72 * 1024 * 1024,
                 136 * 1024 * 1024,
             ],
+            // Two banks of four SIMMs; 64 MB fills the two bank windows a station doesn't
+            // have, which the ROM sizes anyway
+            Self::NeXTstation => &[8 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024],
+            // Four banks of a pair of 72-pin SIMMs, in 8 MB windows
+            Self::NeXTstationColor => &[8 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024],
         }
     }
 
@@ -315,6 +327,7 @@ impl MacModel {
             | Self::Quadra700
             | Self::LC475
             | Self::Quadra800 => true,
+            Self::NeXTstation | Self::NeXTstationColor => false,
         }
     }
 
@@ -351,6 +364,7 @@ impl MacModel {
             | Self::LCII
             | Self::Quadra700 => &[("1", MacSuperDrive), ("2", MacSuperDrive)],
             Self::LCIII | Self::LC475 | Self::Quadra800 => &[("1", MacSuperDrive)],
+            Self::NeXTstation | Self::NeXTstationColor => &[("1", DeviceModel::NextFloppyDrive)],
         }
     }
 
@@ -467,7 +481,14 @@ impl MacModel {
             Self::LC475 => Lc475Bus::BUILT_IN,
             Self::Quadra700 => Quadra700Bus::BUILT_IN,
             Self::Quadra800 => Quadra800Bus::BUILT_IN,
+            Self::NeXTstation => crate::next::bus::NextStationBus::BUILT_IN,
+            Self::NeXTstationColor => crate::next::bus::NextStationBus::BUILT_IN_COLOR,
         }
+    }
+
+    /// Whether this is one of the NeXT models
+    pub fn is_next(self) -> bool {
+        matches!(self, Self::NeXTstation | Self::NeXTstationColor)
     }
 
     /// Whether this model has a device of a device model on its logic board
@@ -478,11 +499,19 @@ impl MacModel {
     /// Whether HD20s can be chained on the external floppy port: the Macs whose ROM, or Apple's
     /// HD20 INIT, drives an HD20 (see docs/HD20.md). The SWIM2 of the LC III, LC 475 and
     /// Quadra 800 has no IWM mode (Apple's SWIM2 ERS describes an ISM only). The LC, LC II and
-    /// Quadra 700 are left out until someone checks that their ROM drives an HD20.
+    /// Quadra 700 are left out until someone checks that their ROM drives an HD20. The NeXT has
+    /// no such port.
     pub const fn has_hd20_port(self) -> bool {
         !matches!(
             self,
-            Self::LC | Self::LCII | Self::LCIII | Self::LC475 | Self::Quadra700 | Self::Quadra800
+            Self::LC
+                | Self::LCII
+                | Self::LCIII
+                | Self::LC475
+                | Self::Quadra700
+                | Self::Quadra800
+                | Self::NeXTstation
+                | Self::NeXTstationColor
         )
     }
 
@@ -526,7 +555,11 @@ impl MacModel {
             | Self::Portable15MB => M68000,
             Self::MacII | Self::MacIIFDHD | Self::LC => M68020,
             Self::MacIIx | Self::MacIIcx | Self::SE30 | Self::LCII | Self::LCIII => M68030,
-            Self::Quadra700 | Self::LC475 | Self::Quadra800 => M68040,
+            Self::Quadra700
+            | Self::LC475
+            | Self::Quadra800
+            | Self::NeXTstation
+            | Self::NeXTstationColor => M68040,
         }
     }
 
@@ -568,6 +601,7 @@ impl MacModel {
             // ID pins PA6, PA4, PA2 and PA1: $12, the Quadra 800. PA1 high
             // also tells the ROM that the RAM has both data buses.
             Self::Quadra800 => via::RegisterA(0x93),
+            Self::NeXTstation | Self::NeXTstationColor => via::RegisterA(0xFF),
         }
     }
 
@@ -595,7 +629,9 @@ impl MacModel {
             | Self::Classic
             | Self::LC
             | Self::LCII
-            | Self::LCIII => panic!("Invalid operation for this model"),
+            | Self::LCIII
+            | Self::NeXTstation
+            | Self::NeXTstationColor => panic!("Invalid operation for this model"),
             Self::MacII | Self::MacIIFDHD | Self::MacIIcx => macii::via2::RegisterB(0xFF),
             Self::MacIIx | Self::SE30 => macii::via2::RegisterB(0x87),
             Self::Quadra700 | Self::LC475 | Self::Quadra800 => macii::via2::RegisterB(0xCF),
@@ -664,6 +700,8 @@ impl Display for MacModel {
                 Self::Quadra700 => "Macintosh Quadra 700",
                 Self::LC475 => "Macintosh LC 475",
                 Self::Quadra800 => "Macintosh Quadra 800",
+                Self::NeXTstation => "NeXTstation",
+                Self::NeXTstationColor => "NeXTstation Color",
             }
         )
     }
