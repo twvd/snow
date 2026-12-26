@@ -228,6 +228,12 @@ impl Exchange {
                             .chunks_exact(2)
                             .map(|b| i16::from_le_bytes([b[0], b[1]])),
                     );
+                    if self.inbox.len() > LINE_INBOX_MAX {
+                        log::warn!(
+                            "GeoPort line: {} samples from the far end dropped",
+                            self.inbox.len() - LINE_INBOX_MAX
+                        );
+                    }
                     while self.inbox.len() > LINE_INBOX_MAX {
                         self.inbox.pop_front();
                     }
@@ -251,10 +257,12 @@ impl Exchange {
 
     /// A sample from the far end, LINE_DELAY behind. With none there, the far end fell
     /// behind: the line is the two machines' clock, as a real line's samples are the two
-    /// modems', so this end waits for it, up to LINE_WAIT. The samples on the way both ways
-    /// stay twice the delay, so the two ends never wait for each other at once.
+    /// modems', so this end waits for it: a window that stalls pauses the other, and neither
+    /// end makes up or drops samples, which the modems would hear as a dropout. The samples on
+    /// the way both ways stay twice the delay, so the two ends never wait for each other at
+    /// once. Only a far end stopped for LINE_WAIT, paused or closed, gets silence.
     fn take(&mut self) -> i16 {
-        const LINE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+        const LINE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
         if !self.primed {
             if self.inbox.len() < LINE_DELAY {
                 return 0;
@@ -270,7 +278,13 @@ impl Exchange {
             }
         }
         self.inbox.pop_front().unwrap_or_else(|| {
-            // The far end fell behind: wait for the delay to fill again
+            // The far end is gone or stopped: wait for the delay to fill again
+            if self.peer.is_some() {
+                log::warn!(
+                    "GeoPort line: no samples from the far end for {:?}",
+                    LINE_WAIT
+                );
+            }
             self.primed = false;
             0
         })
