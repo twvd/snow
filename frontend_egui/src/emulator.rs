@@ -19,9 +19,12 @@ use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::debuggable::DebuggableProperties;
 #[cfg(feature = "printer")]
 use snow_core::devices::PrinterConfig;
+use snow_core::devices::floppy_manager::{
+    FloppyAccessMode, FloppyForm, FloppyManager, KeptFloppy, follow_links,
+};
 use snow_core::devices::{
-    Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyImages, FloppyInfo,
-    FloppyStatus, FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
+    Bus, BusKind, CdromConfig, Device, DeviceConfig, DisplayHandle, FloppyInfo, FloppyStatus,
+    FunctionConfig, FunctionInfo, FunctionStatus, HardDiskConfig, NatConfig, bus_id,
     device_configs, models_for,
 };
 #[cfg(feature = "ethernet")]
@@ -40,9 +43,7 @@ use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
 use snow_core::tickable::{Tickable, Ticks};
 use snow_core::types::LatchingEvent;
-use snow_floppy::loaders::FloppyImageLoader;
-use snow_floppy::{Floppy, FloppyImage, FloppyType};
-use std::cell::RefCell;
+use snow_floppy::FloppyType;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -103,9 +104,9 @@ pub struct FloppySlot {
 }
 
 impl FloppySlot {
-    /// The drive takes the Mac's floppy images, and not image files of another kind
-    pub fn takes_mac_images(&self) -> bool {
-        self.info.images == FloppyImages::Mac
+    /// The drive is one of the Mac's own, which works on bits, and not one of the Apple IIe Card
+    pub fn is_mac_drive(&self) -> bool {
+        self.info.form == FloppyForm::Bits
     }
 }
 
@@ -188,7 +189,10 @@ pub const NOTIFIER_WATCHPOINTS: u32 = 2;
 #[derive(Default)]
 pub struct EmulatorState {
     last_rom: Vec<u8>,
-    emuthread: Option<JoinHandle<()>>,
+    /// The thread gives back the floppy manager when it ends
+    emuthread: Option<JoinHandle<FloppyManager>>,
+    /// The floppy manager of the last machine, with the disks it holds, for the next machine
+    floppies: FloppyManager,
     cmdsender: Option<EmulatorCommandSender>,
     eventrecv: Option<EmulatorEventReceiver>,
     status: Option<EmulatorStatus>,
@@ -199,9 +203,6 @@ pub struct EmulatorState {
     disasm_address: Address,
     disasm_code: DisassemblyListing,
     messages: VecDeque<(UserMessageType, String)>,
-    /// The image of the last disk ejected from each floppy drive, by the ids of its bus and of
-    /// its slot
-    pub last_images: RefCell<HashMap<(String, String), Box<FloppyImage>>>,
     /// Memory notifiers as the emulator has them, or will when there is one
     memory_notifiers: HashMap<u32, MemoryNotifierRange>,
     /// Received memory notifications: id, address, contents
@@ -220,6 +221,8 @@ pub struct EmulatorState {
     buses: Arc<Vec<Bus>>,
     /// The status last received of the device in each slot, by the ids of its bus and slot
     device_status: HashMap<(String, String), FunctionStatus>,
+    /// The disks the emulator keeps for their writes, as it last sent them
+    kept_floppies: Vec<KeptFloppy>,
     /// The Apple IIe Card is in front
     iie_in_front: bool,
     /// Where the guest puts the displays, when the machine has several
@@ -429,6 +432,7 @@ impl EmulatorState {
         }
 
         self.eventrecv = Some(emulator.create_event_recv());
+        emulator.set_floppies(std::mem::take(&mut self.floppies));
 
         // Spin up emulator thread
         let emuthread = thread::spawn(move || {
@@ -439,6 +443,7 @@ impl EmulatorState {
                     Err(e) => panic!("Emulator error: {}", e),
                 }
             }
+            emulator.take_floppies()
         });
 
         for (&id, &range) in &self.memory_notifiers {
@@ -464,17 +469,15 @@ impl EmulatorState {
 
     pub fn deinit(&mut self) {
         if let Some(emu_thread) = self.emuthread.take() {
-            self.cmdsender
-                .as_ref()
-                .unwrap()
-                .send(EmulatorCommand::Quit)
-                .unwrap();
-            emu_thread.join().unwrap();
+            // Both calls fail if the emulator thread panicked: there is nothing to stop then
+            let _ = self.cmdsender.as_ref().unwrap().send(EmulatorCommand::Quit);
+            self.floppies = emu_thread.join().unwrap_or_default();
             self.cmdsender = None;
             self.eventrecv = None;
             self.status = None;
             self.buses = Arc::default();
             self.device_status.clear();
+            self.kept_floppies.clear();
             self.record_input_path = None;
             self.iie_in_front = false;
         }
@@ -592,17 +595,13 @@ impl EmulatorState {
                 EmulatorEvent::Status(s) => {
                     self.status = Some(*s);
                 }
-                EmulatorEvent::FloppyEjected(bus, slot, img) => {
+                EmulatorEvent::FloppyEjected(bus, slot, title) => {
                     self.messages.push_back((
                         UserMessageType::Notice,
-                        format!(
-                            "{} ejected ({})",
-                            self.slot_label(&bus, &slot),
-                            img.get_title()
-                        ),
+                        format!("{} ejected ({})", self.slot_label(&bus, &slot), title),
                     ));
-                    self.last_images.borrow_mut().insert((bus, slot), img);
                 }
+                EmulatorEvent::KeptFloppies(kept) => self.kept_floppies = kept,
                 EmulatorEvent::Buses(buses) => {
                     // The statuses that follow are those of the new list
                     self.buses = buses;
@@ -882,18 +881,18 @@ impl EmulatorState {
         }
     }
 
-    /// Loads a floppy image from the specified path.
-    pub fn load_floppy(&self, bus: &str, slot: &str, path: &Path, wp: bool) {
+    /// Loads a floppy image from the specified path, with the access `mode`
+    pub fn load_floppy(&self, bus: &str, slot: &str, path: &Path, mode: FloppyAccessMode) {
         let Some(ref sender) = self.cmdsender else {
             return;
         };
 
         sender
-            .send(EmulatorCommand::LoadMedia(
+            .send(EmulatorCommand::LoadFloppy(
                 bus.to_string(),
                 slot.to_string(),
                 path.to_path_buf(),
-                wp,
+                mode,
             ))
             .unwrap();
     }
@@ -914,18 +913,12 @@ impl EmulatorState {
 
         // Find a free floppy drive
         for drive in self.floppy_slots() {
-            if drive.takes_mac_images() && drive.status.ejected {
+            if drive.is_mac_drive() && drive.status.ejected {
                 sender
-                    .send(EmulatorCommand::InsertFloppyImage(
+                    .send(EmulatorCommand::LoadFloppyBytes(
                         drive.bus,
                         drive.slot,
-                        Box::new(
-                            snow_floppy::loaders::Moof::load(
-                                include_bytes!("../assets/BlueSCSI Toolbox.moof"),
-                                None,
-                            )
-                            .unwrap(),
-                        ),
+                        include_bytes!("../assets/BlueSCSI Toolbox.moof").to_vec(),
                         true,
                     ))
                     .unwrap();
@@ -935,27 +928,72 @@ impl EmulatorState {
         false
     }
 
-    /// Reloads last ejected floppy
+    /// Puts the disk last ejected from a floppy drive back in it
     pub fn reload_floppy(&self, bus: &str, slot: &str) {
         let Some(ref sender) = self.cmdsender else {
             return;
         };
-        let key = (bus.to_string(), slot.to_string());
-        let Some(image) = self.last_images.borrow_mut().remove(&key) else {
-            return;
-        };
-
         sender
-            .send(EmulatorCommand::InsertFloppyImage(
-                key.0, key.1, image, false,
+            .send(EmulatorCommand::ReinsertFloppy(
+                bus.to_string(),
+                slot.to_string(),
             ))
             .unwrap();
     }
 
-    /// The image of the last disk ejected from a floppy drive
-    pub fn last_image(&self, bus: &str, slot: &str) -> Option<Box<FloppyImage>> {
-        let key = (bus.to_string(), slot.to_string());
-        self.last_images.borrow().get(&key).cloned()
+    /// The disks the emulator keeps for their writes
+    pub fn kept_floppies(&self) -> &[KeptFloppy] {
+        &self.kept_floppies
+    }
+
+    /// The kept disk of the image file `path`, if there is one
+    pub fn find_kept_floppy(&self, path: &Path) -> Option<&KeptFloppy> {
+        let path = follow_links(path);
+        self.kept_floppies.iter().find(|kept| {
+            kept.path
+                .as_deref()
+                .is_some_and(|p| follow_links(p) == path)
+        })
+    }
+
+    /// Puts a kept disk in a floppy drive
+    pub fn insert_kept_floppy(&self, bus: &str, slot: &str, id: u32, mode: FloppyAccessMode) {
+        self.send(EmulatorCommand::InsertKeptFloppy(
+            bus.to_string(),
+            slot.to_string(),
+            id,
+            mode,
+        ));
+    }
+
+    /// Writes a kept disk to its image file
+    pub fn write_kept_floppy(&self, id: u32) {
+        self.send(EmulatorCommand::WriteKeptFloppy(id));
+    }
+
+    /// Writes the disk of the floppy drive in a slot to its image file
+    pub fn write_floppy(&self, bus: &str, slot: &str) {
+        self.send(EmulatorCommand::WriteFloppy(
+            bus.to_string(),
+            slot.to_string(),
+        ));
+    }
+
+    /// Drops a kept disk, and its writes
+    pub fn forget_kept_floppy(&self, id: u32) {
+        self.send(EmulatorCommand::ForgetKeptFloppy(id));
+    }
+
+    /// Drops every kept disk, and its writes
+    pub fn forget_all_kept_floppies(&self) {
+        self.send(EmulatorCommand::ForgetAllKeptFloppies);
+    }
+
+    /// Sends a command to the emulator, if it runs
+    fn send(&self, command: EmulatorCommand) {
+        if let Some(ref sender) = self.cmdsender {
+            sender.send(command).unwrap();
+        }
     }
 
     /// Inserts a blank floppy
@@ -965,28 +1003,22 @@ impl EmulatorState {
         };
 
         sender
-            .send(EmulatorCommand::InsertFloppyImage(
+            .send(EmulatorCommand::InsertBlankFloppy(
                 bus.to_string(),
                 slot.to_string(),
-                Box::new(FloppyImage::new(t, "Blank")),
-                false,
+                t,
             ))
             .unwrap();
     }
 
-    /// Saves a floppy image to the specified path.
-    pub fn save_floppy(&self, bus: &str, slot: &str, path: &Path) {
-        let Some(ref sender) = self.cmdsender else {
-            return;
-        };
+    /// Saves a copy of a floppy disk, by its number, to the specified path
+    pub fn save_floppy_copy(&self, id: u32, path: &Path) {
+        self.send(EmulatorCommand::SaveFloppyCopy(id, path.to_path_buf()));
+    }
 
-        sender
-            .send(EmulatorCommand::SaveFloppy(
-                bus.to_string(),
-                slot.to_string(),
-                path.to_path_buf(),
-            ))
-            .unwrap();
+    /// Saves a floppy disk, by its number, to the specified path, which becomes its file
+    pub fn save_floppy(&self, id: u32, path: &Path) {
+        self.send(EmulatorCommand::SaveFloppy(id, path.to_path_buf()));
     }
 
     /// Toggles automatic writeback of a floppy drive's image to its source file.
@@ -1000,6 +1032,20 @@ impl EmulatorState {
                 bus.to_string(),
                 slot.to_string(),
                 enabled,
+            ))
+            .unwrap();
+    }
+
+    /// Removes the write-protect of the disk in a floppy drive
+    pub fn remove_floppy_write_protect(&self, bus: &str, slot: &str) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+
+        sender
+            .send(EmulatorCommand::RemoveFloppyWriteProtect(
+                bus.to_string(),
+                slot.to_string(),
             ))
             .unwrap();
     }

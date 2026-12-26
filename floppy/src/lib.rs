@@ -1,15 +1,22 @@
+pub mod bits525;
+pub mod files;
 pub mod flux;
 pub mod loaders;
 mod macformat;
+mod mfmformat;
+mod sectors;
+
+pub use bits525::Floppy525BitData;
+pub use sectors::FloppySectorData;
 
 use std::collections::HashMap;
 
+use anyhow::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_big_array::{Array, BigArray};
 use strum::EnumIter;
 
-use crate::loaders::ImageType;
 use flux::FluxTicks;
 
 pub mod built_info {
@@ -29,6 +36,8 @@ pub enum FloppyType {
     Mac800K,
     /// MFM CAV 3.5", double sided, high density
     Mfm144M,
+    /// MFM CAV 3.5", double sided, double density: a PC disk, on the medium of an 800K disk
+    Mfm720K,
 }
 
 /// Type of the original track when loaded from the image
@@ -65,6 +74,11 @@ pub enum TrackLength {
 }
 
 impl FloppyType {
+    /// The disk is in the IBM MFM format
+    pub fn is_mfm(self) -> bool {
+        matches!(self, Self::Mfm144M | Self::Mfm720K)
+    }
+
     /// Gets the (approximate) track length in bits
     pub fn get_approx_track_length(self, track: usize) -> usize {
         match self {
@@ -77,6 +91,9 @@ impl FloppyType {
                 _ => unreachable!(),
             },
             Self::Mfm144M => 200000,
+            // As many cells as 1.44MB at half the turn: the SuperDrive spins a 720K disk at
+            // 600 rpm, twice as fast (TIL04677)
+            Self::Mfm720K => 100000,
         }
     }
 
@@ -96,6 +113,7 @@ impl FloppyType {
             Self::Mac400K => 400 * 1024,
             Self::Mac800K => 800 * 1024,
             Self::Mfm144M => 1440 * 1024,
+            Self::Mfm720K => 720 * 1024,
         }
     }
 }
@@ -109,6 +127,7 @@ impl std::fmt::Display for FloppyType {
                 Self::Mac400K => "Macintosh GCR 400KB",
                 Self::Mac800K => "Macintosh GCR 800KB",
                 Self::Mfm144M => "MFM 1.44MB",
+                Self::Mfm720K => "MFM 720KB",
             }
         )
     }
@@ -150,9 +169,12 @@ pub trait Floppy {
     fn get_write_protect(&self) -> bool;
 }
 
-/// An in-memory loaded floppy image
+/// The content of a floppy in memory, as the bits of its tracks
+///
+/// Each track holds the bit cells a drive reads and writes, or the flux transitions of a track
+/// read from a flux image. It is made from an image file, which is what "image" means.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct FloppyImage {
+pub struct FloppyBitData {
     floppy_type: FloppyType,
 
     /// Bitstream track data
@@ -179,18 +201,11 @@ pub struct FloppyImage {
     /// Key/value store of metadata
     metadata: FloppyMetadata,
 
-    /// Floppy has been written to and not saved since
-    dirty: bool,
-
     /// Force floppy read-only
     force_wp: bool,
-
-    /// Format the image was loaded from. `None` for freshly-created images.
-    /// Used by [`loaders::save_image`] to dispatch to the matching writer.
-    source_format: Option<ImageType>,
 }
 
-impl FloppyImage {
+impl FloppyBitData {
     /// Creates a new, empty image for the specified type
     /// Tracks are sized to their approximate size
     ///
@@ -226,14 +241,13 @@ impl FloppyImage {
             title: title.to_owned(),
             metadata: FloppyMetadata::from([("title".to_string(), title.to_string())]),
             origtracktype: [Default::default(); FLOPPY_MAX_SIDES],
-            dirty: false,
             force_wp: false,
-            source_format: None,
         }
     }
 
-    /// Resizes the length of a track to the actual size used in the image
-    pub(crate) fn set_actual_track_length(&mut self, side: usize, track: usize, sz: usize) {
+    /// Resizes the length of a track to the actual size used in the image. Cells past the old
+    /// end are noise.
+    pub fn set_actual_track_length(&mut self, side: usize, track: usize, sz: usize) {
         let TrackLength::Bits(_old_sz) = self.get_track_length(side, track) else {
             panic!("Invalid operation on a flux track")
         };
@@ -268,6 +282,12 @@ impl FloppyImage {
         self.metadata.insert(key.to_lowercase(), val.to_string());
     }
 
+    /// Names the disk `title`, in its metadata too, which a MOOF image holds
+    pub fn set_title(&mut self, title: &str) {
+        self.title = title.to_owned();
+        self.set_metadata("title", title);
+    }
+
     /// Gets the original type of a track
     pub fn get_original_track_type(&self, side: usize, track: usize) -> OriginalTrackType {
         self.origtracktype[side][track]
@@ -286,32 +306,75 @@ impl FloppyImage {
         self.flux_trackdata[side][track][position]
     }
 
-    /// Check if image was written to
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
+    /// Some track holds flux transitions, which Snow can't write or save
+    pub fn has_flux_tracks(&self) -> bool {
+        self.flux_trackdata
+            .iter()
+            .any(|s| s.iter().any(|t| !t.is_empty()))
     }
 
-    /// Marks the image as clean. Call after a successful save.
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
+    /// The bits of a bitstream track, twice around: a sector across the start of the track is
+    /// then read whole
+    pub(crate) fn read_track_cells(&self, side: usize, track: usize) -> Vec<bool> {
+        let TrackLength::Bits(len) = self.get_track_length(side, track) else {
+            panic!("Invalid operation on a flux track")
+        };
+        (0..2 * len)
+            .map(|i| self.get_track_bit(side, track, i % len))
+            .collect()
     }
 
-    /// Format this image was loaded from, if any.
-    pub fn source_format(&self) -> Option<ImageType> {
-        self.source_format
+    /// The bytes a GCR disk controller reads from a track, twice around: each from a 1 bit to
+    /// the 8th bit, so that the zeroes after the self-sync bytes are skipped
+    pub(crate) fn read_track_bytes(&self, side: usize, track: usize) -> Vec<u8> {
+        let mut bytes = vec![];
+        let mut shift = 0u8;
+        for bit in self.read_track_cells(side, track) {
+            shift = (shift << 1) | u8::from(bit);
+            if shift & 0x80 != 0 {
+                bytes.push(shift);
+                shift = 0;
+            }
+        }
+        bytes
     }
 
-    /// Records the source format. Loaders should call this so writeback can
-    /// dispatch to the matching [`FloppyImageSaver`] via [`loaders::save_image`].
-    pub fn set_source_format(&mut self, fmt: ImageType) {
-        self.source_format = Some(fmt);
+    /// The type the disk is formatted as, from its track 0, which its sectors are decoded as. A
+    /// double-density disk is formatted as GCR on one side (400K) or both (800K), or as MFM
+    /// (720K), whatever its type. A high-density disk is only ever 1.44MB, and a disk that
+    /// isn't formatted stays its type.
+    pub fn formatted_type(&self) -> FloppyType {
+        if self.floppy_type == FloppyType::Mfm144M
+            || self.get_track_type(0, 0) != TrackType::Bitstream
+        {
+            return self.floppy_type;
+        }
+        macformat::MacFormatDecoder::formatted_type(self)
+            .or_else(|| mfmformat::formatted(self).then_some(FloppyType::Mfm720K))
+            .unwrap_or(self.floppy_type)
     }
 
-    /// True iff the source format has a corresponding writer registered with
-    /// [`loaders::save_image`], so the image can be written back in its
-    /// original format.
-    pub fn supports_writeback(&self) -> bool {
-        self.source_format.is_some_and(loaders::format_has_saver)
+    /// Decodes the bits of the tracks into the data of the sectors, as a drive reads them, for a
+    /// disk of the type it is formatted as (see `formatted_type()`). A GCR disk gives the tags
+    /// of its sectors, an MFM disk none. Fails if a sector can't be read, as on a track of copy
+    /// protection: the sectors would lose it.
+    pub fn decode(&self) -> Result<FloppySectorData> {
+        let floppy_type = self.formatted_type();
+        let (data, tags) = match floppy_type {
+            FloppyType::Mac400K | FloppyType::Mac800K => {
+                macformat::MacFormatDecoder::decode(self, floppy_type)?
+            }
+            FloppyType::Mfm144M | FloppyType::Mfm720K => {
+                (mfmformat::decode(self, floppy_type)?, vec![])
+            }
+        };
+        Ok(FloppySectorData {
+            floppy_type,
+            data,
+            tags,
+            title: self.title.clone(),
+            write_protected: self.get_write_protect(),
+        })
     }
 
     /// Forces floppy to be write-protected
@@ -336,7 +399,7 @@ impl FloppyImage {
     }
 }
 
-impl Floppy for FloppyImage {
+impl Floppy for FloppyBitData {
     fn get_type(&self) -> FloppyType {
         self.floppy_type
     }
@@ -355,8 +418,6 @@ impl Floppy for FloppyImage {
 
     fn set_track_bit(&mut self, side: usize, track: usize, position: usize, value: bool) {
         self.push_track_bit(side, track, position, value);
-
-        self.dirty = true;
     }
 
     fn get_track_length(&self, side: usize, track: usize) -> TrackLength {
@@ -370,7 +431,7 @@ impl Floppy for FloppyImage {
         match self.floppy_type {
             FloppyType::Mac400K => 1,
             FloppyType::Mac800K => 2,
-            FloppyType::Mfm144M => 2,
+            FloppyType::Mfm144M | FloppyType::Mfm720K => 2,
         }
     }
 
@@ -384,10 +445,6 @@ impl Floppy for FloppyImage {
 
     fn get_write_protect(&self) -> bool {
         // TODO write-protected until write is implemented for flux
-        self.force_wp
-            || self
-                .flux_trackdata
-                .iter()
-                .any(|s| s.iter().any(|t| !t.is_empty()))
+        self.force_wp || self.has_flux_tracks()
     }
 }

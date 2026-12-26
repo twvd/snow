@@ -6,7 +6,7 @@ use crate::loaders::{
     A2Rv2, A2Rv3, Bitfile, Dart, Diskcopy42, FloppyImageLoader, Moof, PFI, PRI, RawImage, TwoImg,
     Woz,
 };
-use crate::{FloppyImage, FloppyType};
+use crate::{FloppyBitData, FloppyType};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ impl Autodetect {
             return Ok(ImageType::PRI);
         }
         // Apple DiskCopy 4.2
-        if data.len() > 0x53 && data[0x52..=0x53] == [0x01, 0x00] {
+        if Diskcopy42::detect(data) {
             return Ok(ImageType::DC42);
         }
         // Apple DART
@@ -146,7 +146,7 @@ impl Autodetect {
 }
 
 impl FloppyImageLoader for Autodetect {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         match Self::detect(data)? {
             ImageType::A2R2 => A2Rv2::load(data, filename),
             ImageType::A2R3 => A2Rv3::load(data, filename),

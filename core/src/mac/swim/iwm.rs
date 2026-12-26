@@ -404,9 +404,10 @@ impl SwimChip {
 mod tests {
     use super::*;
     use crate::bus::BusMember;
+    use crate::devices::floppy_manager::FloppyDisk;
     use crate::mac::swim::drive::DriveType;
     use crate::tickable::Tickable;
-    use snow_floppy::{FloppyImage, FloppyType};
+    use snow_floppy::{FloppyBitData, FloppyType};
 
     const CA0L: Address = 0 << 9;
     const CA0H: Address = 1 << 9;
@@ -420,9 +421,11 @@ mod tests {
     #[test]
     fn bit_rate_follows_the_pwm_speed() {
         let mut swim = Swim::new(false, 8_000_000).with_drives(&[DriveType::GCR400K]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac400K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac400K, ""),
+            None,
+            false,
+        ));
 
         // No drive command in between: these only change the PWM duty cycle
         let mut ticks_per_bit = |pwm| {
@@ -473,9 +476,11 @@ mod tests {
         const MODE: Address = 15 << 9;
 
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         // Mode $17, as Mac OS sets it: one-second timer disabled
         swim.read(Q6H);
         swim.write(MODE, 0x17);
@@ -491,7 +496,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         // The same strobe with the drive enabled ejects
         swim.read(ENABLE);
@@ -499,15 +504,17 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
     fn enable_held_by_timer() {
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
 
         // Mode 0, as after a reset: the drive stays enabled for 2^23 FCLK
         // periods after ENABLE goes off
@@ -521,7 +528,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(swim.drive(0).floppy_inserted);
+        assert!(swim.drive(0).has_disk());
 
         swim.read(ENABLE);
         swim.read(DISABLE);
@@ -529,7 +536,7 @@ mod tests {
         swim.tick(1, ()).unwrap();
         swim.read(LSTRBL);
         swim.tick(1, ()).unwrap();
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 
     #[test]
@@ -563,15 +570,17 @@ mod tests {
         // As the Mac OS driver ejects in IWM mode: drive enabled, LSTRB
         // raised and lowered again
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
-        swim.drive(0)
-            .disk_insert(FloppyImage::new(FloppyType::Mac800K, ""))
-            .unwrap();
+        swim.drive(0).disk_insert(FloppyDisk::bits(
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+            None,
+            false,
+        ));
         swim.read(ENABLE);
         swim.read(CA0H);
         swim.read(CA1H);
         swim.read(CA2H);
         swim.read(LSTRBH);
         swim.read(LSTRBL);
-        assert!(!swim.drive(0).floppy_inserted);
+        assert!(!swim.drive(0).has_disk());
     }
 }

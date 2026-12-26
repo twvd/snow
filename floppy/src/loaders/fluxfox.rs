@@ -2,13 +2,13 @@
 //! https://github.com/dbalsom/fluxfox
 
 use super::FloppyImageLoader;
-use crate::{FloppyImage, FloppyType, OriginalTrackType};
+use crate::{FloppyBitData, FloppyType, OriginalTrackType};
 
 use crate::flux::{FluxTicks, NS_PER_TICK};
 use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
 use fluxfox::DiskImage;
-use fluxfox::prelude::{TrackDataEncoding, TrackDataResolution};
+use fluxfox::prelude::{TrackDataEncoding, TrackDataResolution, TrackDensity};
 use fluxfox::types::DiskCh;
 
 /// Fluxfox loader
@@ -22,7 +22,7 @@ impl Fluxfox {
 }
 
 impl FloppyImageLoader for Fluxfox {
-    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyImage> {
+    fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
         let image = DiskImage::load(&mut cursor, None, None, None)?;
 
@@ -35,7 +35,10 @@ impl FloppyImageLoader for Fluxfox {
             .context("Image has no track 0?")?
             .info();
         let floppytype = match (t0info.encoding, image.heads()) {
-            (TrackDataEncoding::Mfm, _) => FloppyType::Mfm144M,
+            (TrackDataEncoding::Mfm, _) => match TrackDensity::from(t0info.data_rate) {
+                TrackDensity::Double => FloppyType::Mfm720K,
+                _ => FloppyType::Mfm144M,
+            },
             (TrackDataEncoding::Gcr, 1) => FloppyType::Mac400K,
             (TrackDataEncoding::Gcr, 2) => FloppyType::Mac800K,
             _ => bail!(
@@ -45,7 +48,7 @@ impl FloppyImageLoader for Fluxfox {
             ),
         };
 
-        let mut img = FloppyImage::new_empty(floppytype, filename.unwrap_or_default());
+        let mut img = FloppyBitData::new_empty(floppytype, filename.unwrap_or_default());
 
         // Fill tracks
         for tch in image.track_ch_iter() {

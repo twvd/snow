@@ -1,11 +1,12 @@
 //! The disk under the heads of a floppy drive
 
 use serde::{Deserialize, Serialize};
+use snow_floppy::bits525::CELLS;
 use snow_floppy::flux::FluxTicks;
-use snow_floppy::{Floppy, FloppyImage, FloppyType, TrackLength, TrackType};
+use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, TrackLength, TrackType};
 
 use super::WeakBitRng;
-use crate::mac::maclc::pds_iie::disk::{CELLS, DskImage};
+use crate::devices::floppy_manager::FloppyDisk;
 use crate::tickable::Ticks;
 
 /// The disk of a stream
@@ -14,14 +15,32 @@ use crate::tickable::Ticks;
 #[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 enum Disk {
-    /// The disk in a Mac drive. A drive with none has a blank disk here.
-    Mac(FloppyImage),
+    /// The disk in a Mac drive, if it has one
+    Mac(Option<FloppyDisk<FloppyBitData>>),
     /// The disk in a 5.25" drive of an Apple IIe Card, if it has one. It isn't in save
     /// states: the frontend inserts it again.
     Apple525 {
         #[serde(skip)]
-        image: Option<DskImage>,
+        disk: Option<FloppyDisk<Floppy525BitData>>,
     },
+}
+
+/// The track at the cells 90,000 and longer is MFM, shorter GCR. A turn of a GCR track is 49,760
+/// to 74,640 cells, of a 720K MFM track 100,000.
+const MFM_TRACK_CELLS: usize = 90_000;
+
+/// A write that goes on cell after cell
+struct WriteRun {
+    head: usize,
+    track: usize,
+    /// The cells of a turn in the mode it writes in
+    turn_cells: usize,
+    /// The cell it started at
+    start: usize,
+    /// The cell it wrote last
+    last: usize,
+    /// The cells it wrote
+    cells: usize,
 }
 
 /// The disk under the heads of a floppy drive, which the controller reads and writes bit by bit.
@@ -45,6 +64,15 @@ pub struct FloppyStream {
 
     /// Amount of ticks a physical bit is under the drive head
     pub(super) ticks_per_bit: Ticks,
+
+    /// On a drive that formats a double-density disk in either mode, GCR or MFM (the
+    /// SuperDrive), the cells of a turn of the track under the heads in its current mode. 0 on
+    /// another drive, or with another disk.
+    pub(super) turn_cells: usize,
+
+    /// The write going on: where it started and how many cells it wrote
+    #[serde(skip)]
+    write_run: Option<WriteRun>,
 
     /// The disk spins under the heads: the controller reads and writes it only then
     pub(super) spinning: bool,
@@ -70,19 +98,15 @@ pub struct FloppyStream {
 }
 
 impl FloppyStream {
-    /// The stream of a Mac drive, with a blank disk
+    /// The stream of a Mac drive, with no disk
     pub(super) fn new(double_sided: bool) -> Self {
-        Self::with_disk(
-            Disk::Mac(FloppyImage::new(FloppyType::Mac400K, "")),
-            4,
-            double_sided,
-        )
+        Self::with_disk(Disk::Mac(None), 4, double_sided)
     }
 
     /// The stream of a 5.25" drive, with no disk. It always says it spins: the Disk II
     /// controller of the Apple IIe Card runs the motor itself, and doesn't read `spinning`.
     pub(crate) fn new_525() -> Self {
-        let mut stream = Self::with_disk(Disk::Apple525 { image: None }, 0, false);
+        let mut stream = Self::with_disk(Disk::Apple525 { disk: None }, 0, false);
         stream.spinning = true;
         stream
     }
@@ -93,6 +117,8 @@ impl FloppyStream {
             track,
             track_position: 0,
             ticks_per_bit: Ticks::MAX,
+            turn_cells: 0,
+            write_run: None,
             spinning: false,
             not_ready: false,
             double_sided,
@@ -103,44 +129,74 @@ impl FloppyStream {
         }
     }
 
-    /// Gets the disk of a Mac drive
-    pub(super) fn floppy(&self) -> &FloppyImage {
+    /// Gets the disk of a Mac drive, if it has one
+    pub(super) fn disk(&self) -> Option<&FloppyDisk<FloppyBitData>> {
         match &self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(disk) => disk.as_ref(),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
         }
     }
 
-    /// Gets the disk of a Mac drive, to change it
-    pub(super) fn floppy_mut(&mut self) -> &mut FloppyImage {
+    /// Gets the disk of a Mac drive, if it has one, to change it
+    pub(super) fn disk_mut(&mut self) -> Option<&mut FloppyDisk<FloppyBitData>> {
         match &mut self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(disk) => disk.as_mut(),
+            Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
+        }
+    }
+
+    /// Gets the bits of the disk of a Mac drive, if it has one
+    pub(super) fn floppy(&self) -> Option<&FloppyBitData> {
+        self.disk().map(|disk| &disk.data)
+    }
+
+    /// Puts a disk in a Mac drive, or takes it out with `None`. Returns the disk it held.
+    pub(super) fn set_disk(
+        &mut self,
+        disk: Option<FloppyDisk<FloppyBitData>>,
+    ) -> Option<FloppyDisk<FloppyBitData>> {
+        match &mut self.disk {
+            Disk::Mac(held) => std::mem::replace(held, disk),
             Disk::Apple525 { .. } => unreachable!("Not the stream of a Mac drive"),
         }
     }
 
     /// Gets the disk of a 5.25" drive, if it has one
-    pub(crate) fn disk_525(&self) -> Option<&DskImage> {
+    pub(crate) fn disk_525(&self) -> Option<&FloppyDisk<Floppy525BitData>> {
         match &self.disk {
-            Disk::Apple525 { image } => image.as_ref(),
+            Disk::Apple525 { disk } => disk.as_ref(),
             Disk::Mac(_) => None,
         }
     }
 
-    /// Puts a disk in a 5.25" drive, or takes it out with `None`
-    pub(crate) fn set_disk_525(&mut self, disk: Option<DskImage>) {
-        self.disk = Disk::Apple525 { image: disk };
+    /// Gets the disk of a 5.25" drive, if it has one, to change it
+    pub(crate) fn disk_525_mut(&mut self) -> Option<&mut FloppyDisk<Floppy525BitData>> {
+        match &mut self.disk {
+            Disk::Apple525 { disk } => disk.as_mut(),
+            Disk::Mac(_) => None,
+        }
+    }
+
+    /// Puts a disk in a 5.25" drive, or takes it out with `None`. Returns the disk it held.
+    pub(crate) fn set_disk_525(
+        &mut self,
+        disk: Option<FloppyDisk<Floppy525BitData>>,
+    ) -> Option<FloppyDisk<Floppy525BitData>> {
+        match &mut self.disk {
+            Disk::Apple525 { disk: held } => std::mem::replace(held, disk),
+            Disk::Mac(_) => unreachable!("Not the stream of a 5.25\" drive"),
+        }
     }
 
     /// Gets the amount of cells in one turn of the track under the head of a 5.25" drive
     pub(crate) fn track_len_525(&self) -> usize {
         self.disk_525()
-            .map_or(CELLS, |disk| disk.track_len(self.track))
+            .map_or(CELLS, |disk| disk.data.track_len(self.track))
     }
 
     /// Gets the time a bit of a 5.25" disk is under the head, in units of 125 ns
     pub fn bit_timing_525(&self) -> Option<u8> {
-        self.disk_525().map(DskImage::bit_timing)
+        self.disk_525().map(|disk| disk.data.bit_timing())
     }
 
     /// Seeds the noise source, for runs that must repeat. `None` reverts to non-deterministic
@@ -158,10 +214,16 @@ impl FloppyStream {
     /// Gets the head that reads and writes, from the level of the SEL line
     #[inline]
     pub fn head(&self, sel: bool) -> usize {
-        if !self.double_sided || self.floppy().get_side_count() == 1 || !sel {
-            0
-        } else {
-            1
+        if !self.double_sided || !sel { 0 } else { 1 }
+    }
+
+    /// The disk has a side under the head `head`. A one-sided disk has nothing under the upper
+    /// head of a two-sided drive, as a real one-sided disk has no medium on that side: the head
+    /// reads noise, and records nothing.
+    fn has_side(&self, head: usize) -> bool {
+        match &self.disk {
+            Disk::Mac(Some(disk)) => head < disk.data.get_side_count(),
+            Disk::Mac(None) | Disk::Apple525 { .. } => false,
         }
     }
 
@@ -174,8 +236,10 @@ impl FloppyStream {
     #[inline]
     pub fn track_type(&self, head: usize) -> TrackType {
         match &self.disk {
-            Disk::Mac(floppy) => floppy.get_track_type(head, self.track),
-            Disk::Apple525 { .. } => TrackType::Bitstream,
+            Disk::Mac(Some(disk)) if self.has_side(head) => {
+                disk.data.get_track_type(head, self.track)
+            }
+            Disk::Mac(_) | Disk::Apple525 { .. } => TrackType::Bitstream,
         }
     }
 
@@ -188,12 +252,14 @@ impl FloppyStream {
     /// Gets the physical disk bit currently under a head
     pub(crate) fn head_bit(&self, head: usize) -> bool {
         let floppy = match &self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(Some(_)) if !self.has_side(head) => return self.weak_bit(),
+            Disk::Mac(Some(disk)) => &disk.data,
+            Disk::Mac(None) => return false,
             // No bit with no disk, or no track there
-            Disk::Apple525 { image } => {
-                return image
+            Disk::Apple525 { disk } => {
+                return disk
                     .as_ref()
-                    .is_some_and(|disk| disk.bit(self.track, self.track_position));
+                    .is_some_and(|disk| disk.data.bit(self.track, self.track_position));
             }
         };
         match floppy.get_track_type(head, self.track) {
@@ -213,7 +279,9 @@ impl FloppyStream {
     #[inline]
     pub fn next_bit(&mut self, head: usize) -> bool {
         let floppy = match &self.disk {
-            Disk::Mac(floppy) => floppy,
+            Disk::Mac(Some(disk)) => &disk.data,
+            // Nothing turns under the heads
+            Disk::Mac(None) => return false,
             // A 5.25" drive gives the bit the head leaves
             Disk::Apple525 { .. } => {
                 let bit = self.head_bit(head);
@@ -224,6 +292,13 @@ impl FloppyStream {
                 return bit;
             }
         };
+        // Nothing under this head: the disk turns, and the head reads noise
+        if !self.has_side(head) {
+            if let TrackLength::Bits(tracklen) = floppy.get_track_length(0, self.track) {
+                self.track_position = (self.track_position + 1) % tracklen;
+            }
+            return self.weak_bit();
+        }
         let TrackLength::Bits(tracklen) = floppy.get_track_length(head, self.track) else {
             unreachable!()
         };
@@ -236,12 +311,94 @@ impl FloppyStream {
         self.head_bit(head)
     }
 
-    /// Writes a bit to the current track position. A 5.25" drive doesn't write.
+    /// Writes a bit to the current track position. Nothing is recorded on a write-protected
+    /// disk, nor on a side the disk doesn't have. A 5.25" drive doesn't write.
     #[inline]
     pub fn write_bit(&mut self, head: usize, bit: bool) {
-        if let Disk::Mac(floppy) = &mut self.disk {
-            floppy.set_track_bit(head, self.track, self.track_position, bit);
+        if !self.has_side(head) {
+            return;
         }
+        if self.turn_cells != 0 {
+            self.reformat(head);
+        }
+        if let Disk::Mac(Some(disk)) = &mut self.disk
+            && !disk.write_protected
+        {
+            disk.data
+                .set_track_bit(head, self.track, self.track_position, bit);
+            disk.dirty = true;
+            disk.written = true;
+        }
+    }
+
+    /// Follows a write on a drive that formats in either mode. A write of a whole turn over a
+    /// track of the other mode reformats it: the track takes the length of a turn in this mode.
+    /// A write of a whole GCR turn over an MFM track cuts the track to that turn. A write in
+    /// MFM mode that comes back round to its start over a GCR track gets the missing cells
+    /// there, to go on to a whole MFM turn. A write-protected disk isn't changed.
+    fn reformat(&mut self, head: usize) {
+        let Disk::Mac(Some(disk)) = &mut self.disk else {
+            return;
+        };
+        if disk.write_protected {
+            return;
+        }
+        let floppy = &mut disk.data;
+        let TrackLength::Bits(len @ 1..) = floppy.get_track_length(head, self.track) else {
+            return;
+        };
+        let position = self.track_position;
+        let run = match &mut self.write_run {
+            Some(run)
+                if run.head == head
+                    && run.track == self.track
+                    && run.turn_cells == self.turn_cells
+                    && position == (run.last + 1) % len =>
+            {
+                run
+            }
+            run => run.insert(WriteRun {
+                head,
+                track: self.track,
+                turn_cells: self.turn_cells,
+                start: position,
+                last: position,
+                cells: 0,
+            }),
+        };
+        run.last = position;
+        run.cells += 1;
+
+        let mfm_mode = self.turn_cells >= MFM_TRACK_CELLS;
+        let mfm_track = len >= MFM_TRACK_CELLS;
+        let whole_turn = if mfm_mode { len } else { self.turn_cells };
+        if mfm_mode == mfm_track || run.cells <= whole_turn {
+            return;
+        }
+        // The write comes back to its first cell: everything after it is the turn just written
+        let start = run.start;
+        let old: Vec<bool> = (0..len)
+            .map(|i| floppy.get_track_bit(head, self.track, i))
+            .collect();
+        let cells: Vec<bool> = if mfm_mode {
+            let mut cells = old[..start].to_vec();
+            cells.resize(start + self.turn_cells - len, false);
+            cells.extend_from_slice(&old[start..]);
+            cells
+        } else {
+            (0..self.turn_cells)
+                .map(|i| old[(start + i) % len])
+                .collect()
+        };
+        floppy.set_actual_track_length(head, self.track, cells.len());
+        for (i, &cell) in cells.iter().enumerate() {
+            floppy.set_track_bit(head, self.track, i, cell);
+        }
+        if !mfm_mode {
+            self.track_position = 0;
+            run.start = 0;
+        }
+        run.last = self.track_position;
     }
 
     /// Gets the amount of ticks to the next flux transition, which is at least one tick away
@@ -278,7 +435,9 @@ impl FloppyStream {
 
     /// Advances to the next flux transition on the track (flux tracks)
     pub fn next_transition(&mut self, head: usize) {
-        let floppy = self.floppy();
+        let Some(floppy) = self.floppy() else {
+            return;
+        };
         let TrackLength::Transitions(tlen) = floppy.get_track_length(head, self.track) else {
             unreachable!()
         };

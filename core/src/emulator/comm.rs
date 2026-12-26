@@ -1,7 +1,7 @@
 //! Communication between emulator and frontend
 
 use serde::{Deserialize, Serialize};
-use snow_floppy::FloppyImage;
+use snow_floppy::FloppyType;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +10,7 @@ use crate::cpu_m68k::bus::InspectView;
 use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use crate::cpu_m68k::regs::{Register, RegisterFile};
 use crate::debuggable::DebuggableProperties;
+use crate::devices::floppy_manager::{FloppyAccessMode, KeptFloppy};
 use crate::devices::{Bus, DeviceConfig, EthernetLinkType, FunctionStatus, NatConfig};
 use crate::emulator::MouseMode;
 use crate::keymap::KeyEvent;
@@ -42,18 +43,40 @@ pub enum EmulatorCommand {
     /// hard disk that takes another image while the machine runs. The last argument asks for
     /// the image to be write-protected, for a floppy drive that can write.
     LoadMedia(String, String, PathBuf, bool),
+    /// Loads the image in a file in the floppy drive in a slot, with this access mode
+    LoadFloppy(String, String, PathBuf, FloppyAccessMode),
     /// Ejects the disk of the drive in a slot, or takes the image out of a hard disk that can't
     /// be removed while the machine runs
     EjectMedia(String, String),
-    /// Inserts a floppy image, passing the image as boxed object.
-    /// Parameters: bus id, slot id, image, write-protect
+    /// Puts a blank disk of this type in the floppy drive in a slot
+    InsertBlankFloppy(String, String, FloppyType),
+    /// Loads a floppy image built into the frontend, such as the BlueSCSI Toolbox disk, in
+    /// the floppy drive in a slot. The last argument asks for the disk to be write-protected.
     #[serde(skip)]
-    InsertFloppyImage(String, String, Box<FloppyImage>, bool),
-    /// Saves the disk of the floppy drive in a slot to this file
-    SaveFloppy(String, String, PathBuf),
+    LoadFloppyBytes(String, String, Vec<u8>, bool),
+    /// Saves the floppy disk with this number to this file, which becomes its file. The disk is
+    /// in a drive, or out of it: kept, or the last ejected disk of a drive.
+    SaveFloppy(u32, PathBuf),
+    /// Saves a copy of the floppy disk with this number to this file. Out of a drive, a disk
+    /// with no file becomes the disk of this file.
+    SaveFloppyCopy(u32, PathBuf),
+    /// Puts the disk last ejected from the floppy drive in a slot back in it
+    ReinsertFloppy(String, String),
+    /// Puts the kept disk with this number in the floppy drive in a slot, with this access mode
+    InsertKeptFloppy(String, String, u32, FloppyAccessMode),
+    /// Writes the kept disk with this number to its image file
+    WriteKeptFloppy(u32),
+    /// Writes the disk of the floppy drive in a slot to its image file
+    WriteFloppy(String, String),
+    /// Drops the kept disk with this number, and its writes
+    ForgetKeptFloppy(u32),
+    /// Drops every kept disk, and its writes
+    ForgetAllKeptFloppies,
     /// Toggle automatic writeback for a floppy drive.
     /// Parameters: bus id, slot id, enabled
     SetFloppyWriteback(String, String, bool),
+    /// Removes the write-protect of the disk in the floppy drive in a slot
+    RemoveFloppyWriteProtect(String, String),
     /// Makes the disk of the floppy drive in a slot turn faster or slower, by this many RPM
     SetFloppyRpmAdjustment(String, String, i32),
     /// Makes the hard disk in a slot carry on from a copy of its image, in this file
@@ -213,8 +236,11 @@ pub struct MemoryNotifierRange {
 pub enum EmulatorEvent {
     Status(Box<EmulatorStatus>),
     UserMessage(UserMessageType, String),
-    /// The guest or the user ejected the disk of the floppy drive in a slot: its image
-    FloppyEjected(String, String, Box<FloppyImage>),
+    /// The guest or the user ejected the disk of the floppy drive in a slot: its title. The
+    /// emulator keeps the disk, which the frontend can put back or save.
+    FloppyEjected(String, String, String),
+    /// The disks the floppy manager keeps for their writes, when the list changes
+    KeptFloppies(Vec<KeptFloppy>),
     /// The buses of the machine, their slots and the devices in them. Sent when the machine is
     /// made, and again when a device is added, removed or gets another Config. The statuses
     /// received before it are those of the list before it.

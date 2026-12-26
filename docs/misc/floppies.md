@@ -1,0 +1,271 @@
+# Floppy disks
+
+This document describes how a floppy disk gets from an image file on the host into an emulated
+drive, and how the guest's writes get back to the file. The drives are devices of the
+[device model](device-model.md) whose function is Floppy
+([Functions and their status](device-model.md#functions-and-their-status)). What the frontend's
+menu does with them is in [frontend.md](frontend.md).
+
+## Words
+
+- **Image** (image file): a file on the host that holds a floppy disk, such as a MOOF, WOZ,
+  DiskCopy 4.2 (.dc42), raw (.dsk, .img) or 2IMG (.2mg) file. "Image" always means the file.
+- **Load / save**: read an image file from the host, write one to the host. These words mean
+  nothing else.
+- **Floppy data**: the content of a floppy disk in memory, which the drive reads and the guest
+  changes. It is made from an image; the guest's writes change the data, not the file. It comes
+  in two forms: the bits of its tracks (`FloppyBitData`), or the data of its sectors
+  (`FloppySectorData`). A 5.25" disk has a form of its own (`Floppy525BitData`).
+- **Parse**: turn the bytes of an image into floppy data. A parser reads one image format.
+- **Track, bit cell, sector**: a disk turns under the drive's head, and each turn of a track is
+  a stream of bit cells, as the controller reads them. On a formatted track, the cells encode
+  sectors: the blocks of data the guest's operating system reads and writes, 512 bytes on a Mac
+  disk. GCR and MFM are the two ways the cells encode the sectors: GCR on 400K and 800K Mac
+  disks, MFM on 720K and 1.44MB PC disks, which a SuperDrive also reads.
+- **Encode**: turn sectors into the bit cells of tracks, as a drive would format and write them.
+- **Decode**: read the sectors back from the bit cells of tracks, as a drive reads them.
+- **Writeback**: the guest's writes go back to the image the disk came from, while the guest uses
+  the disk. It is off unless the user turns it on.
+
+## Disks and the floppy manager
+
+Core (`core/src/devices/floppy_manager.rs`) holds a disk as a **`FloppyDisk<D>`**: its floppy
+data `D`, in the form the drive works on, and what goes with it:
+
+- `id`: the number of the disk, by which the frontend names it. It is made with the disk, isn't
+  used twice while Snow runs, and stays with the disk in a drive or out of it;
+- `image`: the `ImageFile` the disk came from, or none for a disk that has no file;
+- `title`: the name of the disk, for the user;
+- `write_protected`: the drive records nothing on the disk;
+- `dirty`: the disk has writes that aren't saved to a file;
+- `writeback`: the writes go to the image file;
+- `written` and `last_write`: when the drive last wrote, for the rule below.
+
+A disk has one owner at a time. While it is in a drive, the drive owns it, in the form it works
+on, which its `FloppyInfo` names (`form`): a Mac drive holds a `FloppyDisk<FloppyBitData>`, the
+UniDisk 3.5 a `FloppyDisk<FloppySectorData>`, a 5.25" drive a `FloppyDisk<Floppy525BitData>`.
+When a disk moves, it is an
+**`AnyFloppyDisk`**, an enum with one case for each form, boxed: a drive checks the form when it
+takes the disk, and never again. A drive lends its disk to the manager as a **`FloppyDiskMut`**,
+the same cases with a borrow.
+
+The **`FloppyManager`** does the file work for the drives. The emulator holds one, and calls it
+for the requests of the frontend that concern a floppy drive. It:
+
+- **loads** an image file and puts the disk in the drive (`FloppyFunction::insert()`). For a
+  3.5" drive, it loads any image with `files::load()`. It then encodes sectors into tracks for a
+  drive of bits, or decodes tracks into sectors for a drive of sectors, which refuses a disk
+  with a sector that can't be read. For a 5.25" drive, it loads a 5.25" image with
+  `files::load_525()`. A `FloppyAccessMode` says how the disk goes in: write-protected,
+  without writeback, or with writeback. A refused load leaves the drive as it was;
+- **refuses an image file in two drives**. Each drive would load its own copy of the file: the
+  writes to one copy would be lost when the other is written back, and the other drive wouldn't
+  see them. Two disks are of one file when their image files have the same path, links
+  followed. The emulator lists the image files of the disks in the other drives for each load
+  and re-insert, and those of all the drives for each save;
+- **keeps one disk for each image file**. A save to the file of a disk in a drive is refused:
+  that disk would hold what the file no longer does, and its writes would overwrite the save. A
+  disk the manager holds of the file the save goes to is dropped, or, if it has writes, loses
+  its file and stays kept with them. A copy isn't saved to the disk's own file. A load drops a
+  disk the manager holds of the file with no writes: re-inserted, it would bring back an older
+  copy over the writes of the disk read from the file. Loading the file of the disk in the
+  drive writes that disk back first, if its writeback is on; the disk read from the file then
+  replaces it, and isn't kept. A disk that still has writes stays, and the load is refused;
+- **writes back** a disk, after each batch of instructions, and while the machine is paused, when
+  its writeback is on, it has writes, and one of these comes first: its drive's motor stops
+  (`FloppyFunction::take_activity()`), or a second passes after its last write, or after its
+  writeback is turned on (`FloppyDisk::writeback_due()`). A drive notes each write in the disk's
+  `written` flag, and reads no clock; the manager notes the time. A disk is written back at once
+  when it leaves its drive, by a menu eject or another, and at quit. After a failed save, the next
+  try is at the next write or stop;
+- **takes the ejected disks** of the drives (`FloppyFunction::take_ejected()`), and writes them
+  back if their writeback is on. It keeps the last disk ejected from each drive, moved and not
+  copied, with its image file and its writeback setting, and tells the frontend with the
+  `FloppyEjected` event. "Re-insert last ejected floppy" puts that disk back in its drive, and
+  "Save last ejected image..." saves it. The status of a drive (`FloppyStatus`) gives
+  the number of that disk, if the manager holds it;
+- **keeps the writes** of a disk that leaves its drive unsaved: with writeback off, or after a
+  failed writeback. A disk with writes that a later eject pushes out of its drive's last
+  ejected slot goes to the kept list. Loading the file of a disk with writes, kept or the last
+  ejected disk of a drive, inserts that disk instead of reading the file, without writeback:
+  the file isn't changed. The disk goes in writable only: a write-protected disk is never
+  written back, so its writes would be stuck.
+  The disks with writes, kept or the last ejected disk of a drive, are listed with their
+  numbers (`KeptFloppy`), by which the frontend asks to insert one, write it to its file, save
+  it to a new file, or forget it. The emulator sends the list (`KeptFloppies` event) when it
+  changes;
+- **writes the disk of a drive to its file** on request (`FloppyManager::write()`), whatever
+  its writeback setting, for "Write changes to the file";
+- **converts a disk** to the form of the drive it goes in (`AnyFloppyDisk::convert_for_drive()`):
+  bits are decoded into sectors, sectors encoded into bits. Its image file, title,
+  write-protect, writes and writeback setting go with it. A disk on which a sector can't be read
+  stays bits, and a disk of a size the drive doesn't take is refused;
+- **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
+  titled "Blank disk" and its number, from 1, so that two blank disks are told apart
+  (unformatted for a drive of bits, zeros for a drive of sectors); and the disk of an image
+  built into the frontend, such as the BlueSCSI Toolbox disk;
+- **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the extension
+  of the file picks its format, MOOF with none (`files::create()`, `files::SAVE_FORMATS`). The
+  new file becomes the disk's file: its later writes, and its writebacks, go there, and the file
+  it had stays as it was. Saved to its own file, the disk is written back to it, which keeps the
+  rest of the file, such as a DiskCopy 4.2 name. A write-protected disk is refused there. A disk
+  with no file, such as a blank disk, takes the name of the file as its title, which the file
+  holds too, so the file shows that name when it is loaded again;
+- **saves a copy of a disk** (`FloppyDiskMut::save_copy()`), for "Save a copy as...": the
+  disk keeps its file and its writes. The last ejected disk of a drive, and a kept disk, are
+  saved as a copy when they have a file, and become the disk of the new file when they have
+  none.
+
+The disks the manager holds outlive the machine. When an emulator quits, the frontend takes its
+manager (`Emulator::take_floppies()`), and gives it to the next emulator (`set_floppies()`): for
+another ROM, a workspace or a save state. `take_floppies()` first ejects the disks in the drives
+that have unsaved writes, so the manager holds them too. They are lost when Snow quits.
+
+## The floppy crate
+
+The `floppy` crate holds what isn't tied to a drive:
+
+- **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
+  flux transitions of a track read from a flux image. It also holds the disk's type
+  (`FloppyType`: 400K, 800K, 720K, 1.44MB), its title, its metadata and a write-protect flag.
+  `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
+  (`formatted_type()`, from track 0). A two-sided double-density disk, 800K or 720K, is
+  formatted as GCR on one side (400K) or both (800K), as the format byte of its sectors says,
+  or as 720K MFM, whatever type it came as: a SuperDrive formats it in either mode, and the
+  guest can reformat a disk of one type into another. A 400K disk has one side: the upper head
+  of a two-sided drive finds nothing there, as on a real one-sided disk, and reads noise.
+  `decode()` checks each sector as a drive does, and fails if one can't be read, as on a track
+  of copy protection. The decoders are in `macformat.rs` (GCR) and `mfmformat.rs` (MFM).
+- **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
+  order, with the tags of a GCR disk, its type, its title, and whether its image says it is
+  write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
+  isn't there. `encode()` turns it into a `FloppyBitData`: GCR for 400K and 800K disks, MFM
+  (through the optional fluxfox library) for 720K and 1.44MB disks. A 720K disk can't be saved
+  as MOOF, whose reference has no 720K disk type.
+- **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
+  the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
+  parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,
+  `TwoImgData::to_sectors()`), then encode it. DART images are encoded as they are parsed.
+  `Autodetect` finds the format of an image from its bytes and calls its parser.
+- **Writers**: a `FloppyImageSaver` writes a `FloppyBitData` into an image; only MOOF has one.
+  The sector formats are written from a `FloppySectorData`: `RawImage::write()` writes the data
+  alone, `TwoImg::write()` keeps the header and the comment of the file the sectors came from,
+  and `Diskcopy42::write()` keeps the disk name of the file and the bytes after its tags, and
+  sets its type bytes from the disk's type (`Dc42Header`). A DiskCopy 4.2 name is in the Mac's
+  character set, MacRoman: the title is read from it, and a new file takes the title in
+  MacRoman, with "?" for a character MacRoman lacks. A raw or 2IMG image has no tags: they are
+  lost.
+- **Image files** (`files.rs`): `files::load()` reads an image file and gives two things: the
+  floppy data, as a `FloppyData` (`Bits` or `Sectors`, the form the image stores), and an
+  `ImageFile`, the object that stands for the file from then on. `ImageFile` is a trait with one
+  type for each format: `MoofFile`, `Dc42File`, `RawFile`, `TwoImgFile`, and `ReadOnlyFile` for
+  the formats Snow only reads. The object knows the file's path and format, says whether Snow
+  can save to it (`can_save()`), and saves floppy data to it (`save()`). A save writes a
+  temporary file next to the image, then renames it over the image, so a crash in the middle
+  leaves the old image whole. An image reached through a symbolic link is saved in the file the
+  link points to, and the link stays; the image keeps its permissions. A `MoofFile` saves bits,
+  encoding sectors, and only when no track holds flux transitions. A `Dc42File`, `RawFile` or
+  `TwoImgFile` saves sectors, decoding bits; it keeps what it read of its file's header to write
+  it again.
+
+| Format | Parsed from | Saved |
+| --- | --- | --- |
+| MOOF | Bit cells, or flux | Yes |
+| WOZ, A2R, PFI, PRI, Bitfile, fluxfox formats | Bit cells, or flux | No |
+| DiskCopy 4.2, raw, 2IMG (ProDOS order) | A `FloppySectorData` | Yes, from sectors |
+| DART | Sectors, encoded into tracks | No |
+
+## The drives
+
+### The Mac's drives
+
+The 400K, 800K and SuperDrive drives sit on the connectors of the IWM or SWIM, the Mac's floppy
+controller. The controller reads and writes the bit cells of the disk, one at a time, as the
+disk turns. A call through a trait for each bit would be too slow, so the drive hands the
+controller a struct, `FloppyStream` (`core/src/mac/swim/stream.rs`), which holds the drive's
+disk. The disk is a `FloppyDisk<FloppyBitData>`, in line in the stream: reading a bit follows no
+pointer. An empty drive holds no disk.
+
+A Mac drive knows nothing of files:
+
+- **Insert**: the drive takes a disk of bits. A disk already in the drive is ejected first.
+- **Write-protect**: a disk is write-protected when the user mounts it so, when its image says
+  so (a WOZ or MOOF header, a locked 2IMG), or when it has flux tracks, which can't be written.
+  This is worked out when the disk is made. The user can remove it later, as one slides the
+  tab of a real disk (`FloppyDiskMut::remove_write_protect()`), but not from a disk with flux
+  tracks. The drive records nothing the guest writes to a write-protected disk. Each write it
+  records sets the disk's `dirty`.
+- **Writeback**: only when the disk's `ImageFile` can save and the disk isn't write-protected,
+  and only when the user turns it on.
+  The drive tells the manager when its motor stops.
+- **Eject**: the drive keeps the ejected disk until the manager takes it.
+- **Reformat**: each track of a disk has a fixed length, which fits one mode, GCR or MFM. The
+  SuperDrive formats a double-density disk in either mode: in MFM mode it spins such a disk at
+  600 rpm, twice as fast as a 1.44MB disk, so that a cell is 1 us in both. When it writes a
+  whole turn over a track of the other mode, the track takes the length of a turn in the new
+  mode. A track of 90,000 cells or more is MFM. Only the SuperDrive does this, and only on a
+  disk that isn't write-protected.
+
+### The drives of the Apple IIe Card
+
+The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:PDS_LC.0`):
+
+- **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It takes a 400K or 800K
+  disk of sectors from the manager, from the same images as a Mac drive. It reads the tags of a
+  sector as zeros, and drops the tags the guest writes. Each write sets the disk's `dirty` and
+  `written`. It has no motor to stop: a writeback is due a second after the last write, or when the
+  disk leaves the drive. The guest ejects the disk with the CONTROL command; the manager then keeps
+  it as any ejected disk.
+- **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
+  quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
+  `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. It
+  takes a disk from a .dsk, .do, .po, 2IMG or WOZ image. It never writes: its disks are
+  write-protected.
+
+The 5.25" disk isn't in save states: the user inserts it again after loading a state.
+
+## The frontend
+
+The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,
+save it, turn its writeback on or off, or remove its write-protect (`RemoveFloppyWriteProtect`,
+offered when `FloppyStatus::write_protect_removable` says so). It never holds a disk. Before it
+loads an image that isn't write-protected into a drive that writes, it decides on writeback for an
+image of a format Snow writes back (MOOF, DiskCopy 4.2, raw, 2IMG), as the user chose in Floppy >
+Writeback (ask, always, never), and asks for it with the load (`LoadFloppy`). A saved image joins
+the recent images. The status of a drive gives the image file of its disk (`FloppyStatus::image`),
+which "Save a copy as..." needs. "Load recent image" lists the kept disks first, in the menu of a
+drive that writes, each with a submenu to insert it, write its changes to its file (or to a new
+file, for a disk with no file), save a copy, or forget it; "Forget all writes" ends the list. A
+pencil marks a disk with writes that aren't saved: after the title of the disk of a drive, and
+after each recent image whose disk has some, in a drive or kept. The icon before a drive with
+such a disk is the floppy with a pencil (save_as), unless writeback is on. The file dialog has a
+"Writeback" checkbox beside "Mount write-protected": with it, the image is loaded with
+writeback, which isn't asked. Loading an image of which a disk is kept asks whether to insert
+that disk, or forget it and load the image as it is, and for writeback if it is to be asked. A
+kept disk goes in with writeback as any load decides it (`InsertKeptFloppy`). For an image it
+can't write back, it can offer to save a MOOF copy next to the image and load that instead
+(Floppy > Convert to MOOF).
+
+Once the image file is picked, one function decides what it can of the load
+(`floppy_load_options()`, which holds the rules of write protection and writeback) into a
+`LoadFloppyParams`. The frontend asks what is left in one question, then sends the load. The
+caller says how writeback is asked for (`WritebackRequest`): an image given on the command line
+is loaded without questions, with writeback only if the setting is always.
+
+## Save states
+
+A Mac drive and a UniDisk 3.5 are in a save state with their disks: the floppy data, the
+title, whether the disk is write-protected and has unsaved writes, and its image file. The
+image file is in the state as what `ImageFile::state()` gives: the type of the object and its
+fields, such as the path and the kept header of a DiskCopy 4.2 or 2IMG file, never the
+content of the file. `ImageFileState::into_file()` makes the object again on a restore.
+A path that isn't valid UTF-8 can't be stored: the disk is then restored with no image file.
+
+Writeback is off after a restore: the file may have changed since the state was saved, and
+the user turns writeback on again to write the disk over it. A save or a writeback writes the
+whole disk, from its floppy data, so nothing of the file is read again.
+
+The floppy manager numbers the next blank disk past the blank disks of the restored drives.
+The disks it keeps, and the disk last ejected from each drive, aren't in save states: those of the
+machine before the restore stay. When a restored disk has the image file of one of them, the
+restored disk has the file: the other is dropped, or loses its file if it has unsaved writes.
