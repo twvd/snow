@@ -173,6 +173,8 @@ struct Shadow {
     do_start: u32,
     do_end: u32,
     do_count: u32,
+    #[serde(default)]
+    do_left: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,6 +211,9 @@ pub struct Dsp3210 {
     do_start: u32,
     do_end: u32,
     do_count: u32,
+    /// Instructions left in the current pass of the do loop
+    #[serde(default)]
+    do_left: u32,
 
     level: Level,
     error_nonmaskable: bool,
@@ -517,6 +522,7 @@ impl Dsp3210 {
             do_start: 0,
             do_end: 0,
             do_count: 0,
+            do_left: 0,
             level: Level::Base,
             error_nonmaskable: false,
             pending: 0,
@@ -713,6 +719,7 @@ impl Dsp3210 {
             do_start: self.do_start,
             do_end: self.do_end,
             do_count: self.do_count,
+            do_left: self.do_left,
         };
         self.do_active = false;
         // The instruction at the resume address goes in irsh as it was prefetched, under the
@@ -744,6 +751,7 @@ impl Dsp3210 {
             self.do_start = sh.do_start;
             self.do_end = sh.do_end;
             self.do_count = sh.do_count;
+            self.do_left = sh.do_left;
             self.level = Level::Base;
         }
         // No latent instruction: the one prefetched before the interrupt runs from irsh, and
@@ -1450,8 +1458,23 @@ impl Dsp3210 {
 
     /// Reads an X or Y operand. The memory bits aren't interpreted here; an accumulator gives
     /// its value. None on a fault, its exception taken.
-    fn da_read(&mut self, h: &mut dyn DspHost, f: u32, size: u32) -> Option<DaOperand> {
-        let (p, i) = (((f >> 3) & 15) as usize, f & 7);
+    /// `x_preg` is the X operand's pointer register when this is the Y operand
+    /// of an instruction whose X is in memory: Y with p = 15 reads through it, as X's
+    /// post-modify left it, and post-modifies it with its own I bits. That mirrors Z with
+    /// p = 15; Apple's sin/cos and energy loops read their tables as X and Y this way.
+    fn da_read(
+        &mut self,
+        h: &mut dyn DspHost,
+        f: u32,
+        size: u32,
+        x_preg: Option<usize>,
+    ) -> Option<DaOperand> {
+        let (mut p, i) = (((f >> 3) & 15) as usize, f & 7);
+        if p == 15
+            && let Some(xp) = x_preg
+        {
+            p = xp;
+        }
         // Register direct, or reserved
         if p == 0 || p == 15 {
             let acc = (i & 3) as usize;
@@ -1562,7 +1585,7 @@ impl Dsp3210 {
             G_INT16 => 2,
             _ => 4,
         };
-        let Some(y) = self.da_read(h, yf, ysz) else {
+        let Some(y) = self.da_read(h, yf, ysz, None) else {
             return Step::Ok;
         };
         let mut zw = Self::da_z_writes(z, &y);
@@ -1725,10 +1748,11 @@ impl Dsp3210 {
             return self.exec_da_special(h, w);
         }
         // X, then Y [IM §8.2.6, Figure 8-12]
-        let Some(x) = self.da_read(h, xf, 4) else {
+        let Some(x) = self.da_read(h, xf, 4, None) else {
             return Step::Ok;
         };
-        let Some(y) = self.da_read(h, yf, 4) else {
+        let x_preg = x.is_mem.then_some(x.preg);
+        let Some(y) = self.da_read(h, yf, 4, x_preg) else {
             return Step::Ok;
         };
         let zw = Self::da_z_writes(zf, &y);
@@ -1853,6 +1877,8 @@ impl Dsp3210 {
                     self.do_start = self.pc;
                     self.do_end = self.pc.wrapping_add(4 * k);
                     self.do_count = count;
+                    // The body is k + 1 instructions; the back edge below counts this do too
+                    self.do_left = k + 2;
                 }
             }
             // 4b: rD = rS <<| N, N << 16 | rS, always long, flags nz [SHIFT-OR]
@@ -1952,14 +1978,20 @@ impl Dsp3210 {
             self.exec_insn(h, w)
         };
 
-        // The back edge of a do loop, after the last instruction of its body [DO page]
-        if self.do_active && addr == self.do_end {
-            self.do_count -= 1;
-            if self.do_count == 0 {
-                self.do_active = false;
-            } else {
-                self.pc = self.do_start;
-                self.npc = self.do_start.wrapping_add(4);
+        // The back edge of a do loop, after as many instructions as its body has [DO page].
+        // The loop counts instructions, not addresses: Apple's HDLC transmitter branches from
+        // the body to nops past its end, which make up the pass.
+        if self.do_active {
+            self.do_left -= 1;
+            if self.do_left == 0 {
+                self.do_count -= 1;
+                if self.do_count == 0 {
+                    self.do_active = false;
+                } else {
+                    self.do_left = self.do_end.wrapping_sub(self.do_start) / 4 + 1;
+                    self.pc = self.do_start;
+                    self.npc = self.do_start.wrapping_add(4);
+                }
             }
         }
         st
@@ -2068,6 +2100,55 @@ mod tests {
         assert_eq!(d.r[3], 0x1244);
         assert_eq!(d.r[4], 5);
         assert_eq!(d.r[2], 0xFFFF_FFFE);
+    }
+
+    /// A do loop counts instructions: a branch from its body to past its end finishes the
+    /// pass there, as Apple's HDLC transmitter does
+    #[test]
+    fn do_loop_counts_instructions() {
+        let addi = |rd: u32, rs: u32, n: u16| (0x25 << 26) | (rd << 21) | (rs << 16) | u32::from(n);
+        // 3b: do K, N: the next K + 1 instructions, N + 1 times
+        let do_ = |k: u32, n: u32| (0x23 << 26) | (k << 11) | n;
+        // goto pc + 8 + N
+        let goto = |n: u16| 0x802F_0000 | u32::from(n);
+        let nop = 0x8000_0000;
+        let (mut d, mut h) = dsp(&[
+            do_(3, 2),
+            addi(4, 4, 1),
+            // To 0x14, past the body's last instruction
+            goto(4),
+            nop,
+            addi(5, 5, 1),
+            // The fourth instruction of each pass
+            nop,
+            addi(6, 6, 1),
+            nop,
+        ]);
+        for _ in 0..1 + 3 * 4 {
+            d.step(&mut h);
+        }
+        assert!(!d.do_active);
+        assert_eq!((d.r[4], d.r[5], d.r[6]), (3, 0, 0));
+        d.step(&mut h);
+        assert_eq!(d.r[6], 1);
+    }
+
+    /// Y with p = 15 reads through X's pointer register, after X's post-increment, and
+    /// post-increments it again
+    #[test]
+    fn da_y_p15_follows_x() {
+        // a1 = 0 + *r1++ * *(r1)++, no store: format 3, M = 4, N = 1
+        let w = (3 << 29) | (4 << 26) | (1 << 21) | (0x0F << 14) | (0x7F << 7) | 0x07;
+        let nop = 0x8000_0000;
+        let (mut d, mut h) = dsp(&[w, nop, nop, nop, nop]);
+        h.0[0x1000..0x1004].copy_from_slice(&f64_to_dsp32(2.0).to_be_bytes());
+        h.0[0x1004..0x1008].copy_from_slice(&f64_to_dsp32(3.0).to_be_bytes());
+        d.r[1] = 0x1000;
+        for _ in 0..5 {
+            d.step(&mut h);
+        }
+        assert_eq!(d.r[1], 0x1008);
+        assert_eq!(d.a[1], 6.0);
     }
 
     #[test]
