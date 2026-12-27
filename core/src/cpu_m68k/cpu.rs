@@ -988,6 +988,12 @@ where
     /// LocalTalk bridge want a poll. Returns how many instructions ran, and
     /// whether a reset was asked for.
     pub fn run_steps(&mut self, steps: u32) -> Result<(u32, bool)> {
+        let r = self.run_steps_inner(steps);
+        self.bus.quiesce();
+        r
+    }
+
+    fn run_steps_inner(&mut self, steps: u32) -> Result<(u32, bool)> {
         for done in 1..=steps {
             self.step()?;
             let reset = self.bus.take_reset_request();

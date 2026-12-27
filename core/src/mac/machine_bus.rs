@@ -86,6 +86,12 @@ macro_rules! machine_bus {
                 }
             }
 
+            fn quiesce(&mut self) {
+                match self {
+                    $(Self::$variant(bus) => bus.quiesce(),)+
+                }
+            }
+
             #[inline(always)]
             fn cpu_tick(&mut self, ticks: Ticks) -> Result<()> {
                 match self {

@@ -45,6 +45,10 @@ pub trait Bus<TA: PrimInt + WrappingAdd, TD: PrimInt>: Tickable {
     fn localtalk_poll_needed(&self) -> bool {
         false
     }
+
+    /// Brings work that runs beside the CPU, on other threads, to an end, at the end of a run
+    /// of instructions: the machine is then whole for whoever looks at it or saves it
+    fn quiesce(&mut self) {}
 }
 
 /// Inspectable provides an interface to debugging/memory views.

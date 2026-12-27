@@ -44,7 +44,7 @@ use crate::mac::maclc::via::Via;
 use crate::mac::nubus::Nubus;
 use crate::mac::quadra::civic::Civic;
 use crate::mac::quadra::dsp_port::{self, DspPort};
-use crate::mac::quadra::dsp3210::{CHIP_BASE, DspHost, Step, VEC_EXT1};
+use crate::mac::quadra::dsp_port::{HostIo, Join, RamPtr};
 use crate::mac::quadra::newage::{FloppyDma, NewAge};
 use crate::mac::quadra::psc::{OUT_RATE, Psc, SLOT_VIDEO};
 use crate::mac::quadra::sound_in::IN_RATE;
@@ -421,6 +421,7 @@ impl Quadra840AvBus {
     /// Plugs a GeoPort Telecom Adapter into the modem port, or unplugs it: see `mac::geoport`
     pub fn set_geoport(&mut self, on: bool) {
         self.scc.set_geoport(on);
+        self.dsp_join();
         self.dsp.set_pins(if on { GEOPORT_BIO } else { 0 });
     }
 
@@ -607,65 +608,107 @@ impl Quadra840AvBus {
         self.psc.write((addr & Self::IO_MASK) - io::PSC, len, val);
         self.scsi_dma();
         self.scc_dma();
-        self.dsp.set_held(self.psc.dsp_held());
+        self.dsp_set_held(self.psc.dsp_held());
         Some(())
     }
 
-    /// Runs the DSP for the time it is owed
-    fn dsp_run(&mut self) {
+    /// Runs the DSP for the time it is owed: a slice of it, on the DSP's thread while the
+    /// machine runs on, once the last one is over. With `frame`, a sound frame ends: the slice
+    /// ends with an IR1 pulse, or an overrun if the last one isn't taken yet.
+    fn dsp_run(&mut self, frame: bool) {
         if !self.dsp.running || self.dsp.dead {
             self.dsp.owed = 0;
             return;
         }
-        let Some(mut core) = self.dsp.core.take() else {
+        self.dsp_join();
+        if self.dsp.dead {
             return;
-        };
-        let mut steps = self.dsp.owed / BUS_FREQUENCY;
-        self.dsp.owed %= BUS_FREQUENCY;
-        while steps > 0 {
-            steps -= 1;
-            let st = core.step(self);
-            if self.dsp.timer_on() {
-                self.dsp.timer_tick(&mut core);
-            } else if st == Step::Waiti {
-                // Asleep: nothing is owed
-                self.dsp.owed = 0;
-                break;
-            }
-            if st == Step::Waiti && core.asleep_steady() {
-                // Asleep with the timer running: nothing happens but its count, up to the
-                // slot it interrupts in, which runs one at a time again
-                let left = self.dsp.timer_slots_left(&core).unwrap_or(steps + 1);
-                let skip = steps.min(left - 1);
-                self.dsp.timer_skip(skip);
-                steps -= skip;
-            }
-            if matches!(st, Step::Breakpoint | Step::DoubleError) {
-                log::warn!("DSP3210 stopped ({:?}) at {:08X}", st, core.cur_insn());
-                self.dsp.dead = true;
-                break;
-            }
         }
-        // For the debugger's view of the RAM, which the DSP may have written
+        let steps = self.dsp.owed / BUS_FREQUENCY;
+        self.dsp.owed %= BUS_FREQUENCY;
+        let ram = RamPtr::new(&mut self.ram);
+        if self.dsp.threaded() {
+            self.dsp.dispatch(ram, steps, frame);
+        } else {
+            let shared = self.dsp.shared();
+            let mut side = shared.lock().unwrap();
+            dsp_port::run_slice(
+                &mut side,
+                ram,
+                &mut |req| self.dsp_host_io(req),
+                steps,
+                frame,
+            );
+            drop(side);
+            let out = self.dsp.take_out();
+            self.dsp_apply(&out);
+        }
+        // For the debugger's view of the RAM, which the DSP may write
         self.dma_writes = self.dma_writes.wrapping_add(1);
-        self.dsp.core = Some(core);
     }
 
-    /// A sound frame: IR1 to the DSP, after its time up to the frame. A pulse it hasn't taken
-    /// yet is an overrun.
-    fn dsp_frame(&mut self) {
-        self.dsp_run();
-        if !self.dsp.running || self.dsp.dead {
+    /// Waits for the DSP's slice that runs, answering its accesses to the I/O, and passes on
+    /// what it left
+    fn dsp_join(&mut self) {
+        if !self.dsp.busy() {
             return;
         }
-        let Some(core) = &mut self.dsp.core else {
-            return;
-        };
-        if core.is_pending(VEC_EXT1) {
+        loop {
+            match self.dsp.join() {
+                Join::Done(out) => {
+                    self.dsp_apply(&out);
+                    return;
+                }
+                Join::Io(req) => {
+                    let val = self.dsp_host_io(req);
+                    self.dsp.io_reply(val);
+                }
+            }
+        }
+    }
+
+    /// The doorbells and frame overruns of the DSP's slices
+    fn dsp_apply(&mut self, out: &dsp_port::SliceOut) {
+        for _ in 0..out.doorbells {
+            self.psc.dsp_doorbell();
+        }
+        for _ in 0..out.overruns {
             self.psc.dsp_frame_overrun();
-        } else {
-            // A short low pulse: the kernel times a frame by waiting for two pulses in a row
-            core.ext_pulse(VEC_EXT1, 4);
+        }
+    }
+
+    /// RESTN of the DSP, from the PSC
+    fn dsp_set_held(&mut self, held: bool) {
+        self.dsp_join();
+        self.dsp.set_held(held);
+    }
+
+    /// An access of the DSP to the host's I/O, which it sees from $F0000000. None: a bus
+    /// error.
+    fn dsp_host_io(&mut self, req: HostIo) -> Option<u32> {
+        let (addr, size) = match req {
+            HostIo::Read { addr, size } | HostIo::Write { addr, size, .. } => (addr, size),
+        };
+        let off = addr.wrapping_sub(dsp_port::IO_ALIAS);
+        if off >= dsp_port::IO_SIZE {
+            log::debug!("DSP3210: bus error at {:08X}", addr);
+            return None;
+        }
+        match req {
+            HostIo::Read { .. } => {
+                let mut val = 0;
+                for i in 0..size {
+                    val = (val << 8) | u32::from(self.io_read_byte(dsp_port::IO_HOST + off + i)?);
+                }
+                Some(val)
+            }
+            HostIo::Write { val, .. } => (0..size)
+                .all(|i| {
+                    let byte = (val >> (8 * (size - 1 - i))) as u8;
+                    self.io_write_byte(dsp_port::IO_HOST + off + i, byte)
+                        .is_some()
+                })
+                .then_some(0),
         }
     }
 
@@ -964,7 +1007,7 @@ impl Bus<Address, Byte> for Quadra840AvBus {
         self.floppy.reset();
         #[cfg(feature = "ethernet")]
         self.ethernet.reset();
-        self.dsp.set_held(true);
+        self.dsp_set_held(true);
         self.ymca_regs.fill(0);
 
         self.mouse_ready = false;
@@ -978,6 +1021,10 @@ impl Bus<Address, Byte> for Quadra840AvBus {
 
     fn take_reset_request(&mut self) -> bool {
         self.cuda.take_reset_request()
+    }
+
+    fn quiesce(&mut self) {
+        self.dsp_join();
     }
 }
 
@@ -1100,10 +1147,8 @@ impl Tickable for Quadra840AvBus {
         // The DSP, in slices of 100 µs
         if self.dsp.running {
             self.dsp.owed += native_ticks * dsp_port::STEPS_PER_SECOND;
-            if frame {
-                self.dsp_frame();
-            } else if self.dsp.owed >= BUS_FREQUENCY * dsp_port::STEPS_PER_SECOND / 10_000 {
-                self.dsp_run();
+            if frame || self.dsp.owed >= BUS_FREQUENCY * dsp_port::STEPS_PER_SECOND / 10_000 {
+                self.dsp_run(frame);
             }
         }
 
@@ -1185,47 +1230,6 @@ impl InspectableBus<Address, Byte> for Quadra840AvBus {
 }
 
 /// The DSP's view of the machine: the RAM from 0, its on-chip MMIO words, and the I/O
-impl DspHost for Quadra840AvBus {
-    fn mem(&mut self) -> &mut [u8] {
-        &mut self.ram
-    }
-
-    fn io_read(&mut self, addr: u32, size: u32) -> Option<u32> {
-        if addr.wrapping_sub(CHIP_BASE) < 0x1_0000 {
-            return Some(self.dsp.mmio_read(addr, size));
-        }
-        let off = addr.wrapping_sub(dsp_port::IO_ALIAS);
-        if off >= dsp_port::IO_SIZE {
-            log::debug!("DSP3210: bus error reading {:08X}", addr);
-            return None;
-        }
-        let mut val = 0;
-        for i in 0..size {
-            val = (val << 8) | u32::from(self.io_read_byte(dsp_port::IO_HOST + off + i)?);
-        }
-        Some(val)
-    }
-
-    fn io_write(&mut self, addr: u32, val: u32, size: u32) -> bool {
-        if addr.wrapping_sub(CHIP_BASE) < 0x1_0000 {
-            if self.dsp.mmio_write(addr, val, size) {
-                self.psc.dsp_doorbell();
-            }
-            return true;
-        }
-        let off = addr.wrapping_sub(dsp_port::IO_ALIAS);
-        if off >= dsp_port::IO_SIZE {
-            log::debug!("DSP3210: bus error writing {:08X}", addr);
-            return false;
-        }
-        (0..size).all(|i| {
-            let byte = (val >> (8 * (size - 1 - i))) as u8;
-            self.io_write_byte(dsp_port::IO_HOST + off + i, byte)
-                .is_some()
-        })
-    }
-}
-
 impl Debuggable for Quadra840AvBus {
     fn get_debug_properties(&self) -> crate::debuggable::DebuggableProperties {
         use crate::dbgprop_nest;

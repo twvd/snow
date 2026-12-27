@@ -742,7 +742,7 @@ mod tests {
         a.dtmf.since_digit = 4 * LINE_RATE;
         // Datagrams take a moment, even on this computer
         let pause = |i: u32| {
-            if i as usize % DATAGRAM_SAMPLES == 0 {
+            if (i as usize).is_multiple_of(DATAGRAM_SAMPLES) {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         };
