@@ -351,12 +351,13 @@ impl<'a> Disassembler<'a> {
         self.out.str = match instr.mnemonic {
             InstructionMnemonic::ILLEGAL
             | InstructionMnemonic::NOP
-            | InstructionMnemonic::STOP
             | InstructionMnemonic::RESET
             | InstructionMnemonic::RTE
             | InstructionMnemonic::RTR
             | InstructionMnemonic::RTS
             | InstructionMnemonic::TRAPV => mnemonic,
+
+            InstructionMnemonic::STOP => format!("STOP #${:04X}", self.get16()?),
 
             InstructionMnemonic::Bcc | InstructionMnemonic::BSR => {
                 let displacement = if instr.get_bxx_displacement() == 0 {
