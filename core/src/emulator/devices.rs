@@ -348,6 +348,18 @@ impl Emulator {
         }
     }
 
+    pub(super) fn set_scsi_name(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        name: Option<String>,
+    ) -> Result<()> {
+        match self.device_function(bus, slot)? {
+            FunctionMut::HardDisk(disk) => disk.set_scsi_name(name),
+            _ => bail!("This device isn't a hard disk"),
+        }
+    }
+
     /// The floppy drive in a slot
     pub(super) fn floppy_in(&mut self, bus: &str, slot: &str) -> Result<&mut dyn FloppyFunction> {
         match self.device_function(bus, slot)? {
@@ -1301,6 +1313,7 @@ mod tests {
             Some(DeviceModel::ScsiHardDisk),
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(dir.0.join("no such image")),
+                ..Default::default()
             }),
         );
         let no_folder = cdrom("3", Some(&dir.0.join("no such folder")));
@@ -1667,7 +1680,10 @@ mod tests {
         let disk = scsi(
             "0",
             Some(DeviceModel::ScsiHardDisk),
-            FunctionConfig::HardDisk(HardDiskConfig { media: Some(image) }),
+            FunctionConfig::HardDisk(HardDiskConfig {
+                media: Some(image),
+                ..Default::default()
+            }),
         );
         let configs = vec![disk, cdrom("3", Some(&dir.0)), cdrom("5", None)];
         for config in &configs {
@@ -1713,6 +1729,7 @@ mod tests {
             Some(DeviceModel::ScsiHardDisk),
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(image.clone()),
+                ..Default::default()
             }),
         );
         emu.add_device(&disk).unwrap();
@@ -2127,6 +2144,7 @@ mod tests {
             Some(DeviceModel::ScsiHardDisk),
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some("no such file".into()),
+                ..Default::default()
             }),
         );
         assert!(emu.add_device(&disk).is_err());
@@ -2186,6 +2204,7 @@ mod tests {
             rom: None,
             function: FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(media.to_path_buf()),
+                ..Default::default()
             }),
         }
     }

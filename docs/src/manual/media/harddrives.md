@@ -23,6 +23,10 @@ To initialize and use a new disk in the emulated system, use the MacOS
 'HD SC Setup' tool. It is often found on the 'Disk Tools' floppy as part
 of a MacOS floppy set. This floppy is bootable.
 
+Old versions of HD SC Setup, such as 1.4, only find the drives they know. For
+these, use 'Advanced options...' under the hard drive in the 'Devices' menu and
+pick the Quantum drive name before starting HD SC Setup.
+
 ## Mounting an existing image
 
 For hard drives, Snow uses 'device images'. These are images of an _entire_

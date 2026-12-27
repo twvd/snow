@@ -742,6 +742,7 @@ impl DeviceOps for DcdDevice {
     fn config(&self) -> FunctionConfig {
         FunctionConfig::HardDisk(HardDiskConfig {
             media: self.status().media,
+            scsi_name: None,
         })
     }
 
@@ -805,6 +806,7 @@ impl HardDiskFunction for DcdDevice {
                 .and_then(|backend| backend.image_path())
                 .map(Path::to_path_buf),
             capacity: self.blocks * DCD_BLOCKSIZE,
+            scsi_name: None,
         }
     }
 

@@ -1032,6 +1032,7 @@ impl EmulatorState {
             FunctionInfo::HardDisk,
             FunctionConfig::HardDisk(HardDiskConfig {
                 media: Some(path.to_path_buf()),
+                ..Default::default()
             }),
         );
     }
@@ -1062,6 +1063,21 @@ impl EmulatorState {
                 bus.to_string(),
                 slot.to_string(),
                 path.to_path_buf(),
+            ))
+            .unwrap();
+    }
+
+    /// Changes the name the SCSI hard disk in a slot reports, back to the default one for None
+    pub fn set_scsi_name(&self, bus: &str, slot: &str, name: Option<String>) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+
+        sender
+            .send(EmulatorCommand::SetScsiName(
+                bus.to_string(),
+                slot.to_string(),
+                name,
             ))
             .unwrap();
     }
