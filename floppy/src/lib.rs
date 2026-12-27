@@ -154,7 +154,8 @@ pub trait Floppy {
     /// Gets the length of a specific track
     fn get_track_length(&self, side: usize, track: usize) -> TrackLength;
 
-    /// Gets the amount of sides on the floppy
+    /// Gets the amount of sides a floppy of this type is formatted on. The medium itself always
+    /// has two.
     fn get_side_count(&self) -> usize;
 
     /// A generic, user readable identification of the image

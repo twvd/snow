@@ -337,14 +337,14 @@ impl MacFormatDecoder {
     /// The GCR type a disk is formatted as, from the format byte of the first sector on side 0
     /// of track 0: 800K for a two-sided format, 400K for a one-sided one. A one-sided format
     /// writes side 0 only, so the sectors that an earlier two-sided format left on side 1 don't
-    /// count. A disk with one side is 400K whatever its format byte says. None: no GCR sectors.
+    /// count. None: no GCR sectors.
     pub fn formatted_type(image: &FloppyBitData) -> Option<FloppyType> {
         if image.get_track_type(0, 0) != TrackType::Bitstream {
             return None;
         }
         let sectors = Self::new().find_sectors(&image.read_track_bytes(0, 0), 0, 0);
         let first = sectors.first()?;
-        if first.format & Self::FORMAT_TWO_SIDED != 0 && image.get_side_count() > 1 {
+        if first.format & Self::FORMAT_TWO_SIDED != 0 {
             Some(FloppyType::Mac800K)
         } else {
             Some(FloppyType::Mac400K)
@@ -559,6 +559,15 @@ mod tests {
         assert_eq!(format, FloppyType::Mac400K);
         let (read_data, _) = MacFormatDecoder::decode(&image, format).unwrap();
         assert!(read_data == data);
+    }
+
+    #[test]
+    fn a_400k_disk_formatted_two_sided_reads_as_800k() {
+        let data = random(FloppyType::Mac800K.get_logical_size());
+        let mut image = MacFormatEncoder::encode(FloppyType::Mac800K, &data, None, "").unwrap();
+        image.floppy_type = FloppyType::Mac400K;
+        assert_eq!(image.formatted_type(), FloppyType::Mac800K);
+        assert!(image.decode().unwrap().data == data);
     }
 
     #[test]

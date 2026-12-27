@@ -211,14 +211,11 @@ impl FloppyStream {
         self.ticks_per_bit
     }
 
-    /// Gets the head that reads and writes, from the level of the SEL line
+    /// Gets the head that reads and writes, from the level of the SEL line. Every disk has two
+    /// sides, a 400K one too: only the drive can lack the upper head.
     #[inline]
     pub fn head(&self, sel: bool) -> usize {
-        if !self.double_sided || !sel || self.floppy().is_none_or(|f| f.get_side_count() == 1) {
-            0
-        } else {
-            1
-        }
+        if self.double_sided && sel { 1 } else { 0 }
     }
 
     /// Gets the track under the heads
