@@ -90,6 +90,11 @@ pub trait HardDiskFunction {
     fn unload(&mut self) -> Result<()> {
         bail!("The image of this disk can't be taken out")
     }
+    /// Changes the name a SCSI disk reports in its INQUIRY data, `DEFAULT_SCSI_NAME` for None.
+    /// Called when the user picks one. Refused by default: other disks have no such name.
+    fn set_scsi_name(&mut self, _name: Option<String>) -> Result<()> {
+        bail!("This disk has no SCSI name")
+    }
 }
 
 pub trait CdromFunction {
@@ -298,6 +303,28 @@ pub struct HardDiskConfig {
     /// The image file. None: given later, by `load_image()`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<PathBuf>,
+    /// The name a SCSI disk reports in its INQUIRY data: 8 characters for the vendor, then up
+    /// to 16 for the product. None: `DEFAULT_SCSI_NAME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scsi_name: Option<String>,
+}
+
+/// The name of a SCSI hard disk for which none is chosen
+pub const DEFAULT_SCSI_NAME: &str = "SNOW    VIRTUAL HDD";
+
+/// The length of the vendor and the product together, in the INQUIRY data
+pub const SCSI_NAME_LEN: usize = 24;
+
+/// Checks that a SCSI disk can report this name: at most 24 printable ASCII characters
+/// ([SCSI-2] 8.2.5.1)
+pub fn check_scsi_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        bail!("The name is empty");
+    }
+    if name.len() > SCSI_NAME_LEN || !name.bytes().all(|c| (0x20..=0x7E).contains(&c)) {
+        bail!("The name can only have {SCSI_NAME_LEN} ASCII characters");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +333,8 @@ pub struct HardDiskStatus {
     pub media: Option<PathBuf>,
     /// In bytes. 0: the disk has no image yet.
     pub capacity: usize,
+    /// The name it reports in its INQUIRY data. None: it isn't a SCSI disk.
+    pub scsi_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 use crate::dialogs::about::AboutDialog;
 use crate::dialogs::confirm::ConfirmDialog;
 use crate::dialogs::diskimage::{DiskImageDialog, DiskImageDialogResult};
+use crate::dialogs::diskoptions::DiskOptionsDialog;
 use crate::dialogs::filedialog::SnowFileDialog;
 use crate::dialogs::modelselect::{ModelSelectionDialog, ModelSelectionResult};
 use crate::emulator::{EmulatorInitArgs, ScsiSlot};
@@ -253,6 +254,7 @@ pub struct SnowGui {
     floppy_wp_default: bool,
     floppy_dialog_wp: bool,
     create_disk_dialog: DiskImageDialog,
+    disk_options_dialog: DiskOptionsDialog,
     #[cfg(feature = "ethernet_nat")]
     nat_dialog: crate::dialogs::nat::NatDialog,
     /// The host's DNS server, and when it was looked up (see `host_dns()`)
@@ -512,6 +514,7 @@ impl SnowGui {
                 .initial_directory(Self::default_dir())
                 .storage(settings.fd_workspace),
             create_disk_dialog: Default::default(),
+            disk_options_dialog: Default::default(),
             #[cfg(feature = "ethernet_nat")]
             nat_dialog: Default::default(),
             #[cfg(feature = "ethernet_nat")]
@@ -1865,6 +1868,13 @@ impl SnowGui {
         {
             self.hdd_dialog_target = (bus.to_string(), slot.to_string());
             self.hdd_dialog.save_file(self.settings.native_file_dialogs);
+        }
+        if let Some(scsi_name) = &disk.scsi_name {
+            ui.separator();
+            if ui.button("Advanced options...").clicked() {
+                self.disk_options_dialog
+                    .open(bus, slot, format!("{} #{}", bus, slot), scsi_name);
+            }
         }
     }
 
@@ -4404,6 +4414,14 @@ impl eframe::App for SnowGui {
                 }
                 self.emu.set_nat_config(result.config);
             }
+        }
+
+        // Advanced options of a hard disk
+        self.disk_options_dialog.update(ctx);
+        self.ui_active &= !self.disk_options_dialog.is_open();
+        if let Some(result) = self.disk_options_dialog.take_result() {
+            self.emu
+                .set_scsi_name(&result.bus, &result.slot, result.scsi_name);
         }
 
         // Create disk image dialog

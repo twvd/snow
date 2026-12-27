@@ -6,8 +6,9 @@ use std::path::Path;
 
 use crate::debuggable::Debuggable;
 use crate::devices::{
-    BusKind, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo, FunctionMut,
-    HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
+    BusKind, DEFAULT_SCSI_NAME, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo,
+    FunctionMut, HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
+    check_scsi_name,
 };
 use crate::mac::scsi::ASC_INVALID_COMMAND;
 use crate::mac::scsi::ASC_MEDIUM_NOT_PRESENT;
@@ -28,6 +29,9 @@ pub(super) struct ScsiTargetDisk {
     /// The disk's storage. A disk with none answers Not Ready.
     #[serde(skip)]
     backend: Option<Box<dyn DiskImage>>,
+
+    /// The vendor and product of the INQUIRY data. None: `DEFAULT_SCSI_NAME`.
+    scsi_name: Option<String>,
 }
 
 impl ScsiTargetDisk {
@@ -40,6 +44,7 @@ impl ScsiTargetDisk {
         let mut disk = Self {
             common: Default::default(),
             backend: None,
+            scsi_name: None,
         };
         if let Some(filename) = media {
             if !filename.exists() {
@@ -52,6 +57,10 @@ impl ScsiTargetDisk {
             )?));
         }
         Ok(disk)
+    }
+
+    fn scsi_name(&self) -> &str {
+        self.scsi_name.as_deref().unwrap_or(DEFAULT_SCSI_NAME)
     }
 
     fn backend(&self) -> &dyn DiskImage {
@@ -84,9 +93,9 @@ fn create(config: &DeviceConfig) -> Result<MadeDevice> {
     let FunctionConfig::HardDisk(disk) = &config.function else {
         bail!("A hard disk needs a hard disk's config");
     };
-    Ok(MadeDevice::Scsi(Box::new(ScsiTargetDisk::new(
-        disk.media.as_deref(),
-    )?)))
+    let mut target = ScsiTargetDisk::new(disk.media.as_deref())?;
+    target.set_scsi_name(disk.scsi_name.clone())?;
+    Ok(MadeDevice::Scsi(Box::new(target)))
 }
 
 impl DeviceOps for ScsiTargetDisk {
@@ -97,6 +106,7 @@ impl DeviceOps for ScsiTargetDisk {
     fn config(&self) -> FunctionConfig {
         FunctionConfig::HardDisk(HardDiskConfig {
             media: self.status().media,
+            scsi_name: self.scsi_name.clone(),
         })
     }
 
@@ -118,7 +128,16 @@ impl HardDiskFunction for ScsiTargetDisk {
                 .and_then(|backend| backend.image_path())
                 .map(Path::to_path_buf),
             capacity: self.capacity().unwrap_or(0),
+            scsi_name: Some(self.scsi_name().into()),
         }
+    }
+
+    fn set_scsi_name(&mut self, name: Option<String>) -> Result<()> {
+        if let Some(name) = &name {
+            check_scsi_name(name)?;
+        }
+        self.scsi_name = name;
+        Ok(())
     }
 
     fn branch(&mut self, path: &Path) -> Result<()> {
@@ -173,11 +192,10 @@ impl ScsiTarget for ScsiTargetDisk {
         // 4 Additional length (N-4), min. 32
         result[4] = result.len() as u8 - 4;
 
-        // 8..16 Vendor identification
-        result[8..16].copy_from_slice(b"SNOW    ");
-
-        // 16..32 Product identification
-        result[16..32].copy_from_slice(b"VIRTUAL HDD     ");
+        // 8..16 Vendor identification, 16..32 Product identification
+        let name = self.scsi_name().as_bytes();
+        result[8..32].fill(b' ');
+        result[8..8 + name.len()].copy_from_slice(name);
 
         // 32..36 Revision
         result[32..35].copy_from_slice(b"1.0");
@@ -412,6 +430,7 @@ mod tests {
             HardDiskStatus {
                 media: None,
                 capacity: 4 * DISK_BLOCKSIZE,
+                scsi_name: Some(DEFAULT_SCSI_NAME.into()),
             }
         );
 
@@ -421,8 +440,43 @@ mod tests {
         assert_eq!(function(&mut disk).status().media, branch);
         assert_eq!(
             disk.config(),
-            FunctionConfig::HardDisk(HardDiskConfig { media: branch })
+            FunctionConfig::HardDisk(HardDiskConfig {
+                media: branch,
+                ..Default::default()
+            })
         );
+    }
+
+    #[test]
+    fn inquiry_reports_the_chosen_name() {
+        fn inquire_name(disk: &mut ScsiTargetDisk) -> Vec<u8> {
+            let ScsiCmdResult::DataIn(data) = disk.cmd(&[0x12, 0, 0, 0, 36, 0], None).unwrap()
+            else {
+                panic!("Expected data");
+            };
+            data[8..32].to_vec()
+        }
+
+        let mut disk = ScsiTargetDisk::new(None).unwrap();
+        assert_eq!(inquire_name(&mut disk), b"SNOW    VIRTUAL HDD     ");
+
+        let name = Some("QUANTUM Q280".to_string());
+        disk.set_scsi_name(name.clone()).unwrap();
+        assert_eq!(inquire_name(&mut disk), b"QUANTUM Q280            ");
+        assert_eq!(disk.status().scsi_name, name);
+        let FunctionConfig::HardDisk(config) = disk.config() else {
+            panic!("A hard disk has a hard disk's config");
+        };
+        assert_eq!(config.scsi_name, name);
+
+        // A name that doesn't fit leaves the one it has
+        for bad in ["", "SNOW    0123456789ABCDEF0", "QUANTUM \u{e9}"] {
+            assert!(disk.set_scsi_name(Some(bad.into())).is_err());
+        }
+        assert_eq!(disk.status().scsi_name, name);
+
+        disk.set_scsi_name(None).unwrap();
+        assert_eq!(inquire_name(&mut disk), b"SNOW    VIRTUAL HDD     ");
     }
 
     #[test]

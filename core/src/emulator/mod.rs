@@ -1547,6 +1547,12 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::SetScsiName(bus, slot, name) => {
+                        if let Err(e) = self.set_scsi_name(&bus, &slot, name) {
+                            self.user_error(&format!("{}: {:#}", self.slot_label(&bus, &slot), e));
+                        }
+                        self.status_update()?;
+                    }
                     EmulatorCommand::SaveFloppy(bus, slot, filename) => {
                         let result = self
                             .floppy_in(&bus, &slot)

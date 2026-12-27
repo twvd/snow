@@ -632,7 +632,8 @@ A device is never replaced: `add_device()` takes an empty slot only, and a `Devi
 slot that holds a device is an error. The helpers by SCSI ID below work the same way. To put
 another device there, remove the one in the slot first with `remove_device()`. What can change on
 a device that is there has a command of its own, as every method of a function has:
-`EthernetSetLink` for an Ethernet link, `CdromSetFolder` for a CD-ROM drive's folder.
+`EthernetSetLink` for an Ethernet link, `CdromSetFolder` for a CD-ROM drive's folder,
+`SetScsiName` for the name a SCSI hard disk reports.
 
 The media commands are `LoadMedia`, `EjectMedia`, `InsertFloppyImage` (a floppy image already in
 memory) and `BranchDisk` (a hard disk carries on from a copy of its image). `LoadMedia` on a hard
