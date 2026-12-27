@@ -274,6 +274,10 @@ impl FloppyImageLoader for Moof {
                 }
 
                 let trk = &trks.entries[entry_idx];
+                // A track of no bits is a missing one: a drive can't turn it
+                if trk.bits_bytes == 0 {
+                    continue;
+                }
 
                 img.set_actual_track_length(side, track, trk.bits_bytes as usize);
 
@@ -307,11 +311,12 @@ impl FloppyImageSaver for Moof {
         // Header
         MoofHeader { crc: 0xAAAA }.write(&mut cursor)?;
 
-        // A disk formatted as 720K has no MOOF disk type, whatever its type. A 720K disk
-        // formatted as GCR is a disk of that type.
+        // A disk formatted as 720K has no MOOF disk type, whatever its type. A 400K or 720K disk
+        // formatted as another type is a disk of that type: a reader may use only side 0 of a
+        // 400K disk.
         let disktype = match (img.get_type(), img.formatted_type()) {
             (_, FloppyType::Mfm720K) => FloppyType::Mfm720K,
-            (FloppyType::Mfm720K, formatted) => formatted,
+            (FloppyType::Mac400K | FloppyType::Mfm720K, formatted) => formatted,
             (disktype, _) => disktype,
         };
 
@@ -436,13 +441,32 @@ mod tests {
     use crate::FloppySectorData;
 
     #[test]
-    fn a_720k_disk_formatted_as_gcr_is_saved_as_a_disk_of_that_type() {
+    fn a_disk_formatted_as_800k_is_saved_as_an_800k_disk() {
         let sectors = FloppySectorData::new(&vec![0; 819200], "").unwrap();
         let mut bits = sectors.encode().unwrap();
-        bits.floppy_type = FloppyType::Mfm720K;
+        for floppy_type in [FloppyType::Mac400K, FloppyType::Mfm720K] {
+            bits.floppy_type = floppy_type;
+            let mut out = vec![];
+            Moof::write(&bits, &mut out).unwrap();
+            let saved = Moof::load(&out, None).unwrap();
+            assert_eq!(saved.get_type(), FloppyType::Mac800K);
+        }
+    }
+
+    #[test]
+    fn a_track_of_no_bits_is_a_missing_track() {
         let mut out = vec![];
-        Moof::write(&bits, &mut out).unwrap();
-        let saved = Moof::load(&out, None).unwrap();
-        assert_eq!(saved.get_type(), FloppyType::Mac800K);
+        Moof::write(&FloppyBitData::new(FloppyType::Mac400K, ""), &mut out).unwrap();
+        // The bit count of track 0, side 1: the second entry of the TRKS chunk, which is at 256
+        let bit_count = &mut out[256 + 8 + 4..256 + 8 + 8];
+        assert_ne!(bit_count, [0; 4]);
+        bit_count.fill(0);
+        let crc = Moof::CHECKSUM.checksum(&out[12..]);
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        let disk = Moof::load(&out, None).unwrap();
+        let TrackLength::Bits(bits) = disk.get_track_length(1, 0) else {
+            panic!("Not a track of bits");
+        };
+        assert!(bits > 0);
     }
 }

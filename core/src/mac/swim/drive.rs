@@ -925,6 +925,7 @@ impl SwimBusDevice for FloppyDrive {
 mod tests {
     use super::*;
     use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+    use snow_floppy::TrackType;
     use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
     use std::path::{Path, PathBuf};
 
@@ -1584,6 +1585,48 @@ mod tests {
             )
             .unwrap();
         assert!(drv.status().writeback_enabled);
+    }
+
+    #[test]
+    fn a_400k_disk_has_two_sides() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        let disk = FloppyDisk::bits(FloppyBitData::new(FloppyType::Mac400K, ""), None, false);
+        drv.disk_insert(disk);
+        assert_eq!(drv.stream.head(true), 1);
+        let bit = |drv: &FloppyDrive, side| {
+            let stream = &drv.stream;
+            let floppy = stream.floppy().unwrap();
+            floppy.get_track_bit(side, stream.track, stream.track_position)
+        };
+        let (side0, side1) = (bit(&drv, 0), bit(&drv, 1));
+        drv.stream.write_bit(1, !side1);
+        assert_eq!(bit(&drv, 0), side0);
+        assert_eq!(bit(&drv, 1), !side1);
+
+        // Only the drive lacks the upper head
+        let mut drv = drive(1, DriveType::GCR400K);
+        let disk = FloppyDisk::bits(FloppyBitData::new(FloppyType::Mac800K, ""), None, false);
+        drv.disk_insert(disk);
+        assert_eq!(drv.stream.head(true), 0);
+    }
+
+    #[test]
+    fn a_400k_flux_disk_has_noise_on_its_other_side() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        let data = Moof::load(&flux_400k(), None).unwrap();
+        drv.disk_insert(FloppyDisk::bits(data, None, false));
+        drv.stream.track = 0;
+        assert_eq!(drv.stream.track_type(0), TrackType::Flux);
+        assert_eq!(drv.stream.track_type(1), TrackType::Bitstream);
+
+        // The heads take turns: the position is in bits for one, in transitions for the other
+        for _ in 0..3 {
+            for _ in 0..1000 {
+                drv.stream.next_bit(1);
+            }
+            drv.stream.next_transition(0);
+            assert!(drv.stream.track_position < 200);
+        }
     }
 
     /// A 400K MOOF image whose track 0 holds flux transitions, one every 4 µs
