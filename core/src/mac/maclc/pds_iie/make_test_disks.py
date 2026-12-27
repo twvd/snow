@@ -10,7 +10,6 @@ Images made (volume name in brackets):
     iie140.po, iie140.do, iie140.2mg    5.25" 140K       [IIE140]
     iie800.po, iie800.2mg               3.5" 800K        [IIE800]
     iie1440.po, iie1440.2mg             3.5" 1.4 MB      [IIE1440]
-    iie800-locked.2mg                   800K, write-protected
 
 Each volume holds:
     README     TXT  a line of text
@@ -171,14 +170,13 @@ def prodos_to_dos(po):
     return bytes(do)
 
 
-def twoimg(po, locked=False):
+def twoimg(po):
     """Wraps a ProDOS-order image in a 2IMG header."""
     header = bytearray(64)
     header[0:4] = b"2IMG"
     header[4:8] = b"SNOW"
     header[8:16] = struct.pack("<HHI", 64, 1, 1)  # size, version, ProDOS order
-    header[16:32] = struct.pack("<IIII", 1 << 31 if locked else 0,
-                                len(po) // BLOCK, 64, len(po))
+    header[16:32] = struct.pack("<IIII", 0, len(po) // BLOCK, 64, len(po))
     return bytes(header) + po
 
 
@@ -193,7 +191,6 @@ def make(outdir):
     p800 = make_volume("IIE800", 1600)
     images["iie800.po"] = p800
     images["iie800.2mg"] = twoimg(p800)
-    images["iie800-locked.2mg"] = twoimg(p800, locked=True)
     p1440 = make_volume("IIE1440", 2880)
     images["iie1440.po"] = p1440
     images["iie1440.2mg"] = twoimg(p1440)

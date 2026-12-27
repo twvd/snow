@@ -242,7 +242,6 @@ impl Diskcopy42 {
             data: raw.data,
             tags: raw.tags,
             title,
-            write_protected: false,
         };
         Ok((sectors, header))
     }

@@ -141,7 +141,7 @@ impl<D> FloppyDisk<D> {
 
 impl FloppyDisk<FloppyBitData> {
     /// A disk of the bits `data`. It is write-protected if `write_protected` asks for it, or if
-    /// the data says so.
+    /// it has flux tracks, which can't be written.
     pub fn bits(
         data: FloppyBitData,
         image: Option<Box<dyn ImageFile>>,
@@ -154,15 +154,13 @@ impl FloppyDisk<FloppyBitData> {
 }
 
 impl FloppyDisk<FloppySectorData> {
-    /// A disk of the sectors `data`. It is write-protected if `write_protected` asks for it, or
-    /// if the data says so.
+    /// A disk of the sectors `data`, write-protected or not
     pub fn sectors(
         data: FloppySectorData,
         image: Option<Box<dyn ImageFile>>,
         write_protected: bool,
     ) -> Self {
         let title = data.title.clone();
-        let write_protected = write_protected || data.write_protected;
         Self::new(data, image, title, write_protected)
     }
 }

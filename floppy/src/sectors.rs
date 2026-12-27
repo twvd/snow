@@ -27,8 +27,6 @@ pub struct FloppySectorData {
     pub tags: Vec<u8>,
     /// The name of the disk
     pub title: String,
-    /// The image says the disk is write-protected, as a locked 2IMG does
-    pub write_protected: bool,
 }
 
 impl FloppySectorData {
@@ -43,17 +41,16 @@ impl FloppySectorData {
             data: data.to_vec(),
             tags: vec![],
             title: title.to_owned(),
-            write_protected: false,
         })
     }
 
     /// Encodes the sectors into the bit cells of tracks, as a drive formats and writes them:
     /// GCR for a 400K or 800K disk, MFM for a 1.44MB disk (which needs the fluxfox feature)
     pub fn encode(&self) -> Result<FloppyBitData> {
-        let mut bits = if self.floppy_type == FloppyType::Mfm144M {
+        if self.floppy_type == FloppyType::Mfm144M {
             #[cfg(feature = "fluxfox")]
             {
-                Fluxfox::load(&self.data, Some(&self.title))?
+                Fluxfox::load(&self.data, Some(&self.title))
             }
             #[cfg(not(feature = "fluxfox"))]
             {
@@ -61,12 +58,8 @@ impl FloppySectorData {
             }
         } else {
             let tags = (!self.tags.is_empty()).then_some(&self.tags[..]);
-            MacFormatEncoder::encode(self.floppy_type, &self.data, tags, &self.title)?
-        };
-        if self.write_protected {
-            bits.set_force_wp();
+            MacFormatEncoder::encode(self.floppy_type, &self.data, tags, &self.title)
         }
-        Ok(bits)
     }
 }
 
@@ -87,16 +80,12 @@ mod tests {
 
     #[test]
     fn sectors_encode_into_tracks() {
-        let mut sectors =
+        let sectors =
             FloppySectorData::new(&vec![0; FloppyType::Mac800K.get_logical_size()], "Disk")
                 .unwrap();
         let bits = sectors.encode().unwrap();
         assert_eq!(bits.get_type(), FloppyType::Mac800K);
         assert_eq!(bits.get_title(), "Disk");
-        assert!(!bits.get_write_protect());
-
-        sectors.write_protected = true;
-        assert!(sectors.encode().unwrap().get_write_protect());
     }
 
     #[test]

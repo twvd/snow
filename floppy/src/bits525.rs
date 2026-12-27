@@ -404,7 +404,6 @@ mod tests {
         tmap[5] = 1;
         WozData {
             disk_type: Woz::DISK_525,
-            write_protected: false,
             sides: 1,
             bit_timing,
             tmap,

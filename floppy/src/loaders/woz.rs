@@ -33,8 +33,6 @@ pub struct WozTrack<'a> {
 pub struct WozData<'a> {
     /// Disk type (`Woz::DISK_525`, `Woz::DISK_35`)
     pub disk_type: u8,
-    /// The disk is write-protected
-    pub write_protected: bool,
     /// Sides of the disk
     pub sides: usize,
     /// The rate the drive delivers the bits at, in 125 ns units
@@ -188,7 +186,6 @@ impl Woz {
 
         let woz = WozData {
             disk_type,
-            write_protected: info[2] == 1,
             sides,
             bit_timing,
             tmap,
@@ -281,9 +278,6 @@ impl FloppyImageLoader for Woz {
                 }
             }
         }
-        if woz.write_protected {
-            img.set_force_wp();
-        }
         Ok(img)
     }
 }
@@ -374,7 +368,6 @@ mod tests {
         let woz = Woz::parse(&data).unwrap();
         assert_eq!(woz.disk_type, Woz::DISK_525);
         assert_eq!(woz.bit_timing, 32);
-        assert!(!woz.write_protected);
         let t0 = woz.track(1).unwrap();
         assert_eq!(t0.count, 16);
         assert_eq!(&t0.data[..2], &[0xD5, 0xAA]);
@@ -408,7 +401,9 @@ mod tests {
         let woz = Woz::parse(&data).unwrap();
         assert_eq!(woz.sides, 2);
         assert_eq!(woz.bit_timing, 16);
-        assert!(woz.write_protected);
+        // Its Write Protected byte is set, which Snow ignores
+        assert_eq!(data[22], 1);
+        assert!(!Woz::load(&data, None).unwrap().get_write_protect());
         assert_eq!(woz.track(0).unwrap().data[0], 0x55);
         assert_eq!(woz.track(1).unwrap().count, 24);
         assert!(woz.track(2).is_none());

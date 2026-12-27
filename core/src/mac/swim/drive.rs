@@ -1480,18 +1480,10 @@ mod tests {
 
     #[test]
     fn a_write_protected_disk_isnt_saved_to_its_own_file() {
-        const LEN: u32 = 819200;
         let dir = TestDir::new("savelocked");
-        let path = dir.0.join("disk.2mg");
-        // A locked 2IMG in ProDOS order
-        let mut bytes = vec![0; 64 + LEN as usize];
-        bytes[0..4].copy_from_slice(b"2IMG");
-        bytes[0x0C] = 1;
-        bytes[0x13] = 0x80;
-        bytes[0x18] = 64;
-        bytes[0x1C..0x20].copy_from_slice(&LEN.to_le_bytes());
-        std::fs::write(&path, &bytes).unwrap();
-        let (mut manager, mut drv) = loaded(&path, false);
+        let path = dir.moof();
+        let bytes = std::fs::read(&path).unwrap();
+        let (mut manager, mut drv) = loaded(&path, true);
         assert!(drv.stream.disk().unwrap().write_protected);
 
         let e = manager.save_as(&mut drv, &path, &[]).unwrap_err();
@@ -1499,7 +1491,7 @@ mod tests {
         assert!(std::fs::read(&path).unwrap() == bytes);
 
         // Another file is fine
-        let other = dir.0.join("other.2mg");
+        let other = dir.0.join("other.moof");
         manager.save_as(&mut drv, &other, &[]).unwrap();
         assert!(other.exists());
         assert!(std::fs::read(&path).unwrap() == bytes);

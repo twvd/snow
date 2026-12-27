@@ -9,7 +9,7 @@ use crate::{FloppyBitData, FloppySectorData};
 
 use anyhow::{Result, bail};
 
-/// Flags field: the disk is write-protected
+/// Flags field: the disk is write-protected. Snow ignores it, and clears it on a save.
 const FLAG_LOCKED: u32 = 1 << 31;
 
 pub struct TwoImg {}
@@ -18,8 +18,6 @@ pub struct TwoImg {}
 pub struct TwoImgData<'a> {
     /// Image format field (`TwoImg::FORMAT_DOS`, `TwoImg::FORMAT_PRODOS`, 2 = nibbles)
     pub format: u32,
-    /// The disk is write-protected
-    pub locked: bool,
     /// The sector image
     pub data: &'a [u8],
     /// What the file holds before the sector image: the header
@@ -52,7 +50,6 @@ impl TwoImg {
         }
         Ok(TwoImgData {
             format: le32(data, 0x0C),
-            locked: le32(data, FLAGS) & FLAG_LOCKED != 0,
             data: sectors,
             header: &data[..offset],
             trailer: &data[offset + len..],
@@ -124,14 +121,12 @@ fn set_le32(data: &mut [u8], offset: usize, value: u32) {
 
 impl TwoImgData<'_> {
     /// The sectors of a 3.5" disk in ProDOS block order, which is also the sector order of a Mac
-    /// disk. A locked image gives a write-protected disk.
+    /// disk
     pub fn to_sectors(&self, filename: Option<&str>) -> Result<FloppySectorData> {
         if self.format != TwoImg::FORMAT_PRODOS {
             bail!("Unsupported 2IMG image format {}", self.format);
         }
-        let mut sectors = RawImage::parse(self.data, filename)?;
-        sectors.write_protected = self.locked;
-        Ok(sectors)
+        RawImage::parse(self.data, filename)
     }
 }
 
@@ -165,9 +160,9 @@ mod tests {
     }
 
     #[test]
-    fn locked() {
+    fn a_locked_image_gives_a_writable_disk() {
         let img = TwoImg::load(&image(TwoImg::FORMAT_PRODOS, FLAG_LOCKED, 819200), None).unwrap();
-        assert!(img.get_write_protect());
+        assert!(!img.get_write_protect());
     }
 
     #[test]
@@ -224,7 +219,7 @@ mod tests {
         TwoImg::update_header(&mut header, sectors.data.len());
         let mut out = vec![];
         TwoImg::write(&sectors, &header, img.trailer, &mut out).unwrap();
-        assert!(!TwoImg::parse(&out).unwrap().locked);
+        assert_eq!(le32(&out, FLAGS) & FLAG_LOCKED, 0);
     }
 
     #[test]
@@ -236,7 +231,7 @@ mod tests {
         TwoImg::write(&sectors, &header, &[], &mut out).unwrap();
         let img = TwoImg::parse(&out).unwrap();
         assert_eq!(img.format, TwoImg::FORMAT_PRODOS);
-        assert!(!img.locked);
+        assert_eq!(le32(&out, FLAGS), 0);
         assert_eq!(img.data, &sectors.data[..]);
         assert!(img.trailer.is_empty());
     }

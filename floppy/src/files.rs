@@ -641,7 +641,6 @@ mod tests {
         let (sectors, file) = load_block_image(&path).unwrap();
         assert_eq!(file.format(), ImageType::Raw);
         assert_eq!(sectors.data, data);
-        assert!(!sectors.write_protected);
     }
 
     #[test]
