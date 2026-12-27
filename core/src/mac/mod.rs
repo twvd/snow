@@ -45,6 +45,7 @@ pub mod scsi;
 pub mod serial_bridge;
 pub mod sound;
 pub mod swim;
+pub mod traps;
 pub mod via;
 pub mod via_common;
 
