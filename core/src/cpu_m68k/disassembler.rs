@@ -368,10 +368,10 @@ impl<'a> Disassembler<'a> {
                 };
                 format!(
                     "B{}.{} {:08X}",
-                    if instr.mnemonic == InstructionMnemonic::Bcc {
-                        Self::CC[instr.get_cc()]
-                    } else {
-                        "SR"
+                    match instr.get_cc() {
+                        0 => "RA",
+                        1 => "SR",
+                        cc => Self::CC[cc],
                     },
                     if instr.get_bxx_displacement_raw() == 0xFF {
                         'l'
