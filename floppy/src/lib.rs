@@ -188,9 +188,6 @@ pub struct FloppyBitData {
 
     /// Key/value store of metadata
     metadata: FloppyMetadata,
-
-    /// Force floppy read-only
-    force_wp: bool,
 }
 
 impl FloppyBitData {
@@ -229,7 +226,6 @@ impl FloppyBitData {
             title: title.to_owned(),
             metadata: FloppyMetadata::from([("title".to_string(), title.to_string())]),
             origtracktype: [Default::default(); FLOPPY_MAX_SIDES],
-            force_wp: false,
         }
     }
 
@@ -355,13 +351,7 @@ impl FloppyBitData {
             data,
             tags,
             title: self.title.clone(),
-            write_protected: self.get_write_protect(),
         })
-    }
-
-    /// Forces floppy to be write-protected
-    pub fn set_force_wp(&mut self) {
-        self.force_wp = true;
     }
 
     pub(crate) fn push_track_bit(
@@ -427,6 +417,6 @@ impl Floppy for FloppyBitData {
 
     fn get_write_protect(&self) -> bool {
         // TODO write-protected until write is implemented for flux
-        self.force_wp || self.has_flux_tracks()
+        self.has_flux_tracks()
     }
 }

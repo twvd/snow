@@ -23,7 +23,9 @@ recommended to convert them to resolved flux or bitstream (if flux accuracy
 is not required) first.
 
 Writing to flux images is (currently) not supported, these will always be
-mounted as write-protected.
+mounted as write-protected. Other images are mounted writable, unless you check
+'Mount write-protected': Snow ignores the write-protect flag that a MOOF, WOZ or
+2IMG image can have.
 
 Snow supports the following image file formats for reading:
 * Apple DiskCopy 4.2 (sector-based)
@@ -190,8 +192,7 @@ An image given on the command line is loaded without prompts, with writeback
 only if 'Writeback' is set to 'Always enable'.
 
 A floppy loaded write-protected has no writeback: Snow doesn't ask, and the
-image file stays as it is. Snow also refuses writeback for a floppy that its
-image makes write-protected, such as a locked 2IMG.
+image file stays as it is.
 
 ### Backups
 

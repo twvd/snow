@@ -129,17 +129,17 @@ The `floppy` crate holds what isn't tied to a drive:
 
 - **`FloppyBitData`**: floppy data as the bits of its tracks. Each track holds bit cells, or the
   flux transitions of a track read from a flux image. It also holds the disk's type
-  (`FloppyType`: 400K, 800K, 1.44MB), its title, its metadata and a write-protect flag.
+  (`FloppyType`: 400K, 800K, 1.44MB), its title and its metadata.
   `decode()` turns it into a `FloppySectorData`, for the type the disk is formatted as
   (`formatted_type()`, from the format byte of track 0's sectors: an 800K disk formatted
   one-sided is a 400K disk). It checks each sector as a drive does, and fails if one can't be
   read, as on a track of copy protection. The decoders are in `macformat.rs` (GCR) and
   `mfmformat.rs` (MFM).
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
-  order, with the tags of a GCR disk, its type, its title, and whether its image says it is
-  write-protected. It holds no bit cells, so what only the tracks hold, such as copy protection,
-  isn't there. `encode()` turns it into a `FloppyBitData`: GCR for 400K and 800K disks, MFM
-  (through the optional fluxfox library) for 1.44MB disks.
+  order, with the tags of a GCR disk, its type and its title. It holds no bit cells, so what
+  only the tracks hold, such as copy protection, isn't there. `encode()` turns it into a
+  `FloppyBitData`: GCR for 400K and 800K disks, MFM (through the optional fluxfox library) for
+  1.44MB disks.
 - **Parsers**, in `loaders/`: one type per image format, each a `FloppyImageLoader` that turns
   the bytes of an image into a `FloppyBitData`. The raw, DiskCopy 4.2 and 2IMG parsers first
   parse the image into a `FloppySectorData` (`RawImage::parse()`, `Diskcopy42::parse()`,
@@ -185,10 +185,11 @@ pointer. An empty drive holds no disk.
 A Mac drive knows nothing of files:
 
 - **Insert**: the drive takes a disk of bits. A disk already in the drive is ejected first.
-- **Write-protect**: a disk is write-protected when the user mounts it so, when its image says
-  so (a WOZ header, a locked 2IMG), or when it has flux tracks, which can't be written. This is
-  worked out once, when the disk is made. The drive then records nothing the guest writes to
-  the disk. Each write it records sets the disk's `dirty`.
+- **Write-protect**: a disk is write-protected when the user mounts it so, or when it has
+  flux tracks, which can't be written. This is worked out once, when the disk is made. The
+  write-protect flag of an image file (MOOF, WOZ, 2IMG) is ignored: it is often set on images
+  of original disks, and a game that writes to its disk then fails. The drive records nothing
+  the guest writes to a write-protected disk. Each write it records sets the disk's `dirty`.
 - **Writeback**: only when the disk's `ImageFile` can save and the disk isn't write-protected,
   and only when the user turns it on.
   The drive tells the manager when its motor stops.
@@ -199,11 +200,11 @@ A Mac drive knows nothing of files:
 The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:PDS_LC.0`):
 
 - **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It takes a 400K or 800K
-  disk of sectors from the manager, from a 2IMG image (whose header can lock the disk), a
-  DiskCopy 4.2 image, or a raw one. It reads the tags of a sector as zeros, and drops the tags the
-  guest writes. Each write sets the disk's `dirty` and `written`. It has no motor to stop: a
-  writeback is due a second after the last write, or when the disk leaves the drive. The guest
-  ejects the disk with the CONTROL command; the manager then keeps it as any ejected disk.
+  disk of sectors from the manager, from a 2IMG image, a DiskCopy 4.2 image, or a raw one. It
+  reads the tags of a sector as zeros, and drops the tags the guest writes. Each write sets the
+  disk's `dirty` and `written`. It has no motor to stop: a writeback is due a second after the
+  last write, or when the disk leaves the drive. The guest ejects the disk with the CONTROL
+  command; the manager then keeps it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
   `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. It
