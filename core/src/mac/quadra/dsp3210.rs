@@ -959,7 +959,14 @@ impl Dsp3210 {
     /// Overlays the bytes still in a store's window with their old values; the oldest store
     /// wins where windows overlap
     fn da_shadow_overlay(&self, addr: u32, size: u32, val: &mut u32) {
-        if !self.da_wr.iter().any(|w| w.live) {
+        // A read seldom meets a store still in its window: test them all at once first
+        let mut hit = false;
+        for w in &self.da_wr {
+            hit |= w.live
+                && (addr.wrapping_sub(w.addr) < u32::from(w.size)
+                    || w.addr.wrapping_sub(addr) < size);
+        }
+        if !hit {
             return;
         }
         for rem in (0..=3).rev() {
@@ -1475,12 +1482,12 @@ impl Dsp3210 {
             }
         }
         let n = res < 0.0;
-        self.ps &= !0xF0;
-        for (flag, bit) in [(n, PS_N), (res == 0.0, PS_Z), (u, PS_U), (v, PS_V)] {
-            if flag {
-                self.ps |= bit;
-            }
-        }
+        // Without branches: these flags change all the time in signal processing code
+        self.ps = (self.ps & !0xF0)
+            | (u16::from(n) * PS_N)
+            | (u16::from(res == 0.0) * PS_Z)
+            | (u16::from(u) * PS_U)
+            | (u16::from(v) * PS_V);
         // [IM Table 8-4]
         self.ctr = ((self.ctr << 1) | u8::from(n)) & 0x3F;
         if v || u {
