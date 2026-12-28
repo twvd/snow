@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use super::geoport::GeoPortAdapter;
 use crate::{
     bus::{Address, BusMember},
     tickable::Ticks,
@@ -121,7 +122,12 @@ bitfield! {
         pub tx_ie: bool @ 1,
         pub parity_special: bool @ 2,
         pub rx_ie: u8 @ 3..=4,
-        // 3 bits WAIT/DMA stuff
+        /// /W//REQ follows the receiver (else the transmitter)
+        pub wreq_rx: bool @ 5,
+        /// /W//REQ is a DMA request (else a wait)
+        pub wreq_request: bool @ 6,
+        /// /W//REQ is enabled
+        pub wreq_enable: bool @ 7,
     }
 }
 
@@ -209,6 +215,13 @@ bitfield! {
     }
 }
 
+/// What a DMA request pin of the SCC asks for, and whether it asks now
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaRequest {
+    Rx(bool),
+    Tx(bool),
+}
+
 #[derive(
     Debug, ToPrimitive, Eq, PartialEq, Copy, Clone, Serialize, Deserialize, strum::EnumIter,
 )]
@@ -240,6 +253,13 @@ struct SccChannel {
     dcd_ie: bool,
 
     reg15: u8,
+
+    /// The /W//REQ pin setup, WR1 bits 5-7
+    #[serde(default)]
+    wreq: u8,
+    /// The /DTR//REQ pin is a transmit DMA request (WR14 bit 2)
+    #[serde(default)]
+    dtr_req: bool,
 
     /// Local loopback (WR14 bit 4)
     loopback: bool,
@@ -314,6 +334,10 @@ pub struct Scc {
 
     /// Master interrupt control (register 9)
     mic: WrReg9,
+
+    /// A GeoPort Telecom Adapter on channel A
+    #[serde(default)]
+    geoport: Option<GeoPortAdapter>,
 }
 
 impl Scc {
@@ -404,6 +428,11 @@ impl Scc {
 
     fn write_data(&mut self, ch: SccCh, val: u8) {
         let chi = ch.to_usize().unwrap();
+        if ch == SccCh::A
+            && let Some(pod) = &mut self.geoport
+        {
+            pod.tx(val, self.rtxc_elapsed);
+        }
         // In SDLC mode the LocalTalk bridge extracts complete packets
         // from the byte stream, so have the emulator poll it right away:
         // the driver's CTS poll window is too short to wait for the next
@@ -507,6 +536,12 @@ impl Scc {
 
     fn read_ctrl(&mut self, ch: SccCh) -> u8 {
         let chi = ch.to_usize().unwrap();
+        if ch == SccCh::A
+            && self.reg == 0
+            && let Some(pod) = &mut self.geoport
+        {
+            pod.rx_poll(self.rtxc_elapsed);
+        }
 
         // Determine RX char available based on mode
         let rx_char_avail = if self.ch[chi].sdlc {
@@ -640,6 +675,15 @@ impl Scc {
             }
             1 => {
                 let r = WrReg1(val);
+                // The receiver asks for DMA, with its interrupts off
+                if ch == SccCh::A
+                    && val & 0xE0 == 0xE0
+                    && val & 0x18 == 0
+                    && let Some(pod) = &mut self.geoport
+                {
+                    pod.rx_dma(self.rtxc_elapsed, self.rtxc_frequency);
+                }
+                self.ch[chi].wreq = val & 0xE0;
                 self.ch[chi].tx_ie = r.tx_ie();
                 self.ch[chi].ext_ie = r.ext_ie();
 
@@ -659,6 +703,13 @@ impl Scc {
             3 => {
                 let r = WrReg3(val);
                 let was_rx_enabled = self.ch[chi].rx_enable;
+                if ch == SccCh::A
+                    && r.rx_enable()
+                    && !was_rx_enabled
+                    && let Some(pod) = &mut self.geoport
+                {
+                    pod.rx_on();
+                }
 
                 // Track SDLC address search mode for bridge filtering
                 self.ch[chi].sdlc_address_search_mode = r.sdlc_address_search();
@@ -715,6 +766,11 @@ impl Scc {
             }
             5 => {
                 let r = WrReg5(val);
+                if ch == SccCh::A
+                    && let Some(pod) = &mut self.geoport
+                {
+                    pod.dtr(r.dtr());
+                }
                 let was_tx_enabled = self.ch[chi].tx_enable;
                 self.ch[chi].tx_enable = r.tx_enable();
                 self.ch[chi].tx_ip = false;
@@ -761,6 +817,8 @@ impl Scc {
                         ch.tx_ip = false;
                         ch.ext_ip = false;
                         ch.loopback = false;
+                        ch.wreq = 0;
+                        ch.dtr_req = false;
                         ch.tx_underrun = true;
                         ch.rx_queue.clear();
                         ch.tx_queue.clear();
@@ -782,6 +840,7 @@ impl Scc {
             }
             14 => {
                 self.ch[chi].loopback = val & (1 << 4) != 0;
+                self.ch[chi].dtr_req = val & (1 << 2) != 0;
 
                 let enable = val & (1 << 0) != 0;
                 if enable && !self.ch[chi].brg_enable {
@@ -866,6 +925,13 @@ impl Scc {
         let clocks = self.rtxc_clock / frequency;
         self.rtxc_clock -= clocks * frequency;
         self.rtxc_elapsed += clocks;
+        if let Some(pod) = &mut self.geoport {
+            let held = self.ch[0].rx_queue.len();
+            let out = pod.tick(self.rtxc_elapsed, self.rtxc_frequency, held);
+            if !out.is_empty() {
+                self.push_rx(SccCh::A, &out);
+            }
+        }
         for ch in &mut self.ch {
             ch.lt_rx_quiet = ch.lt_rx_quiet.saturating_add(clocks);
         }
@@ -1018,6 +1084,74 @@ impl Scc {
 
     pub fn has_tx_data(&self, ch: SccCh) -> bool {
         !self.ch[ch.to_usize().unwrap()].tx_queue.is_empty()
+    }
+
+    /// Connects a GeoPort Telecom Adapter to channel A, or takes it away
+    pub fn set_geoport(&mut self, on: bool) {
+        if on != self.geoport.is_some() {
+            self.geoport = on.then(GeoPortAdapter::default);
+        }
+    }
+
+    pub fn geoport(&self) -> bool {
+        self.geoport.is_some()
+    }
+
+    /// A sound frame of the Mac began: the GeoPort adapter runs on the sound clock
+    pub fn geoport_frame(&mut self) {
+        let now = self.rtxc_elapsed;
+        if let Some(pod) = &mut self.geoport {
+            pod.frame(now);
+        }
+    }
+
+    /// Whether the GeoPort adapter streams the phone line
+    pub fn geoport_streaming(&self) -> bool {
+        self.geoport.as_ref().is_some_and(|pod| pod.streaming())
+    }
+
+    /// Whether the GeoPort adapter's clock lets channel A send another byte
+    pub fn geoport_take_tx_credit(&mut self) -> bool {
+        self.geoport
+            .as_mut()
+            .is_some_and(|pod| pod.take_tx_credit())
+    }
+
+    /// Whether the transmitter takes a byte: it is enabled, and its buffer is always empty
+    pub fn tx_ready(&self, ch: SccCh) -> bool {
+        self.ch[ch.to_usize().unwrap()].tx_enable
+    }
+
+    /// The /W//REQ pin of a channel set up as a DMA request asks for a transfer: on the
+    /// receiver, a character is there to take; on the transmitter, the buffer is empty,
+    /// which it always is. None if the pin isn't a DMA request.
+    pub fn wreq(&self, ch: SccCh) -> Option<DmaRequest> {
+        let c = &self.ch[ch.to_usize().unwrap()];
+        let r = WrReg1(c.wreq);
+        if !r.wreq_enable() || !r.wreq_request() {
+            return None;
+        }
+        Some(if r.wreq_rx() {
+            DmaRequest::Rx(!c.sdlc && !c.rx_queue.is_empty())
+        } else {
+            DmaRequest::Tx(true)
+        })
+    }
+
+    /// The /DTR//REQ pin of a channel set up as a transmit DMA request asks for a byte: the
+    /// transmit buffer is empty, which it always is
+    pub fn dtr_req(&self, ch: SccCh) -> bool {
+        self.ch[ch.to_usize().unwrap()].dtr_req
+    }
+
+    /// A DMA read of the receive buffer
+    pub fn dma_read(&mut self, ch: SccCh) -> u8 {
+        self.read_data(ch)
+    }
+
+    /// A DMA write of the transmit buffer
+    pub fn dma_write(&mut self, ch: SccCh, val: u8) {
+        self.write_data(ch, val);
     }
 
     pub fn decode_addr(addr: Address) -> (SccCh, bool) {
@@ -1313,5 +1447,31 @@ mod tests {
         // The frame ends
         scc.write(0, 0xC0);
         assert!(scc.is_rx_ready_for_data(SccCh::B));
+    }
+
+    #[test]
+    fn dma_request_pins() {
+        let mut scc = async_scc(0x00);
+        assert_eq!(scc.wreq(SccCh::B), None);
+        assert!(!scc.dtr_req(SccCh::B));
+        // /W//REQ: enabled, a DMA request, on the receiver
+        wr(&mut scc, 1, 0xE0);
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Rx(false)));
+        scc.push_rx(SccCh::B, b"z");
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Rx(true)));
+        assert_eq!(scc.dma_read(SccCh::B), b'z');
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Rx(false)));
+        // On the transmitter, whose buffer is always empty
+        wr(&mut scc, 1, 0xC0);
+        assert_eq!(scc.wreq(SccCh::B), Some(DmaRequest::Tx(true)));
+        scc.dma_write(SccCh::B, b'q');
+        assert_eq!(scc.take_tx(SccCh::B), b"q");
+        // /DTR//REQ, WR14 bit 2
+        wr(&mut scc, 14, 0x04);
+        assert!(scc.dtr_req(SccCh::B));
+        // A channel reset (WR9 $40 for B) turns both off
+        wr(&mut scc, 9, 0x40);
+        assert_eq!(scc.wreq(SccCh::B), None);
+        assert!(!scc.dtr_req(SccCh::B));
     }
 }

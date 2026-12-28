@@ -793,6 +793,8 @@ mod tests {
             MacModel::Quadra700 | MacModel::Quadra800 => {
                 vec![crate::mac::ethernet::built_in::test_config()]
             }
+            #[cfg(feature = "ethernet")]
+            MacModel::Quadra840AV => vec![crate::mac::ethernet::mace::test_config()],
             _ => vec![],
         }
     }
@@ -1066,8 +1068,12 @@ mod tests {
                 devices.push(cdrom("3", None));
             }
             // A Mac with 400K drives takes an 800K drive
-            let drive = model.buses()[0].slots[0].device.as_ref().unwrap().model;
-            if drive == DeviceModel::Mac400KDrive {
+            let drive = model
+                .buses()
+                .into_iter()
+                .find(|bus| bus.id == bus_id::SWIM)
+                .and_then(|bus| bus.slots[0].device.as_ref().map(|d| d.model));
+            if drive == Some(DeviceModel::Mac400KDrive) {
                 devices.push(DeviceConfig {
                     bus: bus_id::SWIM.into(),
                     slot: "1".into(),
@@ -1511,6 +1517,8 @@ mod tests {
                 | MacModel::LCII
                 | MacModel::Quadra700 => (MacSuperDrive, 2),
                 MacModel::LCIII | MacModel::LC475 | MacModel::Quadra800 => (MacSuperDrive, 1),
+                // No SWIM bus: its New Age controller takes no drive yet
+                MacModel::Quadra840AV => continue,
             };
             let mut emu = machine(model);
             assert_eq!(floppy_drives(&mut emu), vec![drive; count], "{model}");
@@ -2211,6 +2219,7 @@ mod tests {
             MacModel::LC475,
             MacModel::Quadra700,
             MacModel::Quadra800,
+            MacModel::Quadra840AV,
         ];
         for model in MacModel::iter() {
             let has_chain = model.buses().iter().any(|bus| bus.id == HD20);

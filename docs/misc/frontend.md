@@ -446,7 +446,8 @@ pub enum DeviceModel {
     Mac400KDrive, Mac800KDrive, Mac800KPwmDrive, MacSuperDrive,
     DisplayCard824, MacIIVideoCard, SE30Video, CompactVideo, PortableVideo,
     V8Video, SonoraVideo, DafbVideo, MemcJrVideo, DjMemcVideo,
-    AppleIIePdsCard, UniDisk35, Apple525Drive,
+    AppleIIePdsCard, UniDisk35, Apple525Drive, CivicVideo, NewAgeDrive,
+    #[cfg(feature = "ethernet")] BuiltInMace,
 }
 ```
 

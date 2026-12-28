@@ -96,7 +96,7 @@ impl Via {
         // The session lines to the Egret read as negated while they are not
         // driven, they are assumed to be pulled down.
         // On a Cuda they are active low, so that reads as negated too.
-        core.b_in = if model == MacModel::LC475 {
+        core.b_in = if matches!(model, MacModel::LC475 | MacModel::Quadra840AV) {
             RegisterB(0xFF)
         } else {
             RegisterB(0xFF).with_via_full(false).with_sys_ses(false)

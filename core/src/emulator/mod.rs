@@ -40,6 +40,7 @@ use crate::mac::pds::Pds;
 use crate::mac::portable::bus::MacPortableBus;
 use crate::mac::quadra::bus::Quadra700Bus;
 use crate::mac::quadra::q800_bus::Quadra800Bus;
+use crate::mac::quadra::q840av_bus::Quadra840AvBus;
 use crate::mac::scc::Scc;
 use crate::mac::scsi::target::ScsiTargetEvent;
 use crate::mac::serial_bridge::{SccBridge, SerialBridgeStatus};
@@ -127,6 +128,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => &machine_target!(inner, quadra700, $($ref_target)*),
                         Self::LC475(inner) => &machine_target!(inner, lc475, $($ref_target)*),
                         Self::Quadra800(inner) => &machine_target!(inner, quadra800, $($ref_target)*),
+                        Self::Quadra840AV(inner) => &machine_target!(inner, quadra840av, $($ref_target)*),
                     }
                 }
             )*
@@ -145,6 +147,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => &mut machine_target!(inner, quadra700_mut, $($mut_ref_target)*),
                         Self::LC475(inner) => &mut machine_target!(inner, lc475_mut, $($mut_ref_target)*),
                         Self::Quadra800(inner) => &mut machine_target!(inner, quadra800_mut, $($mut_ref_target)*),
+                        Self::Quadra840AV(inner) => &mut machine_target!(inner, quadra840av_mut, $($mut_ref_target)*),
                     }
                 }
             )*
@@ -163,6 +166,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => machine_target!(inner, quadra700, $($immut_call_target)*),
                         Self::LC475(inner) => machine_target!(inner, lc475, $($immut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800, $($immut_call_target)*),
+                        Self::Quadra840AV(inner) => machine_target!(inner, quadra840av, $($immut_call_target)*),
                     }
                 }
             )*
@@ -181,6 +185,7 @@ macro_rules! dispatch {
                         Self::Quadra700(inner) => machine_target!(inner, quadra700_mut, $($mut_call_target)*),
                         Self::LC475(inner) => machine_target!(inner, lc475_mut, $($mut_call_target)*),
                         Self::Quadra800(inner) => machine_target!(inner, quadra800_mut, $($mut_call_target)*),
+                        Self::Quadra840AV(inner) => machine_target!(inner, quadra840av_mut, $($mut_call_target)*),
                     }
                 }
             )*
@@ -330,6 +335,8 @@ enum EmulatorConfig {
     LC475(Box<CpuM68040<MachineBus040>>),
     /// Macintosh Quadra 800 (68040)
     Quadra800(Box<CpuM68040<MachineBus040>>),
+    /// Macintosh Quadra 840AV (68040)
+    Quadra840AV(Box<CpuM68040<MachineBus040>>),
 }
 
 dispatch! {
@@ -628,6 +635,11 @@ impl Emulator {
                 let bus = Quadra800Bus::new(machine, &devices)?;
                 let cpu = CpuM68040::new(MachineBus040::Quadra800(bus), FPU_M68040);
                 EmulatorConfig::Quadra800(Box::new(cpu))
+            }
+            MacModel::Quadra840AV => {
+                let bus = Quadra840AvBus::new(machine, &devices)?;
+                let cpu = CpuM68040::new(MachineBus040::Quadra840AV(bus), FPU_M68040);
+                EmulatorConfig::Quadra840AV(Box::new(cpu))
             }
         };
 
@@ -1886,6 +1898,18 @@ impl Tickable for Emulator {
                         self.status_update()?;
                     }
 
+                    EmulatorCommand::SetVideoInput(input, source) => {
+                        if let EmulatorConfig::Quadra840AV(cpu) = &mut self.config {
+                            cpu.bus.quadra840av_mut().set_video_input(input, source);
+                        } else {
+                            self.user_error("This machine has no video input");
+                        }
+                    }
+                    EmulatorCommand::SetGeoPort(on) => {
+                        if let EmulatorConfig::Quadra840AV(cpu) = &mut self.config {
+                            cpu.bus.quadra840av_mut().set_geoport(on);
+                        }
+                    }
                     EmulatorCommand::ReplaceAudioProvider(audio_provider) => {
                         self.set_audio_provider(audio_provider)?;
                     }

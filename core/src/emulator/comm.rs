@@ -15,6 +15,7 @@ use crate::emulator::MouseMode;
 use crate::keymap::KeyEvent;
 use crate::mac::MacModel;
 use crate::mac::maclc::pds_iie::GamePort;
+use crate::mac::quadra::video_in::{VideoInput, VideoSource};
 use crate::mac::scc::SccCh;
 use crate::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
 use crate::tickable::Ticks;
@@ -147,6 +148,13 @@ pub enum EmulatorCommand {
     SetMouseMode(MouseMode),
     #[serde(skip)]
     ReplaceAudioProvider(Arc<Mutex<dyn AudioProvider>>),
+    /// Where the picture of the machine's video input comes from, and the host's camera for
+    /// `VideoInput::Camera`. Only the Quadra 840AV has one.
+    #[serde(skip)]
+    SetVideoInput(VideoInput, Option<Arc<dyn VideoSource>>),
+    /// Plugs a GeoPort Telecom Adapter into the modem port, or unplugs it. Only the Quadra
+    /// 840AV has the GeoPort hardware it needs; other machines ignore it.
+    SetGeoPort(bool),
 }
 
 /// Emulator speed tweak

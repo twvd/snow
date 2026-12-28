@@ -9,7 +9,9 @@ name = "snowemu"
 path = "src/main.rs"
 
 [features]
-default = ["ethernet", "ethernet_nat", "ethernet_nat_https_stripping", "ethernet_nat_mactcp_helpers", "ethernet_tap", "printer", "afp_server"]
+default = ["ethernet", "ethernet_nat", "ethernet_nat_https_stripping", "ethernet_nat_mactcp_helpers", "ethernet_tap", "printer", "afp_server", "camera"]
+# The host's camera, for the video input of the Quadra 840AV
+camera = ["dep:nokhwa"]
 afp_server = ["snow_core/afp_server"]
 ethernet = ["snow_core/ethernet"]
 ethernet_nat = ["ethernet", "snow_core/ethernet_nat"]
@@ -69,6 +71,7 @@ strum = "0.26.3"
 gilrs = { version = "0.11.2", features = ["serde-serialize"] }
 # The joystick bindings in the settings name winit keys
 winit = { version = "0.30.13", default-features = false, features = ["serde"] }
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-native"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # https://github.com/twvd/snow/issues/106

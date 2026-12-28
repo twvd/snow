@@ -32,6 +32,21 @@ pub trait AudioProvider: Send {
         channels: u8,
         samples: u16,
     ) -> Result<Box<dyn AudioSink>>;
+
+    /// The host's sound input, for a machine that records: interleaved samples of `channels`
+    /// channels at `freq`. It only opens the host's input once it is made active.
+    fn create_source(&mut self, freq: i32, channels: u8) -> Result<Box<dyn AudioSource>> {
+        let _ = (freq, channels);
+        anyhow::bail!("This frontend has no sound input")
+    }
+}
+
+/// The host's sound input, as a frontend gives it
+pub trait AudioSource: Send {
+    /// Opens or closes the host's input. Closed, it has no samples.
+    fn set_active(&self, active: bool);
+    /// Moves the samples recorded since the last call to the end of `into`, interleaved
+    fn read(&self, into: &mut std::collections::VecDeque<f32>);
 }
 
 /// Audio sink for produced buffers

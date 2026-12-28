@@ -36,6 +36,7 @@ use snow_core::emulator::{Emulator, MachineConfig, MouseMode};
 use snow_core::keymap::Scancode;
 use snow_core::mac::MacModel;
 use snow_core::mac::maclc::pds_iie::GamePort;
+use snow_core::mac::quadra::video_in::VideoInput;
 use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::{SerialBridgeConfig, SerialBridgeStatus};
 use snow_core::tickable::{Tickable, Ticks};
@@ -216,6 +217,8 @@ pub struct EmulatorState {
     peripheral_debug: DebuggableProperties,
     scc_tx: [VecDeque<u8>; 2],
     mouse_mode: MouseMode,
+    /// Where the picture of the video input comes from, on a machine that has one
+    video_input: VideoInput,
     /// The list of buses, as the emulator last sent it
     buses: Arc<Vec<Bus>>,
     /// The status last received of the device in each slot, by the ids of its bus and slot
@@ -308,6 +311,7 @@ impl EmulatorState {
             args.mouse_mode
         };
         self.mouse_mode = mouse_mode;
+        self.video_input = VideoInput::None;
 
         let machine = MachineConfig {
             model,
@@ -705,6 +709,13 @@ impl EmulatorState {
             return;
         };
 
+        if crate::audio_cpal::input_knocked_out_device() {
+            log::warn!(
+                "The audio device {} went away just after its input opened: sound input from the host switched off",
+                device_id
+            );
+        }
+
         let Ok(new_provider) = CpalAudioProvider::new() else {
             return;
         };
@@ -779,7 +790,10 @@ impl EmulatorState {
             .and_then(|s| s.device.as_ref())
             .and_then(|device| device.name.clone());
         let title = bus_of.map_or(bus, |b| b.title.as_str());
-        name.unwrap_or_else(|| format!("{} #{}", title, slot))
+        name.unwrap_or_else(|| match bus_of {
+            Some(b) if b.kind == BusKind::BuiltIn => b.slot_label(slot),
+            _ => format!("{} #{}", title, slot),
+        })
     }
 
     /// The devices of the buses other than SCSI, which aren't floppy drives, in the order of
@@ -912,9 +926,12 @@ impl EmulatorState {
             return false;
         };
 
-        // Find a free floppy drive
+        // Find a free floppy drive: one that takes the bitstream images, or one that reads
+        // the sectors of an 800K disk back from them
         for drive in self.floppy_slots() {
-            if drive.takes_mac_images() && drive.status.ejected {
+            let takes =
+                drive.takes_mac_images() || drive.info.blank_formats.contains(&FloppyType::Mac800K);
+            if takes && drive.status.ejected {
                 sender
                     .send(EmulatorCommand::InsertFloppyImage(
                         drive.bus,
@@ -1543,6 +1560,23 @@ impl EmulatorState {
         }
     }
 
+    pub fn video_input(&self) -> &VideoInput {
+        &self.video_input
+    }
+
+    /// Where the picture of the video input comes from
+    pub fn set_video_input(&mut self, input: VideoInput) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+        let source = match input {
+            VideoInput::Camera => crate::camera::source(),
+            _ => None,
+        };
+        self.video_input = input.clone();
+        let _ = sender.send(EmulatorCommand::SetVideoInput(input, source));
+    }
+
     pub fn save_state(&self, p: &Path, screenshot: Option<Vec<u8>>) {
         let Some(ref sender) = self.cmdsender else {
             return;
@@ -1587,6 +1621,13 @@ impl EmulatorState {
             return Ok(());
         };
         Ok(sender.send(EmulatorCommand::SerialBridgeEnable(ch, config))?)
+    }
+
+    /// Plugs a GeoPort Telecom Adapter into the modem port of a Quadra 840AV, or unplugs it
+    pub fn set_geoport(&self, on: bool) {
+        if let Some(ref sender) = self.cmdsender {
+            let _ = sender.send(EmulatorCommand::SetGeoPort(on));
+        }
     }
 
     pub fn disable_serial_bridge(&self, ch: SccCh) -> Result<()> {
@@ -1703,6 +1744,21 @@ impl EmulatorState {
         if let Some(audio_provider) = &self.audio_provider {
             audio_provider.lock().unwrap().set_mute(muted);
         }
+    }
+
+    /// Whether the machine may record from the host's sound input
+    pub fn host_sound_input(&self) -> Option<bool> {
+        #[cfg(not(feature = "audio_sdl2"))]
+        return Some(crate::audio_cpal::host_input());
+        #[cfg(feature = "audio_sdl2")]
+        None
+    }
+
+    pub fn set_host_sound_input(&self, on: bool) {
+        #[cfg(not(feature = "audio_sdl2"))]
+        crate::audio_cpal::set_host_input(on);
+        #[cfg(feature = "audio_sdl2")]
+        let _ = on;
     }
 
     pub fn audio_is_muted(&self) -> bool {

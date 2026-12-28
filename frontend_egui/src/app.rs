@@ -30,6 +30,7 @@ use snow_core::emulator::comm::{EmulatorSpeed, UserMessageType};
 use snow_core::emulator::comm::{GuestScreen, MemoryNotifierRange};
 use snow_core::emulator::save::{SaveHeader, load_state_header};
 use snow_core::mac::MacModel;
+use snow_core::mac::quadra::video_in::VideoInput;
 use snow_core::mac::scc::SccCh;
 use snow_core::mac::serial_bridge::SerialBridgeConfig;
 use snow_core::tickable::Ticks;
@@ -949,6 +950,30 @@ impl SnowGui {
                             }
                         }
                     });
+                    if self.emu.get_model() == Some(MacModel::Quadra840AV) {
+                        if let Some(mut on) = self.emu.host_sound_input()
+                            && ui
+                                .checkbox(&mut on, "Sound input from host microphone")
+                                .on_hover_text(
+                                    "Lets the Mac record from the host's default sound input. \
+                                     Off, it records silence.",
+                                )
+                                .changed()
+                        {
+                            self.emu.set_host_sound_input(on);
+                        }
+                        ui.menu_button("Video input", |ui| {
+                            let current = self.emu.video_input().clone();
+                            for input in VideoInput::iter() {
+                                if input == VideoInput::Camera && !crate::camera::available() {
+                                    continue;
+                                }
+                                if ui.radio(current == input, input.to_string()).clicked() {
+                                    self.emu.set_video_input(input);
+                                }
+                            }
+                        });
+                    }
                 }
             });
 
@@ -1044,6 +1069,18 @@ impl SnowGui {
                     |ui| {
                         ui.set_min_width(Self::SUBMENU_WIDTH);
                         ui.checkbox(&mut self.workspace.terminal_open[0], "Terminal");
+                        if self.emu.get_model() == Some(MacModel::Quadra840AV)
+                            && ui
+                                .checkbox(&mut self.workspace.geoport, "GeoPort Telecom Adapter")
+                                .on_hover_text(
+                                    "An adapter for Apple's GeoPort software (Express Modem). \
+                                     It is found and its modem starts, but no phone line is \
+                                     behind it.",
+                                )
+                                .changed()
+                        {
+                            self.emu.set_geoport(self.workspace.geoport);
+                        }
                         ui.separator();
                         self.draw_serial_bridge_menu(ui, SccCh::A);
                     },
@@ -3435,6 +3472,9 @@ impl SnowGui {
     // Only the file server updates the workspace here
     #[cfg_attr(not(feature = "afp_server"), allow(clippy::needless_pass_by_ref_mut))]
     fn apply_workspace_bridges(&mut self) {
+        if self.workspace.geoport {
+            self.emu.set_geoport(true);
+        }
         // Bridges given on the command line take precedence over the workspace
         for (idx, ch) in [SccCh::A, SccCh::B].into_iter().enumerate() {
             if self.pending_serial_bridges[idx].is_none()
