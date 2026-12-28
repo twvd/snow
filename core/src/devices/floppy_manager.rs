@@ -8,9 +8,9 @@
 //! puts disks in drives, and saves their writes to their files. It keeps the disk last ejected
 //! from each drive.
 //!
-//! A disk in a drive is in save states with its content, but not its image file: the state may be
-//! loaded on another machine, or after the file has changed. A restored disk has no file until
-//! it is saved to one.
+//! A disk in a drive, or kept for its writes, is in save states with its content, but not its image
+//! file: the state may be loaded on another machine, or after the file has changed. A restored
+//! disk has no file until it is saved to one.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -186,12 +186,14 @@ macro_rules! with_disk {
 
 /// A floppy disk in any form, as it moves between the manager and a drive. A drive holds a
 /// disk of its own form.
+#[derive(Serialize, Deserialize)]
 pub enum AnyFloppyDisk {
     /// A disk of bits, for a Mac drive
     Bits(Box<FloppyDisk<FloppyBitData>>),
     /// A disk of sectors, for a drive that reads blocks
     Sectors(Box<FloppyDisk<FloppySectorData>>),
-    /// A 5.25" disk of bits, for a 5.25" drive
+    /// A 5.25" disk of bits, for a 5.25" drive. It never has writes, so a save state has none.
+    #[serde(skip)]
     Bits525(Box<FloppyDisk<Floppy525BitData>>),
 }
 
@@ -759,23 +761,35 @@ impl FloppyManager {
         }
     }
 
-    /// The disks with writes that aren't saved, out of their drives, for the frontend to list:
-    /// the kept list, and the last ejected disks of the drives, in the order they were made
-    pub fn kept(&self) -> Vec<KeptFloppy> {
+    /// The disks with writes that aren't saved, out of their drives: the kept list, and the last
+    /// ejected disks of the drives, in the order they were made. A save state holds them.
+    pub fn list_kept_disks(&self) -> Vec<&AnyFloppyDisk> {
         let last_ejected = self.last_ejected.values().filter(|disk| disk.dirty());
-        let mut list: Vec<KeptFloppy> = self
-            .kept
-            .iter()
-            .chain(last_ejected)
+        let mut disks: Vec<_> = self.kept.iter().chain(last_ejected).collect();
+        disks.sort_by_key(|disk| disk.id());
+        disks
+    }
+
+    /// Puts the kept disks `disks` of a restored save state in the kept list, and numbers the
+    /// next blank disk past them
+    pub fn restore_kept_disks(&mut self, disks: Vec<AnyFloppyDisk>) {
+        for disk in &disks {
+            self.count_restored_blank(disk.title());
+        }
+        self.kept = disks;
+    }
+
+    /// The disks of `list_kept_disks()`, for the frontend to list
+    pub fn kept(&self) -> Vec<KeptFloppy> {
+        self.list_kept_disks()
+            .into_iter()
             .map(|disk| KeptFloppy {
                 id: disk.id(),
                 title: disk.title().to_owned(),
                 path: disk.image().map(|image| image.path().to_path_buf()),
                 can_write: disk.can_write_back(),
             })
-            .collect();
-        list.sort_by_key(|kept| kept.id);
-        list
+            .collect()
     }
 
     /// Where the disk numbered `id` is held: a kept disk, or the last ejected disk of a drive
@@ -893,8 +907,8 @@ impl FloppyManager {
         self.insert(drive, disk)
     }
 
-    /// Counts a disk of the title `title`, in a drive of a restored save state: the next blank
-    /// disk is numbered past a blank disk it numbered
+    /// Counts a disk of the title `title`, of a restored save state: the next blank disk is
+    /// numbered past a blank disk it numbered
     pub fn count_restored_blank(&mut self, title: &str) {
         if let Some(number) = title
             .strip_prefix(BLANK_TITLE)

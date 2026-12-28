@@ -758,7 +758,7 @@ impl Emulator {
             .unwrap_or_default();
         let f = File::open(path)?;
 
-        let (mut config, temp_files) = load_state_from(f, tmpdir)?;
+        let (mut config, kept_floppies, temp_files) = load_state_from(f, tmpdir)?;
         config.after_deserialize();
         // The keys and buttons held down when the state was saved are not
         // any more, or we cannot know: release them rather than leave them
@@ -803,6 +803,7 @@ impl Emulator {
         emu.share_nat();
         let buses = emu.buses();
         emu.count_restored_blanks(&buses);
+        emu.floppies.restore_kept_disks(kept_floppies);
         emu.send_buses(buses)?;
         emu.status_update()?;
 
@@ -1440,7 +1441,10 @@ impl Emulator {
         let mut f = File::create(p)?;
         let time = Instant::now();
 
-        save_state_to(&f, &mut self.config, screenshot)?;
+        // The disks the drives just ejected
+        self.update_floppies(false)?;
+        let kept_floppies = self.floppies.list_kept_disks();
+        save_state_to(&f, &mut self.config, &kept_floppies, screenshot)?;
 
         log::info!(
             "Wrote state to {} in {:?} ({} bytes)",
