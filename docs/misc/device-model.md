@@ -1389,6 +1389,7 @@ every slot, each with its state. A device in a slot is a trait object, such as a
 - The header: the version of the file format, the Mac model, the date, a screenshot, and for
   each hard disk the ids of its bus and slot and the size of its image.
 - The machine's state.
+- The floppy disks out of their drives with unsaved writes ([floppies.md](floppies.md#save-states)).
 - The image of each hard disk, one after the other.
 
 A SCSI printer that is printing a page saves the page in the same list, after the machine's

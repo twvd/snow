@@ -262,5 +262,9 @@ file, as a blank disk, and no writeback: a restored state never writes to an ima
 didn't name. "Save as..." gives the disk a new file. A DiskCopy 4.2 or 2IMG file is then written
 with a new header.
 
-The floppy manager numbers the next blank disk past the blank disks of the restored drives.
-The disks it keeps, and the disk last ejected from each drive, aren't in save states.
+The disks out of their drives with unsaved writes are in the save state too
+(`FloppyManager::list_kept_disks()`): the kept list, and the last ejected disks with writes.
+They come back in the kept list, with no file. A last ejected disk with no such writes isn't in
+the state. The disks the floppy manager held before the restore are dropped.
+
+The floppy manager numbers the next blank disk past the blank disks of the state.

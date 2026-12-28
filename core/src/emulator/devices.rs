@@ -2626,4 +2626,77 @@ mod tests {
             assert_eq!(told, dirty);
         }
     }
+
+    /// A save state holds the disks out of their drives with writes that aren't saved. They come
+    /// back with no file.
+    #[cfg(feature = "savestates")]
+    #[test]
+    fn a_save_state_holds_the_kept_floppies() {
+        use crate::devices::floppy_manager::{AnyFloppyDisk, FloppyDiskMut};
+        use snow_floppy::FloppyType;
+
+        let dir = TestDir::new("kept_state");
+        let mut emu = make(MacModel::Plus, vec![]).unwrap();
+        let buses = emu.buses();
+        let (bus, slot) = floppy_slots(&buses).next().unwrap();
+        let (bus, slot) = (bus.id.as_str(), slot.id.as_str());
+        // Many disks: the first of a file and written, then blank ones, of which one isn't written
+        let path = dir.0.join("disk.moof");
+        for number in 0..20 {
+            emu.with_floppy(bus, slot, |floppies, info, drive| {
+                floppies.insert_blank(info, drive, FloppyType::Mac800K)
+            })
+            .unwrap()
+            .unwrap();
+            if number == 0 {
+                emu.with_floppy(bus, slot, |floppies, _, drive| {
+                    floppies.save_as(drive, &path, &[])
+                })
+                .unwrap()
+                .unwrap();
+            }
+            let Some(FloppyDiskMut::Bits(disk)) = emu.floppy_in(bus, slot).unwrap().disk_mut()
+            else {
+                panic!("The drive has a disk of bits");
+            };
+            disk.dirty = number != 5;
+            emu.eject_media(bus, slot).unwrap();
+            if number < 19 {
+                emu.update_floppies(false).unwrap();
+            }
+        }
+        // The save takes the disk ejected last out of the drive itself
+        let state = dir.0.join("machine.snows");
+        emu.save_state(&state, None).unwrap();
+        let kept = emu.floppies.kept();
+        assert_eq!(kept.len(), 19);
+        assert_eq!(kept[0].path.as_ref(), Some(&path));
+        let titles = |emu: &Emulator| {
+            let kept = emu.floppies.kept().into_iter();
+            kept.map(|kept| kept.title).collect::<Vec<_>>()
+        };
+
+        // They are all there, with no file
+        let (mut restored, _) = Emulator::load_state(&state, &dir.0).unwrap();
+        assert_eq!(titles(&restored), titles(&emu));
+        let list = restored.floppies.kept();
+        assert!(list.iter().all(|kept| kept.path.is_none()));
+        let contents = emu.floppies.list_kept_disks().into_iter();
+        for (disk, saved) in contents.zip(restored.floppies.list_kept_disks()) {
+            let (AnyFloppyDisk::Bits(disk), AnyFloppyDisk::Bits(saved)) = (disk, saved) else {
+                panic!("Not disks of bits");
+            };
+            let bytes = |data| postcard::to_allocvec(data).unwrap();
+            assert!(bytes(&disk.data) == bytes(&saved.data));
+        }
+        // The next blank disk is numbered past theirs
+        restored
+            .with_floppy(bus, slot, |floppies, info, drive| {
+                floppies.insert_blank(info, drive, FloppyType::Mac800K)
+            })
+            .unwrap()
+            .unwrap();
+        let drive = restored.floppy_in(bus, slot).unwrap();
+        assert_eq!(drive.disk_mut().unwrap().title(), "Blank disk 21");
+    }
 }

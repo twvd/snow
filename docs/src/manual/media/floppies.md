@@ -95,8 +95,9 @@ has an 'Enable writeback' checkbox. A floppy with changes can't be loaded
 write-protected. Saving another floppy to the image of a kept floppy leaves the
 kept floppy with no image, and its changes: you can save it to another. The kept
 floppies stay when another machine starts: another ROM or a workspace. A floppy
-with changes still in a drive is then ejected, and kept too. The kept floppies
-aren't in save states, and are lost when you load a save state or quit Snow.
+with changes still in a drive is then ejected, and kept too. Loading a save state
+drops the kept floppies, and brings back those the state holds. They are lost
+when Snow quits.
 
 To forcibly eject a floppy, use the 'Force eject' menu item. This is equivalent
 to using a paperclip to forcibly eject a floppy on real hardware.

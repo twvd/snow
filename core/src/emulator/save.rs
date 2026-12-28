@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use binrw::io::NoSeek;
 use binrw::{BinRead, BinWrite, NullString, binrw};
 
+use crate::devices::floppy_manager::AnyFloppyDisk;
 use crate::devices::{FunctionMut, bus_id};
 use crate::emulator::EmulatorConfig;
 use crate::mac::scsi::disk_image::FileDiskImage;
@@ -131,10 +132,12 @@ fn restore_image(
     target.after_deserialize(filename)
 }
 
-/// Writes a save state to the given writer
+/// Writes a save state to the given writer: the machine, and the floppy disks `kept_floppies` that
+/// are out of its drives with writes that aren't saved
 pub(super) fn save_state_to<W: std::io::Write + std::io::Seek>(
     mut writer: W,
     config: &mut EmulatorConfig,
+    kept_floppies: &[&AnyFloppyDisk],
     screenshot: Option<Vec<u8>>,
 ) -> Result<()> {
     let compression_level = 0; // library default
@@ -167,6 +170,8 @@ pub(super) fn save_state_to<W: std::io::Write + std::io::Seek>(
         NoSeek::new(zstd::stream::Encoder::new(writer, compression_level.into())?.auto_finish());
     let mut compressor = postcard::to_io(config, compressor)?;
     END_OF_CHUNK.write(&mut compressor)?;
+    let mut compressor = postcard::to_io(kept_floppies, compressor)?;
+    END_OF_CHUNK.write(&mut compressor)?;
 
     for (bus, slot) in &slots {
         if let Some(image) = saved_image(config, bus, slot) {
@@ -178,13 +183,23 @@ pub(super) fn save_state_to<W: std::io::Write + std::io::Seek>(
     Ok(())
 }
 
-/// Loads a save state into an EmulatorConfig from a given reader. Each image of the state is
-/// written to a temporary file in `tmpdir`, which its device carries on from: the second result
-/// lists those files.
+/// Reads the mark that ends each part of a save state, and fails if it isn't there
+fn read_end_of_chunk(reader: &mut impl Read) -> Result<()> {
+    let mut mark = [0; END_OF_CHUNK.len()];
+    reader.read_exact(&mut mark)?;
+    if mark != END_OF_CHUNK {
+        bail!("Expected end of chunk but did not find it");
+    }
+    Ok(())
+}
+
+/// Loads a save state into an EmulatorConfig from a given reader. The second result is the
+/// kept floppy disks of the state. Each image of the state is written to a temporary file in
+/// `tmpdir`, which its device carries on from: the third result lists those files.
 pub(super) fn load_state_from<R: std::io::Read + std::io::Seek, P: AsRef<Path>>(
     mut reader: R,
     tmpdir: P,
-) -> Result<(EmulatorConfig, Vec<PathBuf>)> {
+) -> Result<(EmulatorConfig, Vec<AnyFloppyDisk>, Vec<PathBuf>)> {
     let header = SaveHeader::read(&mut reader)?;
 
     if header.version != HEADER_VERSION {
@@ -203,11 +218,11 @@ pub(super) fn load_state_from<R: std::io::Read + std::io::Seek, P: AsRef<Path>>(
     let (mut config, (mut decompressor, _)) =
         postcard::from_io::<EmulatorConfig, _>((decompressor, &mut buf))?;
 
-    let mut eofcbuf = [0; END_OF_CHUNK.len()];
-    decompressor.read_exact(&mut eofcbuf)?;
-    if eofcbuf != END_OF_CHUNK {
-        bail!("Expected end of chunk but did not find it");
-    }
+    read_end_of_chunk(&mut decompressor)?;
+
+    let (kept_floppies, (mut decompressor, _)) =
+        postcard::from_io::<Vec<AnyFloppyDisk>, _>((decompressor, &mut buf))?;
+    read_end_of_chunk(&mut decompressor)?;
 
     let mut temp_files = vec![];
     for (index, image) in header.images.iter().enumerate() {
@@ -231,12 +246,7 @@ pub(super) fn load_state_from<R: std::io::Read + std::io::Seek, P: AsRef<Path>>(
             &filename,
         )?;
         temp_files.push(filename);
-
-        let mut eofcbuf = [0; END_OF_CHUNK.len()];
-        decompressor.read_exact(&mut eofcbuf)?;
-        if eofcbuf != END_OF_CHUNK {
-            bail!("Expected end of chunk but did not find it");
-        }
+        read_end_of_chunk(&mut decompressor)?;
     }
 
     #[allow(clippy::unbuffered_bytes)]
@@ -244,7 +254,7 @@ pub(super) fn load_state_from<R: std::io::Read + std::io::Seek, P: AsRef<Path>>(
         bail!("Expected EOF but found more data");
     }
 
-    Ok((config, temp_files))
+    Ok((config, kept_floppies, temp_files))
 }
 
 /// Returns only the header from given state file
