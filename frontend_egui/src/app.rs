@@ -255,6 +255,8 @@ pub struct SnowGui {
     create_disk_dialog: DiskImageDialog,
     #[cfg(feature = "ethernet_nat")]
     nat_dialog: crate::dialogs::nat::NatDialog,
+    #[cfg(all(feature = "ethernet_tap", unix))]
+    vde_dialog: crate::dialogs::vde::VdeDialog,
     /// The host's DNS server, and when it was looked up (see `host_dns()`)
     #[cfg(feature = "ethernet_nat")]
     host_dns: (Option<std::time::Instant>, Option<std::net::IpAddr>),
@@ -514,6 +516,8 @@ impl SnowGui {
             create_disk_dialog: Default::default(),
             #[cfg(feature = "ethernet_nat")]
             nat_dialog: Default::default(),
+            #[cfg(all(feature = "ethernet_tap", unix))]
+            vde_dialog: Default::default(),
             #[cfg(feature = "ethernet_nat")]
             host_dns: (None, None),
             model_dialog: Default::default(),
@@ -1747,6 +1751,39 @@ impl SnowGui {
                         format!("TAP device: {}", interface.name),
                     );
                 }
+            }
+        }
+        #[cfg(all(feature = "ethernet_tap", unix))]
+        {
+            let vde_switches = snow_core::net::discover_vde_switches();
+            let current_vde = match &link_type {
+                EthernetLinkType::VdeBridge(url) => Some(url.as_str()),
+                _ => None,
+            };
+            if let Some(current) = current_vde
+                && !vde_switches.iter().any(|s| s == current)
+            {
+                let label = if current.is_empty() {
+                    "VDE: (default switch)".to_string()
+                } else {
+                    format!("VDE: {}", current)
+                };
+                ui.radio_value(
+                    &mut new_link_type,
+                    EthernetLinkType::VdeBridge(current.to_string()),
+                    label,
+                );
+            }
+            for switch in vde_switches {
+                ui.radio_value(
+                    &mut new_link_type,
+                    EthernetLinkType::VdeBridge(switch.clone()),
+                    format!("VDE: {}", switch),
+                );
+            }
+            if ui.button("VDE switch...").clicked() {
+                self.vde_dialog.open(bus, slot, current_vde.unwrap_or(""));
+                ui.close_kind(egui::UiKind::Menu);
             }
         }
 
@@ -4403,6 +4440,20 @@ impl eframe::App for SnowGui {
                     self.settings.save();
                 }
                 self.emu.set_nat_config(result.config);
+            }
+        }
+
+        // VDE switch connection dialog
+        #[cfg(all(feature = "ethernet_tap", unix))]
+        {
+            self.vde_dialog.update(ctx);
+            self.ui_active &= !self.vde_dialog.is_open();
+            if let Some(result) = self.vde_dialog.take_result() {
+                self.emu.set_eth_link(
+                    &result.bus,
+                    &result.slot,
+                    snow_core::devices::EthernetLinkType::VdeBridge(result.url),
+                );
             }
         }
 

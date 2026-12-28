@@ -53,7 +53,7 @@ features can be toggled at build time via `--features` / `--no-default-features`
 | `ethernet`                     | yes     | Ethernet emulation (DaynaPORT SCSI/Link)         | —                       |
 | `ethernet_nat`                 | yes     | Userland NAT for Ethernet                        | —                       |
 | `ethernet_nat_https_stripping` | yes     | HTTPS stripping for NAT                          | —                       |
-| `ethernet_tap`                 | yes     | tap interface support (Linux)                    | `libpnet` / raw sockets |
+| `ethernet_tap`                 | yes     | tap interface (Linux) and VDE support (Unix)     | `libpnet` / raw sockets |
 | `ethernet_raw`                 | no      | Raw Ethernet socket support                      | `libpnet` / raw sockets |
 | `printer`                      | yes     | Printer emulation (LaserWriter IISC)             | -                       |
 | `audio_sdl2`                   | no      | Uses SDL2 instead of cpal for audio (deprecated) | `libsdl2`               |

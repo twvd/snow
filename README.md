@@ -85,7 +85,7 @@ Networking and interfacing features:
 * LocalTalk over UDP
 * Ethernet, linkable to:
   * Userland NAT and HTTPS stripping
-  * tap interfaces (Linux only)
+  * tap interfaces (Linux only) and VDE switches (Linux and macOS)
 
 ## Building
 

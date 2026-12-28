@@ -5050,6 +5050,7 @@ dependencies = [
  "hex",
  "image",
  "itertools 0.13.0",
+ "libc",
  "log",
  "memmap2",
  "nix 0.29.0",

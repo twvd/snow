@@ -225,3 +225,22 @@ and extend 'SCSI Controller', 'Targets', 'ID #_n_ - Ethernet'. This will show th
 emulated adapter and some statistics on transmitted/received packets.
 
 ![Ethernet peripheral view](../../images/ethernet_debug.png)
+
+### Using VDE (Linux and macOS)
+
+On Linux and macOS hosts (and other Unix platforms), Snow can also connect an emulated Ethernet adapter to a [VDE (Virtual Distributed Ethernet)](https://github.com/virtualsquare/vde-2) switch or any `libvdeplug` URL, supporting all layer 2 and higher protocols (including EtherTalk) without requiring root privileges.
+
+Snow loads `libvdeplug` dynamically at runtime, so you only need the runtime library installed:
+
+- **Debian/Ubuntu:** `libvdeplug2` or `vdeplug`
+- **macOS (Homebrew):** `brew install vde`
+
+For example, to start an unprivileged local VDE switch:
+
+```shell
+vde_switch -sock /tmp/snow-vde.ctl
+```
+
+Running switches found in `/run`, `/var/run`, `/run/vde2`, `/var/run/vde2`, `/tmp`, `$TMPDIR`, or `$HOME/.vde2/default.switch` appear automatically under the adapter's **Link type** menu as `VDE: <path>`.
+
+To connect to a custom socket directory, a `libvdeplug` URL (such as `vde:///tmp/snow-vde.ctl` or `vxvde://239.0.0.1`), or the default switch (by leaving the field empty), select **VDE switch...** in the adapter's menu. On VDE 2 (such as Homebrew on macOS), `vde://` URLs automatically fall back to the underlying socket path.

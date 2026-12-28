@@ -310,6 +310,7 @@ pub enum EthernetLinkType {
     NATHttpsStripping,                   // The same, with HTTPS turned into HTTP for the guest
     Bridge(u32),                         // A network interface of the host, by its index
     TapBridge(String),                   // A TAP interface of the host, by its name (Linux only)
+    VdeBridge(String),                   // A VDE switch socket path or libvdeplug URL (Unix)
 }
 
 pub struct PrinterConfig {

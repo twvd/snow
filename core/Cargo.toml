@@ -22,7 +22,7 @@ ethernet_nat = ["ethernet", "dep:snow_nat"]
 ethernet_nat_https_stripping = ["ethernet_nat", "snow_nat/https_stripping"]
 # Enables MacTCP helpers in NAT (ICMP, RARP server)
 ethernet_nat_mactcp_helpers = ["ethernet_nat", "snow_nat/mactcp_helpers"]
-# Enables Ethernet bridging via TAP interface (Linux only)
+# Enables Ethernet bridging via TAP interface (Linux) or VDE switch (Unix)
 ethernet_tap = ["ethernet", "dep:tun", "nix/poll", "dep:pnet"]
 # Enables Apple LaserWriter IISC SCSI printer emulation
 printer = ["dep:image"]
@@ -87,6 +87,7 @@ tun = { version = "0.7", optional = true, default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 nix = { version = "0.29", features = ["term", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
