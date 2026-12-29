@@ -477,11 +477,20 @@ impl CompactMacBus {
     }
 
     fn iwm_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
-        self.swim.read(addr).map(u32::from)
+        if self.native_clock.is_overclocking() {
+            return self.swim.read(addr).map(u32::from);
+        }
+        let (select, data) = iwm_cycle_points(self.model);
+        self.swim.read_in_cycle(addr, select, data).map(u32::from)
     }
 
     fn iwm_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
-        self.swim.write(addr, val as Byte)
+        if self.native_clock.is_overclocking() {
+            return self.swim.write(addr, val as Byte);
+        }
+        let (select, data) = iwm_cycle_points(self.model);
+        self.swim.write_in_cycle(addr, val as Byte, select, data);
+        Some(())
     }
 
     fn via_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
@@ -1151,6 +1160,21 @@ fn region(model: MacModel, overlay: bool, addr: Address) -> Region {
     } else {
         region_plus(model, overlay, addr)
     }
+}
+
+/// When the IWM or SWIM sees an access, in its ticks into the bus cycle. Its
+/// select line falls with /AS, which the 68000 asserts in S2, one clock into
+/// the cycle. The CPU takes the read data and negates /AS on the falling edge
+/// of the clock entering S7, 3.5 clocks into it: the data is that of the last
+/// tick of the controller before then (MC68000 User's Manual, section 5.1.1,
+/// "Read Cycle"). The controller latches the address on the falling edge of
+/// its /DEV and the write data on the rising edge (IWM specification, rev 19,
+/// "Signal and Bus operation Description"). /DEV is the select line of the
+/// IWM on the Plus (BMU1 PAL, schematic 050-0159-A) and on the SE (BBU,
+/// BOMARC SE schematic), decoded from the address and /AS.
+fn iwm_cycle_points(model: MacModel) -> (Ticks, Ticks) {
+    let per_clock = swim_ticks_per_tick(model);
+    (per_clock, 7 * per_clock / 2)
 }
 
 /// IWM or SWIM ticks per C8M tick: its FCLK is C8M on the Plus (schematic

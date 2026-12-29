@@ -155,8 +155,12 @@ impl Swim {
         // Only the lower 8-bits of the databus are connected to IWM.
         // Assume the upper 8 bits are undefined.
         self.iwm_access(addr);
+        Some(self.iwm_read_register())
+    }
 
-        let val = match (self.q6, self.q7) {
+    /// The register that the state selects, as read on the bus
+    pub(super) fn iwm_read_register(&mut self) -> u8 {
+        match (self.q6, self.q7) {
             (false, false) => {
                 // Data register
                 if !self.iwm_drive_enabled() {
@@ -198,16 +202,18 @@ impl Swim {
                 warn!("IWM unknown read q6 = {:?} q7 = {:?}", self.q6, self.q7);
                 0
             }
-        };
-
-        Some(val)
+        }
     }
 
     pub(super) fn iwm_write(&mut self, addr: Address, value: Byte) {
-        const ISM_SWITCH_PATTERN: [u8; 4] = [0x57, 0x17, 0x57, 0x57];
-
         // UDS/LDS are not connected to IWM, so ignore the lower address bit here.
         self.iwm_access(addr);
+        self.iwm_write_register(value);
+    }
+
+    /// Writes the register that the state selects
+    pub(super) fn iwm_write_register(&mut self, value: Byte) {
+        const ISM_SWITCH_PATTERN: [u8; 4] = [0x57, 0x17, 0x57, 0x57];
 
         match (self.q6, self.q7, self.iwm_drive_enabled()) {
             (true, true, false) => {

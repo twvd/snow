@@ -174,6 +174,10 @@ pub struct Swim {
     /// of the base frequency (native or C16M ticks)
     last_access: Ticks,
 
+    /// Ticks the controller has already run, ahead of the machine, to act on
+    /// an access at its time in the bus cycle. The next ticks skip them.
+    ahead: Ticks,
+
     pub ca0: bool,
     pub ca1: bool,
     pub ca2: bool,
@@ -291,6 +295,7 @@ impl Swim {
             mode: Default::default(),
 
             last_access: 0,
+            ahead: 0,
 
             ca0: false,
             ca1: false,
@@ -364,6 +369,7 @@ impl Swim {
         fresh.lines_sent = self.lines_sent;
         fresh.cycles = self.cycles;
         fresh.last_access = self.last_access;
+        fresh.ahead = self.ahead;
         fresh.sel = self.sel;
         fresh.intdrive = self.intdrive;
         fresh.dbg_pc = self.dbg_pc;
@@ -656,6 +662,18 @@ impl BusMember<Address> for Swim {
 
 impl Tickable for Swim {
     fn tick(&mut self, ticks: Ticks, _: ()) -> Result<Ticks> {
+        let skipped = ticks.min(self.ahead);
+        self.ahead -= skipped;
+        if ticks > skipped {
+            self.run(ticks - skipped)?;
+        }
+        Ok(ticks)
+    }
+}
+
+impl Swim {
+    /// Runs the controller and its devices for `ticks`
+    fn run(&mut self, ticks: Ticks) -> Result<Ticks> {
         self.cycles += ticks;
         self.pending_ticks += ticks;
         if (self.sel, self.intdrive) != self.machine_lines
@@ -699,9 +717,53 @@ impl Tickable for Swim {
         }
         self.tick_no_disk(ticks)
     }
-}
 
-impl Swim {
+    /// Runs the controller `ticks` ahead of the machine
+    fn run_ahead(&mut self, ticks: Ticks) {
+        if let Err(e) = self.run(ticks) {
+            log::error!("Floppy controller: {:#}", e);
+        }
+        self.ahead += ticks;
+    }
+
+    /// A read by a bus cycle that starts now and has no wait states. The
+    /// controller acts on the address when its select line falls, `select`
+    /// ticks into the cycle, and the CPU takes the data `data` ticks into it.
+    pub fn read_in_cycle(&mut self, addr: Address, select: Ticks, data: Ticks) -> Option<u8> {
+        self.run_ahead(select);
+        let result = match self.mode {
+            SwimMode::Iwm => {
+                self.iwm_access(addr);
+                self.run_ahead(data - select);
+                Some(self.iwm_read_register())
+            }
+            SwimMode::Ism => {
+                self.run_ahead(data - select);
+                self.ism_read(addr)
+            }
+        };
+        self.update_lines();
+        result
+    }
+
+    /// The same as read_in_cycle() for a write, which the controller takes
+    /// `data` ticks into the cycle, when its select line rises
+    pub fn write_in_cycle(&mut self, addr: Address, val: u8, select: Ticks, data: Ticks) {
+        self.run_ahead(select);
+        match self.mode {
+            SwimMode::Iwm => {
+                self.iwm_access(addr);
+                self.run_ahead(data - select);
+                self.iwm_write_register(val);
+            }
+            SwimMode::Ism => {
+                self.run_ahead(data - select);
+                self.ism_write(addr, val);
+            }
+        }
+        self.update_lines();
+    }
+
     /// A tick with no disk spinning under the selected device's heads
     fn tick_no_disk(&mut self, ticks: Ticks) -> Result<Ticks> {
         if self.mode == SwimMode::Ism {
