@@ -56,16 +56,17 @@ pub enum FloppyDataRef<'a> {
 }
 
 impl<'a> FloppyDataRef<'a> {
-    /// The data as sectors: bits are decoded. Fails if a sector can't be read, as on a
-    /// copy-protected disk, which only a MOOF image holds.
+    /// The data as sectors, for a sector image: bits are decoded. Fails if a sector can't be
+    /// read, as on a copy-protected disk, or a track isn't formatted: only a MOOF image holds
+    /// such a disk.
     fn to_sectors(self) -> Result<Cow<'a, FloppySectorData>> {
-        Ok(match self {
-            Self::Bits(bits) => Cow::Owned(
-                bits.decode()
-                    .context("Only a MOOF image can hold this disk")?,
-            ),
+        const REFUSED: &str = "Only a MOOF image can hold this disk";
+        let sectors = match self {
+            Self::Bits(bits) => Cow::Owned(bits.decode().context(REFUSED)?),
             Self::Sectors(sectors) => Cow::Borrowed(sectors),
-        })
+        };
+        sectors.check_formatted().context(REFUSED)?;
+        Ok(sectors)
     }
 }
 

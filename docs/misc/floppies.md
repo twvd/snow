@@ -99,11 +99,10 @@ for the requests of the frontend that concern a floppy drive. It:
 - **converts a disk** to the form of the drive it goes in (`AnyFloppyDisk::convert_for_drive()`):
   bits are decoded into sectors, sectors encoded into bits. Its image file, title,
   write-protect, writes and writeback setting go with it. A disk on which a sector can't be read
-  stays bits, and a disk of a size the drive doesn't take is refused;
+  stays bits, and a disk of a size the drive doesn't take is refused. A blank disk stays blank;
 - **makes disks that have no file**: a blank disk of a type the drive's `FloppyInfo` lists,
-  titled "Blank disk" and its number, from 1, so that two blank disks are told apart
-  (unformatted for a drive of bits, zeros for a drive of sectors); and the disk of an image
-  built into the frontend, such as the BlueSCSI Toolbox disk;
+  unformatted, titled "Blank disk" and its number, from 1, so that two blank disks are told
+  apart; and the disk of an image built into the frontend, such as the BlueSCSI Toolbox disk;
 - **saves a disk to a new file** (`FloppyDiskMut::save_as()`), for "Save as...": the extension
   of the file picks its format, MOOF with none (`files::create()`, `files::SAVE_FORMATS`). The
   new file becomes the disk's file: its later writes, and its writebacks, go there, and the file
@@ -137,11 +136,15 @@ The `floppy` crate holds what isn't tied to a drive:
   two-sided drive writes there, and only a 400K drive lacks the upper head. An 800K disk
   formatted again on one side keeps its old sectors on side 1, as a real one does: the format
   byte says not to read them. `decode()` checks each sector as a drive does, and fails if one
-  can't be read, as on a track of copy protection. The decoders are in `macformat.rs` (GCR) and
-  `mfmformat.rs` (MFM).
+  can't be read, as on a track of copy protection. A disk with no sector at all is a blank one.
+  The decoders are in `macformat.rs` (GCR) and `mfmformat.rs` (MFM).
 - **`FloppySectorData`** (`sectors.rs`): floppy data as the data of its sectors, in logical
   order, with the tags of a GCR disk, its type and its title. It holds no bit cells, so what
-  only the tracks hold, such as copy protection, isn't there. `encode()` turns it into a
+  only the tracks hold, such as copy protection, isn't there. It knows which tracks are
+  formatted: on a blank disk (`new_blank()`), none is, until the guest formats it. A drive must
+  report an error for a sector of an unformatted track (`is_sector_formatted()`), as a real one
+  finds no sector there. Images of the sector formats are always formatted, and a disk with an
+  unformatted track can't be saved in them (`check_formatted()`). `encode()` turns it into a
   `FloppyBitData`: GCR for 400K and 800K disks, MFM (through the optional fluxfox library) for
   720K and 1.44MB disks. A 720K disk can't be saved as MOOF, whose reference has no 720K disk
   type.
@@ -214,10 +217,11 @@ The Apple IIe Card for the LC adds two kinds of drive, on its own bus (`Floppy:P
 
 - **The UniDisk 3.5** reads and writes 512-byte blocks, not bit cells. It takes a 400K or 800K
   disk of sectors from the manager, from the same images as a Mac drive. It reads the tags of a
-  sector as zeros, and drops the tags the guest writes. Each write sets the disk's `dirty` and
-  `written`. It has no motor to stop: a writeback is due a second after the last write, or when the
-  disk leaves the drive. The guest ejects the disk with the CONTROL command; the manager then keeps
-  it as any ejected disk.
+  sector as zeros, and drops the tags the guest writes. A block of an unformatted track is error
+  `$27`. The FORMAT command formats both sides, so any disk becomes an 800K one. Each write sets
+  the disk's `dirty` and `written`. It has no motor to stop: a writeback is due a second after the
+  last write, or when the disk leaves the drive. The guest ejects the disk with the CONTROL
+  command; the manager then keeps it as any ejected disk.
 - **The 5.25" Disk II drive** reads the bit cells of a 5.25" disk. Its head stops on
   quarter-tracks, and each disk has its own bit rate, so its floppy data is its own type,
   `Floppy525BitData` (`floppy/src/bits525.rs`), never converted to or from the other forms. It

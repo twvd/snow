@@ -1374,10 +1374,29 @@ mod tests {
         assert!(sectors.writeback);
 
         // A disk on which a sector can't be read stays bits
-        let blank = AnyFloppyDisk::Bits(Box::new(blank("blank", false)));
-        let Err((AnyFloppyDisk::Bits(_), _)) = blank.convert_for_drive(FloppyForm::Sectors) else {
+        let mut damaged = sectors.data.encode().unwrap();
+        for i in 2000..2008 {
+            let bit = damaged.get_track_bit(0, 3, i);
+            damaged.set_track_bit(0, 3, i, !bit);
+        }
+        let damaged = AnyFloppyDisk::Bits(Box::new(FloppyDisk::bits(damaged, None, false)));
+        let Err((AnyFloppyDisk::Bits(_), _)) = damaged.convert_for_drive(FloppyForm::Sectors)
+        else {
             panic!("Converted");
         };
+
+        // A blank disk stays blank, there and back
+        let blank = AnyFloppyDisk::Bits(Box::new(blank("blank", false)));
+        let blank = blank.convert_for_drive(FloppyForm::Sectors).ok().unwrap();
+        let AnyFloppyDisk::Sectors(sectors) = &blank else {
+            panic!("Not sectors");
+        };
+        assert!(!sectors.data.is_sector_formatted(0));
+        let blank = blank.convert_for_drive(FloppyForm::Bits).ok().unwrap();
+        let AnyFloppyDisk::Bits(bits) = &blank else {
+            panic!("Not bits");
+        };
+        assert!(!bits.data.decode().unwrap().is_sector_formatted(0));
     }
 
     #[test]

@@ -254,12 +254,8 @@ impl Diskcopy42 {
             format: raw.format,
             trailer: data[cursor.position() as usize..].to_vec(),
         };
-        let sectors = FloppySectorData {
-            floppy_type: floppytype,
-            data: raw.data,
-            tags: raw.tags,
-            title,
-        };
+        let mut sectors = FloppySectorData::new(&raw.data, &title)?;
+        sectors.tags = raw.tags;
         Ok((sectors, header))
     }
 
