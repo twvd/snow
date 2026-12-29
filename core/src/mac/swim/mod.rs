@@ -1106,11 +1106,50 @@ mod tests {
     fn iwm_flux_track_bit_for_bit() {
         let mut swim = swim_with(DriveType::GCR800K, flux_image());
         swim.read(ENABLE);
-        // More than a turn: 20000 transitions of 28 ticks on average
+        // More than a turn: 20000 transitions of 28 flux ticks on average, 56 ticks of the
+        // controller
         assert_eq!(
-            iwm_read(&mut swim, 700_000),
-            (4671, 4_005_945_229_481_203_460)
+            iwm_read(&mut swim, 1_400_000),
+            (4671, 11_028_963_911_143_296_831)
         );
+    }
+
+    #[test]
+    fn flux_track_turns_at_its_recorded_speed() {
+        for rate in [7_833_600, 15_667_200, 16_000_000] {
+            let mut swim = Swim::new(false, rate).with_drives(&[DriveType::GCR800K]);
+            swim.drive(0)
+                .disk_insert(FloppyDisk::bits(flux_image(), None, false));
+            swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+            swim.drive(0).not_ready = 0;
+            swim.read(ENABLE);
+            // The first transition passes at the first tick
+            swim.tick(1, ()).unwrap();
+            let start = swim.drive(0).stream.track_position;
+            let mut ticks: Ticks = 0;
+            while swim.drive(0).stream.track_position != start + 1000 {
+                swim.tick(1, ()).unwrap();
+                ticks += 1;
+            }
+            // The transition at a position passes the length of the next one later
+            let flux: Ticks = (start..start + 1000)
+                .map(|n| {
+                    Ticks::from(
+                        swim.drive(0)
+                            .stream
+                            .floppy()
+                            .unwrap()
+                            .get_track_transition(0, TRACK, n) as u16,
+                    )
+                })
+                .sum();
+            // 125 ns each
+            let expected = flux * rate / 8_000_000;
+            assert!(
+                ticks.abs_diff(expected) <= 1,
+                "{rate}: {ticks} ticks, {expected} expected"
+            );
+        }
     }
 
     #[test]

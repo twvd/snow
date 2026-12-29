@@ -346,7 +346,7 @@ impl SwimChip {
         // The time since the last transition, or since the bit cell timer started again
         let mut since = stream.transition_ticks();
         if let Some(entered) = self.read_entered.take() {
-            since = since.min((cycles - entered).try_into().unwrap_or(i16::MAX));
+            since = since.min(stream.flux_ticks_in(cycles - entered));
         }
 
         // Check bit cell window

@@ -2,12 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use snow_floppy::bits525::CELLS;
-use snow_floppy::flux::FluxTicks;
+use snow_floppy::flux::{FluxTicks, NS_PER_TICK};
 use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, TrackLength, TrackType};
 
 use super::WeakBitRng;
 use crate::devices::floppy_manager::FloppyDisk;
 use crate::tickable::Ticks;
+
+/// Flux ticks per second
+const FLUX_TICK_RATE: i64 = 1_000_000_000 / NS_PER_TICK as i64;
 
 /// The disk of a stream
 // A Mac disk image is much the larger of the two. It stays in line: a Box would add a pointer
@@ -92,8 +95,13 @@ pub struct FloppyStream {
     /// Amount of flux ticks for current transition (for flux tracks)
     pub(super) flux_ticks: FluxTicks,
 
-    /// Amount of flux ticks left for current transition (for flux tracks)
-    pub(super) flux_ticks_left: FluxTicks,
+    /// Time left to the current transition (for flux tracks), in a unit that both clocks
+    /// count whole: a tick of the controller is `FLUX_TICK_RATE` of it, and a flux tick
+    /// `tick_rate`
+    pub(super) flux_left: i64,
+
+    /// Ticks of the controller per second
+    pub(super) tick_rate: Ticks,
 
     head_bit: [bool; 2],
 
@@ -130,7 +138,8 @@ impl FloppyStream {
             not_ready: false,
             double_sided,
             flux_ticks: 0,
-            flux_ticks_left: 0,
+            flux_left: 0,
+            tick_rate: FLUX_TICK_RATE as Ticks,
             head_bit: [false; 2],
             empty_cells: 0,
             weak_bit_rng: WeakBitRng::default(),
@@ -410,20 +419,27 @@ impl FloppyStream {
     /// (flux tracks)
     #[inline]
     pub fn ticks_to_transition(&self) -> Ticks {
-        self.flux_ticks_left.max(1) as Ticks
+        (self.flux_left.max(1) as u64).div_ceil(FLUX_TICK_RATE as u64) as Ticks
     }
 
     /// Advances towards the next flux transition. Returns true when it passes under the head.
     #[inline]
     pub fn advance_flux(&mut self, head: usize, ticks: Ticks) -> bool {
-        self.flux_ticks_left -= ticks as i16;
+        self.flux_left -= ticks as i64 * FLUX_TICK_RATE;
 
         // Not sure how long this should be?
-        if self.flux_ticks_left < self.flux_ticks - 20 {
+        let tick_rate = self.tick_rate as i64;
+        if self.flux_left < (i64::from(self.flux_ticks) - 20) * tick_rate {
             self.head_bit[head] = false;
         }
 
-        self.flux_ticks_left <= 0
+        self.flux_left <= 0
+    }
+
+    /// Converts ticks of the controller to flux ticks
+    pub fn flux_ticks_in(&self, ticks: Ticks) -> FluxTicks {
+        let flux = ticks as i64 * FLUX_TICK_RATE / self.tick_rate as i64;
+        flux.try_into().unwrap_or(FluxTicks::MAX)
     }
 
     /// Gets the amount of ticks from the last flux transition to the current one
@@ -449,6 +465,7 @@ impl FloppyStream {
         let position = (self.track_position + 1) % tlen;
         self.flux_ticks = floppy.get_track_transition(head, self.track, position);
         self.track_position = position;
-        self.flux_ticks_left = self.flux_ticks;
+        // The time past the last transition counts towards this one
+        self.flux_left += i64::from(self.flux_ticks) * self.tick_rate as i64;
     }
 }

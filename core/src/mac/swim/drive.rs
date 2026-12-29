@@ -525,7 +525,7 @@ impl FloppyDrive {
         }
 
         self.stream.flux_ticks = 0;
-        self.stream.flux_ticks_left = 0;
+        self.stream.flux_left = 0;
 
         // * The Mac ROM runs a 434 cycle wait loop with a limit of 80,
         //   meaning we have 34720 cycles, around 4.34ms (on Mac Plus).
@@ -876,7 +876,10 @@ impl DeviceOps for FloppyDrive {
             dbgprop_udec!("Track RPM", self.get_track_rpm()),
             dbgprop_udec!("Ticks per bit", self.get_ticks_per_bit()),
             dbgprop_sdec!("Flux transition len", self.stream.flux_ticks.into()),
-            dbgprop_sdec!("Flux transition left", self.stream.flux_ticks_left.into()),
+            dbgprop_sdec!(
+                "Flux transition left",
+                self.stream.flux_left / self.stream.tick_rate as i64
+            ),
             dbgprop_udec!("PWM dutycycle", self.pwm_dutycycle),
         ]
     }
@@ -887,6 +890,7 @@ impl SwimBusDevice for FloppyDrive {
     fn connected(&mut self, connector: usize, tick_rate: Ticks) {
         self.idx = connector;
         self.base_frequency = tick_rate;
+        self.stream.tick_rate = tick_rate;
     }
 
     fn set_lines(&mut self, _lines: u8) {}
