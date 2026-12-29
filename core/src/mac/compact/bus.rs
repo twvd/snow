@@ -661,6 +661,23 @@ impl CompactMacBus {
         (waits, end)
     }
 
+    /// Wait states of an SCC access on the Macintosh 128K, 512K and Plus. The
+    /// timing PAL asserts /DTACK for it at one point of its 8-clock cycle:
+    /// the end of the RAM cycle that is the CPU's during the visible part of
+    /// a line. The access waits for it, with at least one wait state.
+    ///
+    /// No public manual gives this. The Guide to the Macintosh Family
+    /// Hardware, 1990, says only that a word access to the SCC shifts the
+    /// phase of the processor clock on these models. A timing program
+    /// measures it on a real Plus, and the equations of the timing PAL, the
+    /// same on the 128K, 512K and Plus, give the same.
+    fn plus_scc_waits(&self, acc: &BusAccess<Bus68000>) -> Ticks {
+        let now = self.native_clock.native_ticks();
+        self.native_clock.native_waits(acc, |start| {
+            now + self.video.plus_scc_cycle_end(start - now)
+        })
+    }
+
     /// A VPA cycle is synchronous with the E clock. Once the CPU has seen
     /// /VPA, it waits for E to be low, and the device transfers while E is
     /// high: the cycle ends with E, when the VIA ticks. In time from that
@@ -699,7 +716,10 @@ impl CompactMacBus {
                 }
                 response
             }
-            Region::Scc => self.scc_cycle(acc, w),
+            Region::Scc => {
+                let w = self.plus_scc_waits(&acc);
+                self.scc_cycle(acc, w)
+            }
             // On the lower byte lane, at odd addresses
             Region::Iwm => {
                 let hold = self.swim.hold(&self.native_clock);

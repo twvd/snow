@@ -231,6 +231,17 @@ impl Video {
         (visible && x % 16 == 8) || x == H_DOTS as u64 - 8
     }
 
+    /// On the Macintosh 128K, 512K and Plus: CPU clocks from now to the end
+    /// of an SCC access starting `cycles` clocks from now. The SCC does not
+    /// use the RAM, but its access ends with a RAM cycle that is the CPU's on
+    /// a visible line, such as the one at dot 0 or 16 (see
+    /// se_ram_cycle_end()), in the blanking too. It takes at least one wait
+    /// state.
+    pub fn plus_scc_cycle_end(&self, cycles: Ticks) -> Ticks {
+        let dots = (self.dots + 2 * cycles + 2).next_multiple_of(16) + 8;
+        (dots - self.dots) / 2
+    }
+
     /// Gets the current active scanline
     pub fn get_scanline(&self) -> usize {
         (self.dots / H_DOTS as u64).try_into().unwrap()
@@ -527,6 +538,19 @@ mod tests {
         assert_eq!(v.plus_ram_cycle_end(2), 12);
         assert_eq!(v.plus_ram_cycle_end(8), 12);
         assert_eq!(v.plus_ram_cycle_end(10), 20);
+    }
+
+    #[test]
+    fn plus_scc_cycles() {
+        let mut v = Video::default();
+        // 8 wait states down to 1, on an 8-cycle grid
+        assert_eq!(v.plus_scc_cycle_end(0), 12);
+        assert_eq!(v.plus_scc_cycle_end(7), 12);
+        assert_eq!(v.plus_scc_cycle_end(8), 20);
+        // The same on a visible line, where it ends with a CPU RAM cycle
+        v.tick(FRAME_VISIBLE_OFFSET as Ticks, ()).unwrap();
+        assert_eq!(v.plus_scc_cycle_end(0), 12);
+        assert_eq!(v.plus_scc_cycle_end(8), 20);
     }
 
     #[test]
