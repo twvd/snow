@@ -720,6 +720,9 @@ impl Swim {
 
     /// Runs the controller `ticks` ahead of the machine
     fn run_ahead(&mut self, ticks: Ticks) {
+        if ticks == 0 {
+            return;
+        }
         if let Err(e) = self.run(ticks) {
             log::error!("Floppy controller: {:#}", e);
         }
@@ -729,13 +732,24 @@ impl Swim {
     /// A read by a bus cycle that starts now and has no wait states. The
     /// controller acts on the address when its select line falls, `select`
     /// ticks into the cycle, and the CPU takes the data `data` ticks into it.
+    ///
+    /// Returns None when the controller leaves the data bus undriven: in IWM
+    /// mode, at an address that only sets a state bit high. The IWM's A0
+    /// (A9 here) is also its /READ input: it drives the register that the
+    /// state selects only when A0 is low (IWM specification, rev 19, "Signal
+    /// and Bus operation Description"). A real Macintosh SE reads the last
+    /// value on the bus there.
     pub fn read_in_cycle(&mut self, addr: Address, select: Ticks, data: Ticks) -> Option<u8> {
         self.run_ahead(select);
         let result = match self.mode {
             SwimMode::Iwm => {
                 self.iwm_access(addr);
                 self.run_ahead(data - select);
-                Some(self.iwm_read_register())
+                if addr & (1 << 9) == 0 {
+                    Some(self.iwm_read_register())
+                } else {
+                    None
+                }
             }
             SwimMode::Ism => {
                 self.run_ahead(data - select);
@@ -1443,6 +1457,15 @@ mod tests {
             *notes[1].lock().unwrap(),
             ["connected 1 16000000", "tick 5", "lines 1011"]
         );
+    }
+
+    #[test]
+    fn an_access_with_a9_high_leaves_the_bus_undriven() {
+        let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
+        assert_eq!(swim.read_in_cycle(Q6H, 2, 7), None);
+        assert!(swim.q6);
+        // The status register, now that Q6 is high
+        assert_eq!(swim.read_in_cycle(Q7L, 2, 7), Some(swim.chip.iwm_status.0));
     }
 
     #[test]

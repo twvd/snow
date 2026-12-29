@@ -477,11 +477,18 @@ impl CompactMacBus {
     }
 
     fn iwm_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
-        if self.native_clock.is_overclocking() {
-            return self.swim.read(addr).map(u32::from);
-        }
-        let (select, data) = iwm_cycle_points(self.model);
-        self.swim.read_in_cycle(addr, select, data).map(u32::from)
+        let (select, data) = if self.native_clock.is_overclocking() {
+            (0, 0)
+        } else {
+            iwm_cycle_points(self.model)
+        };
+        // An undriven data bus keeps the last value on its lane
+        let undriven = self.openbus[1];
+        let value = self
+            .swim
+            .read_in_cycle(addr, select, data)
+            .unwrap_or(undriven);
+        Some(value.into())
     }
 
     fn iwm_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
