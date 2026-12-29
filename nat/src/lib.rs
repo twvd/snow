@@ -547,6 +547,9 @@ impl VirtualDevice {
     }
 
     /// Check for IPv4 packets that the NAT gateway should not handle.
+    /// Filters UDP and TCP packets in Ethernet broadcast frames: a router must not forward them
+    /// (RFC 1812, 5.3.4). The emulated system may have another netmask than the gateway, and so
+    /// another broadcast address.
     /// Filters UDP packets that would cause OS bind/connect errors:
     ///   - src IP 0.0.0.0 (mostly BOOTP requests for MacTCP)
     ///   - broadcasts (255.255.255.255, and to the gateway's subnet)
@@ -570,7 +573,14 @@ impl VirtualDevice {
             Err(_) => return false,
         };
 
-        if ipv4_packet.next_header() != IpProtocol::Udp {
+        let protocol = ipv4_packet.next_header();
+        if eth_frame.dst_addr().is_broadcast()
+            && matches!(protocol, IpProtocol::Udp | IpProtocol::Tcp)
+        {
+            return true;
+        }
+
+        if protocol != IpProtocol::Udp {
             return false;
         }
 
@@ -2719,6 +2729,19 @@ mod tests {
         assert!(device.needs_filtering(&udp_frame([255, 255, 255, 255], 7779)));
         assert!(device.needs_filtering(&udp_frame([10, 255, 255, 255], 7779)));
         assert!(!device.needs_filtering(&udp_frame([10, 1, 1, 13], 7779)));
+    }
+
+    /// The guest's broadcast address isn't the gateway's when their netmasks differ:
+    /// 192.168.1.255 for a guest on 192.168.1.0/24, 10.255.255.255 for the gateway here
+    #[test]
+    fn an_ethernet_broadcast_is_never_routed() {
+        const DST: [u8; 4] = [192, 168, 1, 255];
+        for frame in [udp_frame(DST, 7779), tcp_syn_frame(DST, 80)] {
+            assert_eq!(send(frame.clone()), (false, vec![]));
+            let mut broadcast = frame;
+            broadcast[..6].fill(0xFF);
+            assert_eq!(send(broadcast), (true, vec![]));
+        }
     }
 
     #[test]
