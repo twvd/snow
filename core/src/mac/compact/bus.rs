@@ -700,8 +700,12 @@ impl CompactMacBus {
     }
 
     /// An access to the other devices takes native time: it starts on a
-    /// native tick
+    /// native tick. The devices are ticked up to its start first, so that
+    /// they see it when it happens.
     fn io_access(&mut self, acc: BusAccess<Bus68000>, region: Region) -> BusResponse {
+        if acc.pending > 0 {
+            return BusResponse::Stall(0);
+        }
         let w = match self.native_clock.device_sync(&acc) {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
