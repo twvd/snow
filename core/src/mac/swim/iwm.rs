@@ -155,16 +155,21 @@ impl Swim {
         // Only the lower 8-bits of the databus are connected to IWM.
         // Assume the upper 8 bits are undefined.
         self.iwm_access(addr);
-        Some(self.iwm_read_register())
+        Some(self.iwm_read_register(false))
     }
 
-    /// The register that the state selects, as read on the bus
-    pub(super) fn iwm_read_register(&mut self) -> u8 {
+    /// The register that the state selects, as read on the bus. `timed`: the controller
+    /// has been run up to the time of the read, so that the data register can keep its
+    /// byte for the time the IWM does. Otherwise a read of the data register takes its
+    /// byte.
+    pub(super) fn iwm_read_register(&mut self, timed: bool) -> u8 {
         match (self.q6, self.q7) {
             (false, false) => {
                 // Data register
                 if !self.iwm_drive_enabled() {
                     0xFF
+                } else if timed {
+                    self.iwm_read_data()
                 } else {
                     std::mem::replace(&mut self.chip.datareg, 0)
                 }
@@ -203,6 +208,20 @@ impl Swim {
                 0
             }
         }
+    }
+
+    /// Reads the data register. A read that sees bit 7 set clears that bit 14 FCLK
+    /// periods later (IWM specification, rev 19, page 3), and only that bit, as a real
+    /// Macintosh SE shows. A byte that comes in before then stays.
+    fn iwm_read_data(&mut self) -> u8 {
+        if self.chip.datareg_clear.is_some_and(|at| self.cycles >= at) {
+            self.chip.datareg &= 0x7F;
+            self.chip.datareg_clear = None;
+        }
+        if self.chip.datareg & 0x80 != 0 && self.chip.datareg_clear.is_none() {
+            self.chip.datareg_clear = Some(self.cycles + 14);
+        }
+        self.chip.datareg
     }
 
     pub(super) fn iwm_write(&mut self, addr: Address, value: Byte) {
@@ -274,6 +293,7 @@ impl SwimChip {
             // Because the Mac uses GCR encoding, the most significant bit is always set in
             // any valid data.
             self.datareg = self.shdata;
+            self.datareg_clear = None;
             self.shdata = 0;
         }
     }

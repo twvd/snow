@@ -243,6 +243,8 @@ struct SwimChip {
     iwm_mode: IwmMode,
     shdata: u8,
     datareg: u8,
+    /// When bit 7 of the data register clears, after a read that saw it set
+    datareg_clear: Option<Ticks>,
     write_shift: u8,
     write_pos: usize,
     write_buffer: Option<u8>,
@@ -312,6 +314,7 @@ impl Swim {
 
                 shdata: 0,
                 datareg: 0,
+                datareg_clear: None,
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
@@ -519,6 +522,7 @@ impl Swim {
         // Reading: a byte of the device goes to the data register
         if let Some(byte) = device.read_byte(ticks) {
             self.chip.datareg = byte;
+            self.chip.datareg_clear = None;
         }
     }
 
@@ -746,7 +750,7 @@ impl Swim {
                 self.iwm_access(addr);
                 self.run_ahead(data - select);
                 if addr & (1 << 9) == 0 {
-                    Some(self.iwm_read_register())
+                    Some(self.iwm_read_register(true))
                 } else {
                     None
                 }
@@ -1457,6 +1461,19 @@ mod tests {
             *notes[1].lock().unwrap(),
             ["connected 1 16000000", "tick 5", "lines 1011"]
         );
+    }
+
+    #[test]
+    fn a_read_in_a_bus_cycle_clears_only_bit_7_later() {
+        let (mut swim, _) = swim_with_chain();
+        swim.read(EXTDRIVEH);
+        swim.read(ENABLE);
+        swim.tick(1, ()).unwrap();
+        assert_eq!(swim.read_in_cycle(Q6L, 0, 0), Some(0xC5));
+        swim.tick(13, ()).unwrap();
+        assert_eq!(swim.read_in_cycle(Q6L, 0, 0), Some(0xC5));
+        swim.tick(1, ()).unwrap();
+        assert_eq!(swim.read_in_cycle(Q6L, 0, 0), Some(0x45));
     }
 
     #[test]
