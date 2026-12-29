@@ -245,6 +245,8 @@ struct SwimChip {
     datareg: u8,
     /// When bit 7 of the data register clears, after a read that saw it set
     datareg_clear: Option<Ticks>,
+    /// When the IWM entered the read state, until its bit cell timer starts again
+    read_entered: Option<Ticks>,
     write_shift: u8,
     write_pos: usize,
     write_buffer: Option<u8>,
@@ -315,6 +317,7 @@ impl Swim {
                 shdata: 0,
                 datareg: 0,
                 datareg_clear: None,
+                read_entered: None,
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
@@ -713,7 +716,11 @@ impl Swim {
                 // Advance read/write operation
                 let head = stream.head(self.sel);
                 match self.mode {
-                    SwimMode::Iwm => self.chip.iwm_tick(stream, head, ticks, self.cycles)?,
+                    SwimMode::Iwm => {
+                        let reading = !self.q6 && !self.q7;
+                        self.chip
+                            .iwm_tick(stream, head, ticks, self.cycles, reading)?;
+                    }
                     SwimMode::Ism => self.chip.ism_tick(stream, head, ticks)?,
                 }
                 return Ok(ticks);
@@ -1036,7 +1043,7 @@ mod tests {
 
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11662, 2_353_383_110_320_722_410)
+            (11662, 15_522_671_121_563_530_733)
         );
     }
 

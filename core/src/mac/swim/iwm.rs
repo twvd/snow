@@ -98,6 +98,14 @@ impl Swim {
 
     /// A memory-mapped I/O address was accessed
     pub(super) fn iwm_access(&mut self, offset: Address) {
+        let reading = !self.q6 && !self.q7;
+        self.iwm_set_state_bit(offset);
+        if !reading && !self.q6 && !self.q7 {
+            self.chip.read_entered = Some(self.cycles);
+        }
+    }
+
+    fn iwm_set_state_bit(&mut self, offset: Address) {
         match (offset >> 9) & 0x0F {
             0 => self.ca0 = false,
             1 => self.ca0 = true,
@@ -182,11 +190,6 @@ impl Swim {
                     .iwm_status
                     .set_mode_low(self.chip.iwm_mode.mode_low());
                 self.chip.iwm_status.set_enable(self.iwm_drive_enabled());
-
-                // Reading status clears the shifter
-                // (used in copy protections)
-                self.chip.shdata = 0;
-
                 self.chip.iwm_status.0
             }
             (false, true) => {
@@ -304,14 +307,20 @@ impl SwimChip {
         head: usize,
         ticks: Ticks,
         cycles: Ticks,
+        reading: bool,
     ) -> Result<()> {
         // Run up to each flux transition within the ticks in turn
         let mut left = ticks;
         while left > 0 {
             let step = left.min(stream.ticks_to_transition());
             left -= step;
-            if stream.advance_flux(head, step) {
+            if !stream.advance_flux(head, step) {
+                continue;
+            }
+            if reading {
                 self.iwm_flux_transition(stream, head, cycles - left);
+            } else {
+                stream.next_transition(head);
             }
         }
 
@@ -334,10 +343,16 @@ impl SwimChip {
         // physical movement of the disk donut.
         let jitter = -3 + (cycles % 6) as i16;
 
+        // The time since the last transition, or since the bit cell timer started again
+        let mut since = stream.transition_ticks();
+        if let Some(entered) = self.read_entered.take() {
+            since = since.min((cycles - entered).try_into().unwrap_or(i16::MAX));
+        }
+
         // Check bit cell window
         // TODO incorporate actual drive speed from PWM on 128K/512K?
         if let Some(time) = FluxTransitionTime::from_ticks_ex(
-            stream.transition_ticks() + jitter,
+            since + jitter,
             self.iwm_mode.fast(),
             self.iwm_mode.speed(),
         ) {
@@ -359,20 +374,54 @@ impl SwimChip {
         stream: &mut FloppyStream,
         head: usize,
         ticks: Ticks,
+        cycles: Ticks,
+        reading: bool,
     ) -> Result<()> {
         self.bit_cycles += ticks;
         while self.bit_cycles >= stream.ticks_per_bit() {
             self.bit_cycles -= stream.ticks_per_bit();
-            self.iwm_tick_bit(stream, head)?;
+            let cell_end = cycles - self.bit_cycles;
+            self.iwm_tick_bit(stream, head, reading, cell_end)?;
         }
         Ok(())
     }
 
+    /// Whether the bit of a cell that ends at `cell_end` reaches the shift register. The IWM
+    /// reads only in the read state. When it enters that state, its bit cell timer starts
+    /// again: a 1 in the cell in progress counts only if its transition, in the middle of
+    /// the cell, is still to come.
+    fn iwm_bit_reaches_shifter(
+        &mut self,
+        stream: &FloppyStream,
+        bit: bool,
+        reading: bool,
+        cell_end: Ticks,
+    ) -> bool {
+        if !reading {
+            return false;
+        }
+        let cell = stream.ticks_per_bit();
+        match self.read_entered.take() {
+            Some(entered) if entered > cell_end.saturating_sub(cell) => {
+                bit && cell_end - cell / 2 >= entered
+            }
+            _ => true,
+        }
+    }
+
     /// Moves the head over one bit cell
-    fn iwm_tick_bit(&mut self, stream: &mut FloppyStream, head: usize) -> Result<()> {
+    fn iwm_tick_bit(
+        &mut self,
+        stream: &mut FloppyStream,
+        head: usize,
+        reading: bool,
+        cell_end: Ticks,
+    ) -> Result<()> {
         // Progress the head over the track
         let bit = stream.next_bit(head);
-        self.iwm_shift_bit(bit);
+        if self.iwm_bit_reaches_shifter(stream, bit, reading, cell_end) {
+            self.iwm_shift_bit(bit);
+        }
 
         if self.write_pos == 0 && self.write_buffer.is_some() {
             // Write idle and new data in write FIFO, start writing 8 new bits
@@ -395,17 +444,18 @@ impl SwimChip {
     }
 
     /// Advances the read/write operation on the disk under the head, by `ticks` up to the
-    /// time `cycles`
+    /// time `cycles`. `reading`: the IWM is in the read state, with L6 and L7 low.
     pub(super) fn iwm_tick(
         &mut self,
         stream: &mut FloppyStream,
         head: usize,
         ticks: Ticks,
         cycles: Ticks,
+        reading: bool,
     ) -> Result<()> {
         match stream.track_type(head) {
-            TrackType::Bitstream => self.iwm_tick_bitstream(stream, head, ticks),
-            TrackType::Flux => self.iwm_tick_flux(stream, head, ticks, cycles),
+            TrackType::Bitstream => self.iwm_tick_bitstream(stream, head, ticks, cycles, reading),
+            TrackType::Flux => self.iwm_tick_flux(stream, head, ticks, cycles, reading),
         }
     }
 }
