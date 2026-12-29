@@ -769,6 +769,10 @@ impl Psc {
                     } else {
                         base
                     };
+                    // The control register's set bit shows the block the DMA is in: the
+                    // driver's interrupt code reads it to tell the DSP which block is done
+                    self.dma_ctrl[c] =
+                        (self.dma_ctrl[c] & !CTRL_SET) | u16::from(self.circ_second[c]);
                     let set = &mut self.dma_sets[c][0];
                     set.addr = addr;
                     set.count = count;

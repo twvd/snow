@@ -35,8 +35,14 @@ const STREAM_RATE: Ticks = 32000;
 /// Bytes the receiver may hold before the adapter waits for the Mac to take them
 const RX_ROOM: usize = 16;
 
-/// Bytes the adapter's clock lets out that the Mac hasn't sent yet, at most
+/// Bytes the adapter's clock lets out that the Mac hasn't sent yet, at most, before the
+/// Mac's stream comes
 const TX_CREDIT_MAX: u32 = 64;
+
+/// The same once the Mac sends its stream: a second. When the machine falls behind, the
+/// frames and the bytes they are due catch up at once, and the Mac's DMA must take all of
+/// them, or its block switches would move in the frames, to where the DSP writes.
+const TX_CREDIT_LATE: u32 = STREAM_RATE as u32;
 
 /// The ID packet, waiting for the driver to look for it, or when it goes out
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,7 +678,12 @@ impl GeoPortAdapter {
                     due += 1;
                 }
             }
-            self.tx_credit = (self.tx_credit + due).min(TX_CREDIT_MAX);
+            let max = if self.tx_pos.is_some() {
+                TX_CREDIT_LATE
+            } else {
+                TX_CREDIT_MAX
+            };
+            self.tx_credit = (self.tx_credit + due).min(max);
             // The line: 4-byte frames at 8 kHz, the other channel's sample (silent), then
             // the line's, 16-bit big-endian
             let room = RX_ROOM.saturating_sub(rx_held + out.len());
