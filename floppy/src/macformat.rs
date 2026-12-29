@@ -25,9 +25,6 @@ impl<'a> MacFormatEncoder<'a> {
         0xED, 0xEE, 0xEF, 0xF2, 0xF3, 0xF4, 0xf5, 0xF6, 0xF7, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
     ];
 
-    /// Sectors/track per speed group
-    const SECTORS_PER_TRACK: [usize; 5] = [12, 11, 10, 9, 8];
-
     /// Sector interleaving per speed group
     const SECTOR_INTERLEAVE: [&'static [usize]; 5] = [
         &[0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11],
@@ -251,7 +248,7 @@ impl<'a> MacFormatEncoder<'a> {
                     self.push_sector_header(side, track, tsector);
                     self.push_sector_data(tsector as u8, tag, data);
                 }
-                sector_offset += Self::SECTORS_PER_TRACK[speedgroup];
+                sector_offset += self.image.floppy_type.get_sectors_on_track(track);
 
                 self.image.origtracktype[side][track] = OriginalTrackType::Sector;
             }
@@ -351,6 +348,13 @@ impl MacFormatDecoder {
         }
     }
 
+    /// A track holds GCR sectors
+    pub fn has_sectors(image: &FloppyBitData, side: usize, track: usize) -> bool {
+        !Self::new()
+            .find_sectors(&image.read_track_bytes(side, track), side, track)
+            .is_empty()
+    }
+
     /// The data and the tags of every sector, in logical order, of a disk of the type `format`.
     /// Fails if a sector can't be read: the image would lose it.
     pub fn decode(image: &FloppyBitData, format: FloppyType) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -366,7 +370,7 @@ impl MacFormatDecoder {
 
         let mut sector_offset = 0;
         for track in 0..image.get_track_count() {
-            let count = MacFormatEncoder::SECTORS_PER_TRACK[track / 16];
+            let count = format.get_sectors_on_track(track);
             for side in 0..sides {
                 if image.get_track_type(side, track) != TrackType::Bitstream {
                     bail!("Track {} side {} is not a bitstream", track, side);

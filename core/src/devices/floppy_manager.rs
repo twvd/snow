@@ -882,7 +882,7 @@ impl FloppyManager {
         drive.insert(disk).map_err(|(_, e)| e)
     }
 
-    /// Puts a blank disk of the type `floppy_type` in a drive, titled "Blank disk" and its
+    /// Puts a blank disk of the type `floppy_type`, unformatted, in a drive, titled "Blank disk" and its
     /// number, from 1, so that two blank disks are told apart. The disk has no file.
     pub fn insert_blank(
         &mut self,
@@ -896,9 +896,7 @@ impl FloppyManager {
         self.blanks += 1;
         let title = format!("{}{}", BLANK_TITLE, self.blanks);
         let disk = if info.form == FloppyForm::Sectors {
-            // Sectors can't be unformatted: they read as zeros
-            let zeros = vec![0; floppy_type.get_logical_size()];
-            let sectors = FloppySectorData::new(&zeros, &title)?;
+            let sectors = FloppySectorData::new_blank(floppy_type, &title);
             AnyFloppyDisk::Sectors(Box::new(FloppyDisk::sectors(sectors, None, false)))
         } else {
             let bits = FloppyBitData::new(floppy_type, &title);

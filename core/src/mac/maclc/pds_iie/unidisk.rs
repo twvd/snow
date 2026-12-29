@@ -64,6 +64,7 @@ const IIE_ID: u8 = 0x80;
 const ERR_BADCMD: u8 = 0x01;
 const ERR_BADPCNT: u8 = 0x04;
 const ERR_BADCTL: u8 = 0x21;
+const ERR_IOERROR: u8 = 0x27;
 const ERR_NOWRITE: u8 = 0x2B;
 const ERR_BADBLOCK: u8 = 0x2D;
 const ERR_OFFLINE: u8 = 0x2F;
@@ -372,7 +373,9 @@ impl UniDisk {
     }
 
     /// The error for an access to `block`, if any: no disk, a
-    /// write-protected disk for a write, or a block past the end.
+    /// write-protected disk for a write, a block past the end, or one
+    /// on a track that isn't formatted, where the drive finds no
+    /// sector.
     fn block_error(&self, block: usize, write: bool) -> Option<u8> {
         let Some(image) = self.image() else {
             return Some(ERR_OFFLINE);
@@ -383,7 +386,8 @@ impl UniDisk {
         if block >= image.len() / BLOCK_SIZE {
             return Some(ERR_BADBLOCK);
         }
-        None
+        let disk = self.disk.as_ref()?;
+        (!disk.data.is_sector_formatted(block)).then_some(ERR_IOERROR)
     }
 
     fn read_block(&self, block: usize) -> (u8, Vec<u8>) {
@@ -420,16 +424,18 @@ impl UniDisk {
         (self.put_block(block, &data), Vec::new())
     }
 
-    /// FORMAT: a freshly formatted disk reads as zeros [INF].
+    /// FORMAT: the drive formats both sides, so any disk becomes an
+    /// 800K one [UD]. A freshly formatted disk reads as zeros [INF].
     fn format(&mut self) -> (u8, Vec<u8>) {
-        if let Some(err) = self.block_error(0, true) {
-            return (err, Vec::new());
+        let Some(disk) = &mut self.disk else {
+            return (ERR_OFFLINE, Vec::new());
+        };
+        if disk.write_protected {
+            return (ERR_NOWRITE, Vec::new());
         }
-        if let Some(disk) = &mut self.disk {
-            disk.data.data.fill(0);
-            disk.dirty = true;
-            disk.written = true;
-        }
+        disk.data.format(FloppyType::Mac800K);
+        disk.dirty = true;
+        disk.written = true;
         (0, Vec::new())
     }
 
@@ -606,7 +612,7 @@ pub const INFO: ModelInfo = ModelInfo {
         BusKind::IieDisk,
         FunctionInfo::Floppy(FloppyInfo {
             images: FloppyImages::Mac,
-            blank_formats: &[FloppyType::Mac400K, FloppyType::Mac800K],
+            blank_formats: &[FloppyType::Mac800K],
             guest_ejects: false,
             rpm_control: false,
             writable: true,
@@ -1474,21 +1480,26 @@ mod tests {
         };
         let mut manager = FloppyManager::default();
         let mut unidisk = UniDisk::new();
-        for (floppy_type, blocks) in [(FloppyType::Mac400K, 800), (FloppyType::Mac800K, 1600)] {
-            manager
-                .insert_blank(&info, &mut unidisk, floppy_type)
-                .unwrap();
-            let data = &unidisk.disk.as_ref().unwrap().data.data;
-            assert_eq!(*data, vec![0; blocks * BLOCK_SIZE]);
-        }
+        manager
+            .insert_blank(&info, &mut unidisk, FloppyType::Mac800K)
+            .unwrap();
         let status = FloppyFunction::status(&unidisk);
-        assert_eq!(status.title, "Blank disk 2");
+        assert_eq!(status.title, "Blank disk 1");
         assert!(status.image.is_none());
         assert!(!unidisk.write_protected());
 
+        // It has no sectors until the guest formats it
+        let file = TestFile::new("blank.po", &[]);
+        assert_eq!(unidisk.read_block(2), (ERR_IOERROR, vec![]));
+        assert_eq!(unidisk.put_block(3, &[0x5A; BLOCK_SIZE]), ERR_IOERROR);
+        assert!(!FloppyFunction::status(&unidisk).dirty);
+        let e = manager.save_as(&mut unidisk, &file.0, &[]).unwrap_err();
+        assert!(format!("{e:#}").contains("isn't formatted"), "{e:#}");
+        assert_eq!(unidisk.format(), (0, vec![]));
+        assert_eq!(unidisk.read_block(1599), (0, vec![0; BLOCK_SIZE]));
+
         // It is saved to a new file, with what the guest wrote
         assert_eq!(unidisk.put_block(3, &[0x5A; BLOCK_SIZE]), 0);
-        let file = TestFile::new("blank.po", &[]);
         manager.save_as(&mut unidisk, &file.0, &[]).unwrap();
         let saved = std::fs::read(&file.0).unwrap();
         assert_eq!(saved.len(), 1600 * BLOCK_SIZE);
@@ -1496,6 +1507,20 @@ mod tests {
 
         let e = manager.insert_blank(&info, &mut unidisk, FloppyType::Mfm144M);
         assert!(e.is_err());
+    }
+
+    #[test]
+    fn a_400k_disk_formatted_in_a_unidisk_is_an_800k_disk() {
+        let mut unidisk = UniDisk::new();
+        insert(&mut unidisk, &vec![0x5A; 800 * BLOCK_SIZE], false);
+        assert_eq!(unidisk.read_block(800).0, ERR_BADBLOCK);
+        assert_eq!(unidisk.format(), (0, vec![]));
+        assert_eq!(unidisk.general_status()[1..3], [0x40, 0x06]);
+        assert_eq!(unidisk.read_block(1599), (0, vec![0; BLOCK_SIZE]));
+
+        insert(&mut unidisk, &image(), true);
+        assert_eq!(unidisk.format(), (ERR_NOWRITE, vec![]));
+        assert_eq!(unidisk.image().unwrap(), image());
     }
 
     #[test]

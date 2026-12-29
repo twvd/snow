@@ -107,6 +107,24 @@ impl FloppyType {
         self.get_logical_size() / self.get_sector_size()
     }
 
+    /// Gets the amount of sides this format uses. The medium itself always has two.
+    pub fn get_formatted_sides(self) -> usize {
+        match self {
+            Self::Mac400K => 1,
+            Self::Mac800K | Self::Mfm144M | Self::Mfm720K => 2,
+        }
+    }
+
+    /// Gets the amount of sectors on a side of a track for this format
+    pub fn get_sectors_on_track(self, track: usize) -> usize {
+        match self {
+            // One less for each group of 16 tracks towards the center
+            Self::Mac400K | Self::Mac800K => 12 - track / 16,
+            Self::Mfm144M => 18,
+            Self::Mfm720K => 9,
+        }
+    }
+
     /// Gets the logical size of the total image
     pub fn get_logical_size(self) -> usize {
         match self {
@@ -347,16 +365,19 @@ impl FloppyBitData {
             return self.floppy_type;
         }
         macformat::MacFormatDecoder::formatted_type(self)
-            .or_else(|| mfmformat::formatted(self).then_some(FloppyType::Mfm720K))
+            .or_else(|| mfmformat::has_sectors(self, 0, 0).then_some(FloppyType::Mfm720K))
             .unwrap_or(self.floppy_type)
     }
 
     /// Decodes the bits of the tracks into the data of the sectors, as a drive reads them, for a
     /// disk of the type it is formatted as (see `formatted_type()`). A GCR disk gives the tags
     /// of its sectors, an MFM disk none. Fails if a sector can't be read, as on a track of copy
-    /// protection: the sectors would lose it.
+    /// protection: the sectors would lose it. A disk with no sector at all is a blank one.
     pub fn decode(&self) -> Result<FloppySectorData> {
         let floppy_type = self.formatted_type();
+        if self.is_unformatted() {
+            return Ok(FloppySectorData::new_blank(floppy_type, &self.title));
+        }
         let (data, tags) = match floppy_type {
             FloppyType::Mac400K | FloppyType::Mac800K => {
                 macformat::MacFormatDecoder::decode(self, floppy_type)?
@@ -365,12 +386,30 @@ impl FloppyBitData {
                 (mfmformat::decode(self, floppy_type)?, vec![])
             }
         };
-        Ok(FloppySectorData {
-            floppy_type,
-            data,
-            tags,
-            title: self.title.clone(),
-        })
+        let mut sectors = FloppySectorData::new(&data, &self.title)?;
+        sectors.tags = tags;
+        Ok(sectors)
+    }
+
+    /// No track holds a sector that a drive can read. The search ends at the first sector: on a
+    /// formatted disk, on track 0.
+    fn is_unformatted(&self) -> bool {
+        !self.has_flux_tracks()
+            && (0..FLOPPY_MAX_TRACKS).all(|track| {
+                (0..FLOPPY_MAX_SIDES).all(|side| {
+                    !macformat::MacFormatDecoder::has_sectors(self, side, track)
+                        && !mfmformat::has_sectors(self, side, track)
+                })
+            })
+    }
+
+    /// Fills a track with noise, of the length of a track of the disk's type
+    pub(crate) fn unformat_track(&mut self, side: usize, track: usize) {
+        self.set_actual_track_length(side, track, 0);
+        self.trackdata[side][track].clear();
+        let length = self.floppy_type.get_approx_track_length(track);
+        self.set_actual_track_length(side, track, length);
+        self.origtracktype[side][track] = OriginalTrackType::Unknown;
     }
 
     pub(crate) fn push_track_bit(
@@ -419,11 +458,7 @@ impl Floppy for FloppyBitData {
     }
 
     fn get_side_count(&self) -> usize {
-        match self.floppy_type {
-            FloppyType::Mac400K => 1,
-            FloppyType::Mac800K => 2,
-            FloppyType::Mfm144M | FloppyType::Mfm720K => 2,
-        }
+        self.floppy_type.get_formatted_sides()
     }
 
     fn get_title(&self) -> &str {

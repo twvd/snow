@@ -61,8 +61,8 @@ how and when changes are written to the disk image.
 You can also insert an empty floppy, which you can format and write to, with
 'Insert blank floppy'. Its submenu lists the sizes the drive takes: 400K/800K, or
 400K/720K/800K and 1.44MB for the SuperDrive. A floppy with several sizes gets its
-size when you format it. The UniDisk 3.5 of the Apple IIe Card lists 400K and
-800K apart: its floppies come with their sectors.
+size when you format it. The UniDisk 3.5 of the Apple IIe Card always formats a
+floppy as 800K.
 Each blank floppy has a number, 'Blank disk 1', 'Blank disk 2' and so on, so that
 you can tell them apart.
 

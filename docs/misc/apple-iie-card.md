@@ -958,10 +958,10 @@ This section says what Snow's model of the drive does. It follows what the drive
   version `$1000`. Code 5 returns 8 bytes about the last error. Other codes return error `$21`.
   [UD][ATN][GSFW]
 - **READBLOCK, WRITEBLOCK** move 512 bytes. Errors: `$2F` no disk, `$2B` write-protected, `$2D` no
-  such block.
+  such block, `$27` no sector found, as on a disk that isn't formatted. [UD]
 - **READ, WRITE** move Macintosh blocks of 524 bytes, the 12 tag bytes first. Snow's images have no
   tags: they read as 0. [ATN]
-- **FORMAT** fills the image with zeros.
+- **FORMAT** formats both sides of the disk: any disk becomes an 800K one [UD], of zeros.
 - **CONTROL** 0 resets, 4 ejects. 5, 6 and 7 load and run code in the drive's own memory: Snow
   returns error `$21` for them, as for any other code.
 - **INIT**: a drive without an ID takes the one in the packet and returns status `$40`. A drive that

@@ -5,17 +5,21 @@ use crate::loaders::FloppyImageLoader;
 #[cfg(feature = "fluxfox")]
 use crate::loaders::fluxfox::Fluxfox;
 use crate::macformat::MacFormatEncoder;
-use crate::{FloppyBitData, FloppyType};
+use crate::{FLOPPY_MAX_TRACKS, FloppyBitData, FloppyType};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
+/// The bytes of the tag of a sector
+const TAG_SIZE: usize = 12;
+
 /// The content of a floppy in memory, as the data of its sectors
 ///
 /// This is what a drive that reads and writes blocks works on, such as the UniDisk 3.5, and what
 /// the sector image formats (raw, DiskCopy 4.2, 2IMG) store. It holds no bit cells: what only the
-/// tracks hold, such as copy protection, isn't there.
+/// tracks hold, such as copy protection, isn't there. A track can be unformatted, as on a blank
+/// disk: it has no sectors, and a drive can't read or write there until the guest formats it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloppySectorData {
     /// The type of the disk, which says how many sectors it has
@@ -28,10 +32,13 @@ pub struct FloppySectorData {
     pub tags: Vec<u8>,
     /// The name of the disk
     pub title: String,
+    /// Which tracks are formatted: side 0 of track 0, then side 1 if the type has two sides,
+    /// then track 1, and so on. The data of an unformatted track is zeros, and means nothing.
+    formatted: Vec<bool>,
 }
 
 impl FloppySectorData {
-    /// The sectors of `data`, a disk of the type of its size, without tags
+    /// The sectors of `data`, a formatted disk of the type of its size, without tags
     pub fn new(data: &[u8], title: &str) -> Result<Self> {
         let Some(floppy_type) = FloppyType::iter().find(|t| t.get_logical_size() == data.len())
         else {
@@ -42,13 +49,77 @@ impl FloppySectorData {
             data: data.to_vec(),
             tags: vec![],
             title: title.to_owned(),
+            formatted: vec![true; FLOPPY_MAX_TRACKS * floppy_type.get_formatted_sides()],
         })
+    }
+
+    /// A blank disk of the type `floppy_type`: no track is formatted
+    pub fn new_blank(floppy_type: FloppyType, title: &str) -> Self {
+        Self {
+            floppy_type,
+            data: vec![0; floppy_type.get_logical_size()],
+            tags: vec![],
+            title: title.to_owned(),
+            formatted: vec![false; FLOPPY_MAX_TRACKS * floppy_type.get_formatted_sides()],
+        }
+    }
+
+    /// Formats the whole disk as the type `floppy_type`, whatever it was: every sector is zeros,
+    /// and its tag if the disk has tags
+    pub fn format(&mut self, floppy_type: FloppyType) {
+        let has_tags = !self.tags.is_empty();
+        *self = Self::new_blank(floppy_type, &self.title);
+        if has_tags {
+            self.tags = vec![0; floppy_type.get_sector_count() * TAG_SIZE];
+        }
+        self.formatted.fill(true);
+    }
+
+    /// The side and the track of the entry `i` of `formatted`
+    fn track_at(&self, i: usize) -> (usize, usize) {
+        let sides = self.floppy_type.get_formatted_sides();
+        (i % sides, i / sides)
+    }
+
+    /// The sector `sector`, counted in logical order from the start of the disk, is on a
+    /// formatted track
+    pub fn is_sector_formatted(&self, sector: usize) -> bool {
+        let mut end = 0;
+        for (i, &formatted) in self.formatted.iter().enumerate() {
+            let (_, track) = self.track_at(i);
+            end += self.floppy_type.get_sectors_on_track(track);
+            if sector < end {
+                return formatted;
+            }
+        }
+        false
+    }
+
+    /// Fails if a track isn't formatted: a sector image can't say so
+    pub fn check_formatted(&self) -> Result<()> {
+        if let Some(i) = self.formatted.iter().position(|&formatted| !formatted) {
+            let (side, track) = self.track_at(i);
+            bail!("Track {} side {} isn't formatted", track, side);
+        }
+        Ok(())
     }
 
     /// Encodes the sectors into the bit cells of tracks, as a drive formats and writes them:
     /// GCR for a 400K or 800K disk, MFM for a 1.44MB or 720K disk (which needs the fluxfox
-    /// feature)
+    /// feature). An unformatted track is noise.
     pub fn encode(&self) -> Result<FloppyBitData> {
+        let mut bits = self.encode_formatted()?;
+        for (i, &formatted) in self.formatted.iter().enumerate() {
+            if !formatted {
+                let (side, track) = self.track_at(i);
+                bits.unformat_track(side, track);
+            }
+        }
+        Ok(bits)
+    }
+
+    /// Encodes the sectors as if every track was formatted
+    fn encode_formatted(&self) -> Result<FloppyBitData> {
         if self.floppy_type.is_mfm() {
             #[cfg(feature = "fluxfox")]
             {
@@ -102,5 +173,52 @@ mod tests {
             assert_eq!(bits.formatted_type(), floppy_type);
             assert_eq!(bits.decode().unwrap(), sectors);
         }
+    }
+
+    #[test]
+    fn a_sector_is_on_the_track_that_holds_it() {
+        // Track 16 is the first of 11 sectors on a GCR disk
+        let first = [(1, 16 * 12), (2, 16 * 24)];
+        for (floppy_type, (sides, sector)) in [FloppyType::Mac400K, FloppyType::Mac800K]
+            .into_iter()
+            .zip(first)
+        {
+            let mut sectors = FloppySectorData::new_blank(floppy_type, "");
+            sectors.formatted[16 * sides] = true;
+            assert!(!sectors.is_sector_formatted(sector - 1));
+            assert!(sectors.is_sector_formatted(sector));
+            assert!(sectors.is_sector_formatted(sector + 10));
+            assert!(!sectors.is_sector_formatted(sector + 11));
+        }
+        for floppy_type in FloppyType::iter() {
+            let mut sectors = FloppySectorData::new_blank(floppy_type, "");
+            sectors.format(floppy_type);
+            let count = floppy_type.get_sector_count();
+            assert!(sectors.is_sector_formatted(count - 1));
+            assert!(!sectors.is_sector_formatted(count));
+        }
+    }
+
+    #[test]
+    fn a_blank_disk_stays_blank_in_either_form() {
+        for floppy_type in [FloppyType::Mac400K, FloppyType::Mac800K] {
+            let blank = FloppySectorData::new_blank(floppy_type, "Disk");
+            assert!(blank.check_formatted().is_err());
+            let bits = blank.encode().unwrap();
+            assert_eq!(bits.get_type(), floppy_type);
+            assert_eq!(bits.decode().unwrap(), blank);
+        }
+    }
+
+    #[test]
+    fn an_unformatted_track_encodes_as_noise() {
+        let mut sectors = FloppySectorData::new_blank(FloppyType::Mac800K, "");
+        sectors.format(FloppyType::Mac800K);
+        sectors.formatted[2 * 5 + 1] = false;
+        let e = sectors.check_formatted().unwrap_err();
+        assert_eq!(e.to_string(), "Track 5 side 1 isn't formatted");
+        // The rest of the disk is formatted, so the track isn't one of a blank disk
+        let e = sectors.encode().unwrap().decode().unwrap_err();
+        assert!(e.to_string().starts_with("Track 5 side 1: sector"), "{e}");
     }
 }

@@ -29,7 +29,7 @@ pub fn decode(image: &FloppyBitData, format: FloppyType) -> Result<Vec<u8>> {
         bail!("Not an MFM disk: {}", format);
     }
     let tracks = image.get_track_count();
-    let per_track = format.get_sector_count() / (tracks * 2);
+    let per_track = format.get_sectors_on_track(0);
     let mut data = vec![0; format.get_logical_size()];
     for track in 0..tracks {
         for side in 0..2 {
@@ -59,9 +59,9 @@ pub fn decode(image: &FloppyBitData, format: FloppyType) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Track 0 holds MFM sectors
-pub fn formatted(image: &FloppyBitData) -> bool {
-    !find_sectors(&image.read_track_cells(0, 0), 0, 0, 18).is_empty()
+/// A track holds MFM sectors
+pub fn has_sectors(image: &FloppyBitData, side: usize, track: usize) -> bool {
+    !find_sectors(&image.read_track_cells(side, track), side, track, 18).is_empty()
 }
 
 /// The data bits of the 16 cells at `at`, None past the end
