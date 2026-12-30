@@ -488,9 +488,14 @@ impl SwimChip {
         head: usize,
         ticks: Ticks,
     ) -> Result<()> {
-        self.bit_cycles += ticks;
-        while self.bit_cycles >= stream.ticks_per_bit() {
-            self.bit_cycles -= stream.ticks_per_bit();
+        let rate = stream.cell_rate(head);
+        if rate == 0 {
+            return Ok(());
+        }
+        let cell = stream.minute_ticks;
+        self.disk_phase += ticks * rate;
+        while self.disk_phase >= cell {
+            self.disk_phase -= cell;
             self.ism_tick_bit(stream, head)?;
         }
         Ok(())

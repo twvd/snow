@@ -373,10 +373,16 @@ impl SwimChip {
         cycles: Ticks,
         reading: bool,
     ) -> Result<()> {
-        self.bit_cycles += ticks;
-        while self.bit_cycles >= stream.ticks_per_bit() {
-            self.bit_cycles -= stream.ticks_per_bit();
-            let cell_end = cycles - self.bit_cycles;
+        // A turn of the zone holds the track's bits (MOOF format: a track is a turn)
+        let rate = stream.cell_rate(head);
+        if rate == 0 {
+            return Ok(());
+        }
+        let cell = stream.minute_ticks;
+        self.disk_phase += ticks * rate;
+        while self.disk_phase >= cell {
+            self.disk_phase -= cell;
+            let cell_end = cycles - self.disk_phase / rate;
             self.iwm_tick_bit(stream, head, reading, cell_end)?;
         }
         Ok(())

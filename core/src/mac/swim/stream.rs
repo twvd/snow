@@ -70,7 +70,8 @@ pub struct FloppyStream {
     /// The position on the track: a bit of a bitstream track, a transition of a flux track
     pub(crate) track_position: usize,
 
-    /// Amount of ticks a physical bit is under the drive head
+    /// Amount of ticks a physical bit is under the drive head on a track of the nominal
+    /// length, rounded up
     pub(super) ticks_per_bit: Ticks,
 
     /// On a drive that formats a double-density disk in either mode, GCR or MFM (the
@@ -81,6 +82,12 @@ pub struct FloppyStream {
     /// The write going on: where it started and how many cells it wrote
     #[serde(skip)]
     write_run: Option<WriteRun>,
+
+    /// The turns of the disk in a minute, 0 when it doesn't turn
+    pub(super) rpm: Ticks,
+
+    /// The ticks of a minute
+    pub(super) minute_ticks: Ticks,
 
     /// The disk spins under the heads: the controller reads and writes it only then
     pub(super) spinning: bool,
@@ -134,6 +141,8 @@ impl FloppyStream {
             ticks_per_bit: Ticks::MAX,
             turn_cells: 0,
             write_run: None,
+            rpm: 0,
+            minute_ticks: 0,
             spinning: false,
             not_ready: false,
             double_sided,
@@ -226,6 +235,30 @@ impl FloppyStream {
     #[inline]
     pub fn ticks_per_bit(&self) -> Ticks {
         self.ticks_per_bit
+    }
+
+    /// Gets the bits of the bitstream track under `head`, None on a flux track, with no disk, or
+    /// on a 5.25" disk
+    pub fn track_bits(&self, head: usize) -> Option<usize> {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return None;
+        };
+        match disk.data.get_track_length(head, self.track) {
+            TrackLength::Bits(bits) => Some(bits),
+            TrackLength::Transitions(_) => None,
+        }
+    }
+
+    /// How far the disk turns in a tick, in units of a cell / `minute_ticks`: a turn holds
+    /// the track's bits, so a cell lasts minute_ticks / (rpm x bits) ticks. 0 when the disk
+    /// doesn't turn.
+    #[inline]
+    pub fn cell_rate(&self, head: usize) -> Ticks {
+        if self.rpm == 0 {
+            return 0;
+        }
+        self.track_bits(head)
+            .map_or(0, |bits| self.rpm * bits as Ticks)
     }
 
     /// Gets the head that reads and writes, from the level of the SEL line. Every disk has two

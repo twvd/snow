@@ -239,6 +239,10 @@ pub struct Swim {
 struct SwimChip {
     bit_cycles: Ticks,
 
+    /// The part of a cell the disk has turned since the last one, in units of
+    /// 1 / minute_ticks cell (see FloppyStream::cell_rate)
+    disk_phase: Ticks,
+
     iwm_status: IwmStatus,
     iwm_mode: IwmMode,
     shdata: u8,
@@ -314,6 +318,7 @@ impl Swim {
 
             chip: SwimChip {
                 bit_cycles: 0,
+                disk_phase: 0,
 
                 shdata: 0,
                 datareg: 0,
@@ -1016,12 +1021,12 @@ mod tests {
         }
         let mut swim = swim_with(DriveType::GCR800K, image);
         swim.read(ENABLE);
-        let turn = swim.drive(0).get_ticks_per_bit() * len as Ticks;
+        let turn = swim.drive(0).get_turn_ticks();
 
         // A turn and a quarter
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11662, 8_261_727_604_954_187_320)
+            (11662, 13_990_381_143_850_793_651)
         );
 
         // Write over a part of the track: a byte each time the handshake register says the
@@ -1044,7 +1049,7 @@ mod tests {
 
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11662, 15_522_671_121_563_530_733)
+            (11662, 5_150_616_627_234_982_549)
         );
     }
 
@@ -1188,7 +1193,7 @@ mod tests {
             image.set_track_bit(0, TRACK, pos, pos % 2 == 0);
         }
         let mut swim = swim_with(DriveType::SuperDrive, image);
-        let turn = swim.drive(0).get_ticks_per_bit() * len as Ticks;
+        let turn = swim.drive(0).get_turn_ticks();
 
         // To ISM mode: Q6 on, then the sequence on the mode register
         swim.write(Q6H, 0);
@@ -1250,7 +1255,7 @@ mod tests {
                 sum = mix(mix(mix(sum, time), handshake.into()), byte.into());
             }
         }
-        assert_eq!((count, sum), (45, 9_063_078_967_827_888_595));
+        assert_eq!((count, sum), (45, 3_776_910_999_462_011_057));
         assert_eq!(swim.read(ISM_ERROR), Some(0x00));
     }
 

@@ -704,6 +704,14 @@ impl FloppyDrive {
         }
     }
 
+    /// Gets the ticks of a turn of the disk at the current track's speed
+    pub fn get_turn_ticks(&self) -> Ticks {
+        match self.get_track_rpm() {
+            0 => Ticks::MAX,
+            rpm => self.base_frequency * 60 / rpm,
+        }
+    }
+
     /// Gets the amount of ticks a physical bit is under the drive head
     pub fn get_ticks_per_bit(&self) -> Ticks {
         self.stream.ticks_per_bit()
@@ -718,6 +726,12 @@ impl FloppyDrive {
         } else {
             0
         };
+        self.stream.minute_ticks = self.base_frequency * 60;
+        self.stream.rpm = if self.stream.floppy().is_some() {
+            self.get_track_rpm()
+        } else {
+            0
+        };
         self.stream.ticks_per_bit = if self.stream.floppy().is_none() || self.get_track_rpm() == 0 {
             Ticks::MAX
         } else {
@@ -729,6 +743,14 @@ impl FloppyDrive {
     pub fn get_tacho(&self) -> bool {
         if !self.is_running() || self.get_track_rpm() == 0 {
             return false;
+        }
+
+        // 60 pulses a turn (800K drive ERS 669-0452-A, 3.2.4.11): on a bitstream
+        // track, from where the disk is in its turn
+        if let Some(bits) = self.stream.track_bits(0) {
+            let position = (self.stream.track_position % bits) as Ticks;
+            let edge = position * Self::TACHO_SPEED * 2 / bits as Ticks;
+            return !edge.is_multiple_of(2);
         }
 
         // The disk spins at 390-605rpm
@@ -875,6 +897,7 @@ impl DeviceOps for FloppyDrive {
             dbgprop_bool!("Index signal", self.mfm && self.at_index()),
             dbgprop_udec!("Track RPM", self.get_track_rpm()),
             dbgprop_udec!("Ticks per bit", self.get_ticks_per_bit()),
+            dbgprop_udec!("Ticks per turn", self.get_turn_ticks()),
             dbgprop_sdec!("Flux transition len", self.stream.flux_ticks.into()),
             dbgprop_sdec!(
                 "Flux transition left",
@@ -949,12 +972,6 @@ mod tests {
     use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
     use std::path::{Path, PathBuf};
 
-    /// Disk revolutions/minute at outer track (0)
-    const DISK_RPM_OUTER: Ticks = 394;
-
-    /// Disk revolutions/minute at inner track (79)
-    const DISK_RPM_INNER: Ticks = 590;
-
     const BASE_FREQUENCY: Ticks = 8_000_000;
 
     /// A drive on a connector of a controller
@@ -964,47 +981,36 @@ mod tests {
         drv
     }
 
-    #[test]
-    fn disk_double_tacho_outer() {
+    /// The /TACH edges in a turn of the disk on a track
+    fn tacho_edges_in_a_turn(track: usize) -> usize {
         let mut drv = drive(0, DriveType::GCR800K);
         drv.stream.set_disk(Some(blank("", false)));
         drv.motor = true;
-        drv.stream.track = 0;
+        drv.stream.track = track;
+        let Some(bits) = drv.stream.track_bits(0) else {
+            unreachable!()
+        };
 
-        let mut last = false;
-        let mut result = 0;
-
-        for _ in 0..(BASE_FREQUENCY * 60) {
-            drv.cycles += 1;
+        let mut last = drv.get_tacho();
+        let mut edges = 0;
+        for position in 0..bits {
+            drv.stream.track_position = position;
             if drv.get_tacho() != last {
-                result += 1;
+                edges += 1;
                 last = drv.get_tacho();
             }
         }
+        edges
+    }
 
-        assert_eq!(result / 10, DISK_RPM_OUTER * 120 / 10);
+    #[test]
+    fn disk_double_tacho_outer() {
+        assert_eq!(tacho_edges_in_a_turn(0), 119);
     }
 
     #[test]
     fn disk_double_tacho_inner() {
-        let mut drv = drive(0, DriveType::GCR800K);
-        drv.stream.set_disk(Some(blank("", false)));
-        drv.motor = true;
-        drv.stream.track = 79;
-
-        let mut last = false;
-        let mut result = 0;
-
-        for _ in 0..(BASE_FREQUENCY * 60) {
-            drv.cycles += 1;
-            if drv.get_tacho() != last {
-                result += 1;
-                last = drv.get_tacho();
-            }
-        }
-
-        // Roughly is good enough..
-        assert_eq!(result / 10, DISK_RPM_INNER * 120 / 10);
+        assert_eq!(tacho_edges_in_a_turn(79), 119);
     }
 
     /// A blank 800K disk with no file
