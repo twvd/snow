@@ -257,6 +257,9 @@ pub struct ViaCommon<W: ViaWiring> {
 
     t1_enable: bool,
 
+    /// Timer 1 was loaded by a write to T1C-H and holds its count for the next cycle
+    t1_loaded: bool,
+
     /// Timer 1 ran out in free-running mode and reloads in the next cycle
     t1_reload: bool,
 
@@ -300,6 +303,7 @@ impl<W: ViaWiring> ViaCommon<W> {
             t1cnt: Field16(0),
             t1latch: Field16(0),
             t1_enable: false,
+            t1_loaded: false,
             t1_reload: false,
             t1_output: false,
 
@@ -321,6 +325,7 @@ impl<W: ViaWiring> ViaCommon<W> {
         self.ifr = 0.into();
         self.pcr = RegisterPCR(0);
         self.acr = RegisterACR(0);
+        self.t1_loaded = false;
         self.t1_reload = false;
     }
 
@@ -489,6 +494,7 @@ impl<W: ViaWiring> ViaCommon<W> {
 
                 // Start timer
                 self.t1_enable = true;
+                self.t1_loaded = true;
                 self.t1_reload = false;
                 self.t1_output = false;
             }
@@ -532,12 +538,18 @@ impl<W: ViaWiring> ViaCommon<W> {
 
     /// Advances the timers by the given amount of VIA clock cycles
     ///
-    /// A timer loaded with N runs out after N + 1 cycles (N + 1.5 on a real
-    /// 6522). In free-running mode, Timer 1 takes another cycle to reload from
+    /// Timer 1 shows the count written to T1C-H for the whole next cycle
+    /// before it counts down (R6522 data sheet, figure 15), so it runs out
+    /// after N + 2 cycles (N + 1.5 on a real 6522). Timer 2 runs out after
+    /// N + 1. In free-running mode, Timer 1 takes another cycle to reload from
     /// the latch, which makes its period N + 2 cycles.
     pub fn tick_timers(&mut self, ticks: Ticks) -> Result<()> {
         // Timer 1
         let mut t1ticks: u16 = ticks.try_into()?;
+        if self.t1_loaded && t1ticks > 0 {
+            self.t1_loaded = false;
+            t1ticks -= 1;
+        }
         if self.t1_reload && t1ticks > 0 {
             self.t1_reload = false;
             self.t1cnt.0 = self.t1latch.0;
@@ -773,6 +785,9 @@ mod tests {
         assert_eq!(via.read(ViaReg::T1LL), 0x10);
         assert_eq!(via.read(ViaReg::T1LH), 0x00);
 
+        // Holds the written count for the next cycle
+        via.tick_timers(1).unwrap();
+        assert_eq!(via.t1cnt.0, 0x0010);
         via.tick_timers(0x10).unwrap();
         assert_eq!(via.ifr, 0);
         via.tick_timers(1).unwrap();
@@ -797,7 +812,10 @@ mod tests {
         via.write(ViaReg::T1CL, 0x04);
         via.write(ViaReg::T1CH, 0x00);
 
-        // Runs out after N + 1 cycles, reloads in the cycle after that
+        // Holds the written count for a cycle, runs out N + 1 cycles later,
+        // reloads in the cycle after that
+        via.tick_timers(1).unwrap();
+        assert_eq!(via.t1cnt.0, 0x0004);
         via.tick_timers(4).unwrap();
         assert_eq!(via.ifr, 0);
         via.tick_timers(1).unwrap();
@@ -837,6 +855,8 @@ mod tests {
         via.write(ViaReg::T1CH, 0x00);
         assert_eq!(via.pb(), 0x7F);
         via.tick_timers(2).unwrap();
+        assert_eq!(via.pb(), 0x7F);
+        via.tick_timers(1).unwrap();
         assert_eq!(via.pb(), 0xFF);
         via.tick_timers(2).unwrap();
         assert_eq!(via.pb(), 0xFF);
