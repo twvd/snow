@@ -18,7 +18,44 @@ mod audio_sdl2;
 mod capped_log;
 mod consts;
 mod dialogs;
+#[cfg(windows)]
+mod dwm_timing;
 mod emulator;
+mod frame_choice;
+#[cfg(target_os = "macos")]
+mod frame_pacer;
+mod frame_stats;
+#[cfg(not(target_os = "macos"))]
+mod frame_pacer {
+    /// Elsewhere, vsync paces the redraws, or on Windows the compositor (dwm_timing)
+    pub struct FramePacer;
+
+    impl FramePacer {
+        pub const fn new() -> Option<Self> {
+            None
+        }
+
+        #[allow(
+            clippy::needless_pass_by_ref_mut,
+            reason = "as the macOS one, which needs it"
+        )]
+        pub const fn try_redraw(&mut self) -> bool {
+            true
+        }
+
+        pub const fn next_wake(&self) -> Option<std::time::Instant> {
+            None
+        }
+    }
+
+    /// No display link to give the window to
+    pub const fn set_window(_cc: &eframe::CreationContext<'_>) {}
+
+    /// No display link to tell the refreshes
+    pub const fn last_refresh() -> Option<(std::time::Instant, std::time::Duration)> {
+        None
+    }
+}
 mod helpers;
 mod joystick;
 mod keymap;
@@ -150,11 +187,19 @@ fn main() -> eframe::Result {
     // Shared handle to the egui context so the winit wrapper can access egui state.
     let egui_ctx_cell: Rc<OnceCell<egui::Context>> = Rc::new(OnceCell::new());
 
+    // On macOS, a display link paces the redraws instead of vsync, which would
+    // hold up input. See frame_pacer.
+    let frame_pacer = frame_pacer::FramePacer::new();
+    // On Windows, the compositor paces the redraws in place of vsync, unless SNOW_DWM_FLUSH=0
+    let compositor_paces =
+        cfg!(windows) && std::env::var("SNOW_DWM_FLUSH").map_or(true, |v| v != "0");
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(eframe::icon_data::from_png_bytes(SNOW_ICON).expect("Icon is not valid PNG"))
             .with_inner_size([1000.0, 750.0])
             .with_drag_and_drop(true),
+        vsync: frame_pacer.is_none() && !compositor_paces,
         ..Default::default()
     };
 
@@ -170,6 +215,7 @@ fn main() -> eframe::Result {
                 cc.egui_ctx.set_theme(egui::Theme::Dark);
 
                 let _ = egui_ctx_cell.set(cc.egui_ctx.clone());
+                frame_pacer::set_window(cc);
 
                 Ok(Box::new(SnowGui::new(
                     cc,
@@ -189,11 +235,44 @@ fn main() -> eframe::Result {
 
     // Wrap the winit app so we can capture WindowEvents and send them to Snow.
     // This allows us to capture raw keyboard input.
-    struct AppWrapper<'a>(
-        &'a mut dyn ApplicationHandler<eframe::UserEvent>,
-        crossbeam_channel::Sender<winit::event::WindowEvent>,
-        Rc<OnceCell<egui::Context>>,
-    );
+    struct AppWrapper<'a> {
+        app: &'a mut dyn ApplicationHandler<eframe::UserEvent>,
+        /// Where the WindowEvents go, for Snow
+        events: crossbeam_channel::Sender<winit::event::WindowEvent>,
+        egui_ctx: Rc<OnceCell<egui::Context>>,
+        pacer: Option<frame_pacer::FramePacer>,
+        /// A redraw held back by the frame pacer until the next refresh
+        held_redraw: Option<winit::window::WindowId>,
+        /// Whether the compositor paces the redraws (dwm_timing::flush), in place of vsync
+        #[cfg(windows)]
+        compositor_paces: bool,
+    }
+
+    impl AppWrapper<'_> {
+        fn redraw(
+            &mut self,
+            event_loop: &winit::event_loop::ActiveEventLoop,
+            window_id: winit::window::WindowId,
+        ) {
+            // Where vsync paces the redraws, they tell when the display refreshes
+            crate::frame_choice::note_redraw(std::time::Instant::now());
+            self.app.window_event(
+                event_loop,
+                window_id,
+                winit::event::WindowEvent::RedrawRequested,
+            );
+            // On Windows, the compositor paces the redraws: wait for its next refresh after
+            // drawing, so that input arriving meanwhile is read before the next redraw, which
+            // is asked for at once and starts right after the refresh
+            #[cfg(windows)]
+            if self.compositor_paces
+                && crate::dwm_timing::flush()
+                && let Some(ctx) = self.egui_ctx.get()
+            {
+                ctx.request_repaint();
+            }
+        }
+    }
 
     impl ApplicationHandler<eframe::UserEvent> for AppWrapper<'_> {
         fn new_events(
@@ -201,11 +280,11 @@ fn main() -> eframe::Result {
             event_loop: &winit::event_loop::ActiveEventLoop,
             cause: winit::event::StartCause,
         ) {
-            self.0.new_events(event_loop, cause);
+            self.app.new_events(event_loop, cause);
         }
 
         fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-            self.0.resumed(event_loop);
+            self.app.resumed(event_loop);
         }
 
         fn user_event(
@@ -213,7 +292,7 @@ fn main() -> eframe::Result {
             event_loop: &winit::event_loop::ActiveEventLoop,
             event: eframe::UserEvent,
         ) {
-            self.0.user_event(event_loop, event);
+            self.app.user_event(event_loop, event);
         }
 
         fn window_event(
@@ -223,7 +302,7 @@ fn main() -> eframe::Result {
             event: winit::event::WindowEvent,
         ) {
             // Send the WindowEvent through the channel
-            let _ = self.1.send(event.clone());
+            let _ = self.events.send(event.clone());
 
             // Suppress TAB (and Shift+TAB) from reaching egui when no widget is
             // focused. Otherwise, egui grabs focus on the first focusable widget
@@ -238,13 +317,26 @@ fn main() -> eframe::Result {
                     },
                 ..
             } = &event
-                && let Some(ctx) = self.2.get()
+                && let Some(ctx) = self.egui_ctx.get()
                 && ctx.memory(|m| m.focused().is_none())
             {
                 return;
             }
 
-            self.0.window_event(event_loop, window_id, event);
+            if matches!(event, winit::event::WindowEvent::RedrawRequested) {
+                // Without vsync, at most one redraw per refresh of the display.
+                // One asked for sooner is held back, and done in about_to_wait.
+                if let Some(pacer) = self.pacer.as_mut()
+                    && !pacer.try_redraw()
+                {
+                    self.held_redraw = Some(window_id);
+                    return;
+                }
+                self.redraw(event_loop, window_id);
+                return;
+            }
+
+            self.app.window_event(event_loop, window_id, event);
         }
 
         fn device_event(
@@ -253,27 +345,56 @@ fn main() -> eframe::Result {
             device_id: winit::event::DeviceId,
             event: winit::event::DeviceEvent,
         ) {
-            self.0.device_event(event_loop, device_id, event);
+            self.app.device_event(event_loop, device_id, event);
         }
 
         fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-            self.0.about_to_wait(event_loop);
+            // A redraw held back by the frame pacer, once the display refreshed
+            if let Some(window_id) = self.held_redraw
+                && self.pacer.as_mut().is_some_and(|pacer| pacer.try_redraw())
+            {
+                self.held_redraw = None;
+                self.redraw(event_loop, window_id);
+            }
+
+            self.app.about_to_wait(event_loop);
+
+            // Wait for the refresh rather than poll, if a redraw waits for it: the
+            // display link wakes the event loop, or the pacer's time limit does
+            if self.held_redraw.is_some() {
+                use winit::event_loop::ControlFlow;
+                let wake = self.pacer.as_ref().and_then(|pacer| pacer.next_wake());
+                match (event_loop.control_flow(), wake) {
+                    (ControlFlow::WaitUntil(t), Some(wake)) if t <= wake => (),
+                    (_, Some(wake)) => event_loop.set_control_flow(ControlFlow::WaitUntil(wake)),
+                    (ControlFlow::Poll, None) => event_loop.set_control_flow(ControlFlow::Wait),
+                    _ => (),
+                }
+            }
         }
 
         fn suspended(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-            self.0.suspended(event_loop);
+            self.app.suspended(event_loop);
         }
 
         fn exiting(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-            self.0.exiting(event_loop);
+            self.app.exiting(event_loop);
         }
 
         fn memory_warning(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-            self.0.memory_warning(event_loop);
+            self.app.memory_warning(event_loop);
         }
     }
 
-    event_loop.run_app(&mut AppWrapper(&mut winit_app, s, egui_ctx_cell))?;
+    event_loop.run_app(&mut AppWrapper {
+        app: &mut winit_app,
+        events: s,
+        egui_ctx: egui_ctx_cell,
+        pacer: frame_pacer,
+        held_redraw: None,
+        #[cfg(windows)]
+        compositor_paces,
+    })?;
 
     Ok(())
 }
