@@ -235,23 +235,19 @@ impl Swim {
 
     /// Writes the register that the state selects
     pub(super) fn iwm_write_register(&mut self, value: Byte) {
-        const ISM_SWITCH_PATTERN: [u8; 4] = [0x57, 0x17, 0x57, 0x57];
-
         match (self.q6, self.q7, self.iwm_drive_enabled()) {
             (true, true, false) => {
-                // Write MODE
-                if self.ism_available && ISM_SWITCH_PATTERN[self.chip.ism_switch_ctr] == value {
-                    self.chip.ism_switch_ctr += 1;
-                } else {
-                    self.chip.ism_switch_ctr = 0;
-                }
-                if self.chip.ism_switch_ctr == ISM_SWITCH_PATTERN.len() {
+                // Write MODE. Four writes in a row with data bit 6 = 1, 0, 1, 1 switch a
+                // SWIM to the ISM; its other bits don't matter (SWIM chip specification,
+                // 1987-07, "Switching Modes").
+                self.chip.ism_switch_bits = (self.chip.ism_switch_bits << 1) | ((value >> 6) & 1);
+                if self.ism_available && self.chip.ism_switch_bits & 0x0F == 0b1011 {
                     self.mode = SwimMode::Ism;
                     self.chip.ism_mode.set_ism(true);
-                    self.chip.ism_switch_ctr = 0;
+                    self.chip.ism_switch_bits = 0;
                     return;
                 }
-                if ![0x17, 0x1F, 0x57].contains(&value) {
+                if ![0x17, 0x1F].contains(&(value & 0x1F)) {
                     warn!("Non-standard IWM mode: {:02X}", value);
                 }
                 self.chip.iwm_mode.set_mode(value);

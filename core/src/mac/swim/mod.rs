@@ -257,7 +257,8 @@ struct SwimChip {
     ism_params: Vec<u8>,
     ism_param_idx: usize,
     ism_setup: IsmSetup,
-    ism_switch_ctr: usize,
+    /// Bit 6 of the last writes to the IWM mode register, the last one in bit 0
+    ism_switch_bits: u8,
     ism_fifo: VecDeque<IsmFifoEntry>,
     ism_shreg: u16,
     ism_synced: bool,
@@ -331,7 +332,7 @@ impl Swim {
                 ism_params: vec![0; 16],
                 ism_param_idx: 0,
                 ism_setup: IsmSetup(0),
-                ism_switch_ctr: 0,
+                ism_switch_bits: 0,
                 ism_fifo: VecDeque::new(),
                 ism_shreg: 0,
                 ism_synced: false,
@@ -809,7 +810,7 @@ impl Debuggable for Swim {
 
         let mut result = vec![
             dbgprop_enum!("Mode", self.mode),
-            dbgprop_udec!("ISM switch counter", self.chip.ism_switch_ctr),
+            dbgprop_byte!("ISM switch bits", self.chip.ism_switch_bits),
             dbgprop_group!(
                 "I/O",
                 vec![

@@ -743,6 +743,25 @@ mod tests {
         swim
     }
 
+    #[test]
+    fn switch_to_ism_looks_at_bit_6_only() {
+        for (writes, ism) in [
+            (&[0x57, 0x17, 0x57, 0x57][..], true),
+            // As the Classic's factory test does
+            (&[0x5F, 0x1F, 0x5F, 0x5F], true),
+            // The sequence starts at the second write
+            (&[0x57, 0x57, 0x17, 0x57, 0x57], true),
+            (&[0x57, 0x17, 0x17, 0x57], false),
+        ] {
+            let mut swim = Swim::new(true, 16_000_000);
+            swim.write(reg(13), 0);
+            for &val in writes {
+                swim.write(reg(15), val);
+            }
+            assert_eq!(swim.mode == SwimMode::Ism, ism, "{writes:02X?}");
+        }
+    }
+
     fn start(swim: &mut Swim, mode: u8) {
         swim.write(reg(REG_MODE_ZERO), MODE_WRITE | MODE_ACTION);
         swim.write(reg(REG_MODE_ONE), mode);
