@@ -279,6 +279,12 @@ impl Swim {
     }
 }
 
+/// The IWM writes a bit every 16 periods of its 7.8336 MHz clock on the Macintosh: FCLK in
+/// fast mode on the Plus, FCLK / 2 in slow mode on the SE and later (IWM specification, rev
+/// 19: a 2 us cell at 8 MHz). A real SE writes cells of 16.000 periods.
+const WRITE_CELL_CLOCKS: Ticks = 16;
+const FLOPPY_CLOCK: Ticks = 7_833_600;
+
 impl SwimChip {
     /// Shifts a bit into the read data shift register
     fn iwm_shift_bit(&mut self, bit: bool) {
@@ -378,14 +384,82 @@ impl SwimChip {
         if rate == 0 {
             return Ok(());
         }
+        // The IWM writes on its own clock while the disk turns under the head
+        let write_cell = stream.minute_ticks / 60 * WRITE_CELL_CLOCKS;
+        let mut left = ticks;
+        while left > 0 {
+            let step = if self.iwm_writing() {
+                left.min((write_cell - self.write_phase).div_ceil(FLOPPY_CLOCK))
+            } else {
+                left
+            };
+            left -= step;
+            self.iwm_turn_disk(stream, head, step, rate, cycles - left, reading)?;
+            if self.iwm_writing() {
+                self.write_phase += step * FLOPPY_CLOCK;
+                if self.write_phase >= write_cell {
+                    self.write_phase -= write_cell;
+                    self.iwm_write_cell(stream, head);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Turns the disk by `ticks` that end at `now`, cell by cell
+    fn iwm_turn_disk(
+        &mut self,
+        stream: &mut FloppyStream,
+        head: usize,
+        ticks: Ticks,
+        rate: Ticks,
+        now: Ticks,
+        reading: bool,
+    ) -> Result<()> {
         let cell = stream.minute_ticks;
         self.disk_phase += ticks * rate;
         while self.disk_phase >= cell {
             self.disk_phase -= cell;
-            let cell_end = cycles - self.disk_phase / rate;
+            let cell_end = now - self.disk_phase / rate;
             self.iwm_tick_bit(stream, head, reading, cell_end)?;
         }
         Ok(())
+    }
+
+    /// Whether the IWM writes: it has bits in its shifter or its buffer, or a write is on
+    fn iwm_writing(&self) -> bool {
+        self.write_pos > 0 || self.write_buffer.is_some() || !self.write_turn.is_empty()
+    }
+
+    /// Writes a cell: the IWM shifts a bit out every cell of its own clock. When the write
+    /// ends, its bits take the place of the part of the track that turned under the head
+    /// meanwhile; a write that goes on for a turn makes the track that turn of bits.
+    fn iwm_write_cell(&mut self, stream: &mut FloppyStream, head: usize) {
+        if self.write_pos == 0 {
+            let Some(v) = self.write_buffer.take() else {
+                // No byte when the next one is due: the write ends, and the next one starts
+                // its clock with its first byte
+                stream.splice_track(head, self.write_start, &self.write_turn);
+                self.write_turn.clear();
+                self.write_phase = 0;
+                return;
+            };
+            self.write_shift = v;
+            self.write_pos = 8;
+        }
+        let bit = self.write_shift & 0x80 != 0;
+        self.write_shift <<= 1;
+        self.write_pos -= 1;
+
+        if self.write_turn.is_empty() {
+            self.write_start = stream.track_position;
+        }
+        self.write_turn.push(bit);
+        let turn = (60 * FLOPPY_CLOCK / (stream.rpm * WRITE_CELL_CLOCKS)) as usize;
+        if self.write_turn.len() >= turn {
+            stream.replace_track(head, self.write_start, &self.write_turn);
+            self.write_turn.clear();
+        }
     }
 
     /// Whether the bit of a cell that ends at `cell_end` reaches the shift register. The IWM
@@ -423,23 +497,6 @@ impl SwimChip {
         let bit = stream.next_bit(head);
         if self.iwm_bit_reaches_shifter(stream, bit, reading, cell_end) {
             self.iwm_shift_bit(bit);
-        }
-
-        if self.write_pos == 0 && self.write_buffer.is_some() {
-            // Write idle and new data in write FIFO, start writing 8 new bits
-            let Some(v) = self.write_buffer else {
-                unreachable!()
-            };
-            self.write_shift = v;
-            self.write_pos = 8;
-            self.write_buffer = None;
-        }
-        if self.write_pos > 0 {
-            // Write in progress - write one bit to current head location
-            let bit = self.write_shift & 0x80 != 0;
-            self.write_shift <<= 1;
-            self.write_pos -= 1;
-            stream.write_bit(head, bit);
         }
 
         Ok(())

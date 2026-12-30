@@ -361,6 +361,71 @@ impl FloppyStream {
         self.empty_cells > MAX_EMPTY_CELLS && self.weak_bit()
     }
 
+    /// Gets the bits of the bitstream track under `head`
+    fn read_track(&self, head: usize) -> Vec<bool> {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return Vec::new();
+        };
+        let TrackLength::Bits(len) = disk.data.get_track_length(head, self.track) else {
+            return Vec::new();
+        };
+        (0..len)
+            .map(|position| disk.data.get_track_bit(head, self.track, position))
+            .collect()
+    }
+
+    /// Gets whether a write records on the disk: there is one, and it isn't write-protected
+    fn records_writes(&self) -> bool {
+        matches!(&self.disk, Disk::Mac(Some(disk)) if !disk.write_protected)
+    }
+
+    /// Replaces the track under `head` with `bits`, a write of a turn that started after bit
+    /// `start`. The write keeps its place in the turn, and the head stays on its last bit.
+    /// Nothing is recorded on a write-protected disk.
+    pub fn replace_track(&mut self, head: usize, start: usize, bits: &[bool]) {
+        let Some(old_len) = self.track_bits(head) else {
+            return;
+        };
+        if !self.records_writes() {
+            return;
+        }
+        let first = (start + 1) % old_len * bits.len() / old_len;
+        let mut track = bits.to_vec();
+        track.rotate_right(first);
+        self.put_track(head, &track);
+        self.track_position = (first + bits.len() - 1) % bits.len();
+    }
+
+    /// Puts `bits`, a write that started after bit `start`, in place of the bits that
+    /// turned under `head` since then. The track's length changes by the difference, and
+    /// the head stays on the last bit written. Nothing is recorded on a write-protected disk.
+    pub fn splice_track(&mut self, head: usize, start: usize, bits: &[bool]) {
+        if !self.records_writes() {
+            return;
+        }
+        let mut track = self.read_track(head);
+        let len = track.len();
+        if len == 0 || bits.is_empty() {
+            return;
+        }
+        let first = (start + 1) % len;
+        let passed = (self.track_position + len - start) % len;
+        track.rotate_left(first);
+        track.splice(..passed, bits.iter().copied());
+        let first = first.min(track.len() - 1);
+        track.rotate_right(first);
+        self.put_track(head, &track);
+        self.track_position = (first + bits.len() - 1) % track.len();
+    }
+
+    fn put_track(&mut self, head: usize, bits: &[bool]) {
+        if let Disk::Mac(Some(disk)) = &mut self.disk {
+            disk.data.replace_track_bits(head, self.track, bits);
+            disk.dirty = true;
+            disk.written = true;
+        }
+    }
+
     /// Writes a bit to the current track position. Nothing is recorded on a write-protected
     /// disk. A 5.25" drive doesn't write.
     #[inline]

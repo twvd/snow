@@ -255,6 +255,15 @@ struct SwimChip {
     write_pos: usize,
     write_buffer: Option<u8>,
 
+    /// The part of the IWM's write cell gone by, in units of 1 / FLOPPY_CLOCK tick
+    write_phase: Ticks,
+
+    /// The bits of the write in progress, up to a turn of them
+    write_turn: Vec<bool>,
+
+    /// Where on the track the bits of `write_turn` start
+    write_start: usize,
+
     ism_phase_mask: u8,
     ism_error: IsmError,
     ism_mode: IsmStatus,
@@ -327,6 +336,9 @@ impl Swim {
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
+                write_phase: 0,
+                write_turn: Vec::new(),
+                write_start: 0,
 
                 iwm_status: IwmStatus(0),
                 iwm_mode: IwmMode(0),
@@ -1049,8 +1061,95 @@ mod tests {
 
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11662, 5_150_616_627_234_982_549)
+            (11661, 4_984_287_252_669_102_532)
         );
+    }
+
+    #[test]
+    fn iwm_write_of_a_turn_makes_the_track() {
+        let mut swim = swim_with(
+            DriveType::GCR800K,
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+        );
+        swim.drive(0).stream.track = TRACK;
+        swim.read(ENABLE);
+        let rpm = swim.drive(0).get_track_rpm();
+        let turn = swim.drive(0).get_turn_ticks();
+
+        // Write FF bytes for a turn and a half
+        swim.write(Q6H, 0);
+        swim.write(Q7H, 0xFF);
+        let mut time = 0;
+        for step in STEPS.iter().cycle() {
+            if time >= turn + turn / 2 {
+                break;
+            }
+            swim.tick(*step, ()).unwrap();
+            time += step;
+            if swim.read(Q6L).unwrap() & 0x80 != 0 {
+                swim.write(Q6H, 0xFF);
+            }
+        }
+        swim.read(Q6L);
+        swim.read(Q7L);
+
+        // A turn of 16-clock cells of 7.8336 MHz, all ones
+        let bits = swim.drive(0).stream.track_bits(0).unwrap();
+        assert_eq!(bits as Ticks, 60 * 7_833_600 / (rpm * 16));
+        let stream = &mut swim.drive(0).stream;
+        let mut ones = 0;
+        for position in 0..bits {
+            stream.track_position = position;
+            ones += usize::from(stream.head_bit(0));
+        }
+        assert_eq!(ones, bits);
+    }
+
+    #[test]
+    fn iwm_write_takes_the_place_of_the_bits_under_the_head() {
+        let mut swim = swim_with(
+            DriveType::GCR800K,
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+        );
+        swim.drive(0).stream.track = TRACK;
+        swim.read(ENABLE);
+        let old_len = swim.drive(0).stream.track_bits(0).unwrap();
+        let rpm = swim.drive(0).get_track_rpm();
+        let turn = 60 * 7_833_600 / (rpm * 16);
+
+        // Write 1000 bytes
+        swim.write(Q6H, 0);
+        swim.write(Q7H, gcr_byte(0));
+        let mut written = 1;
+        for step in STEPS.iter().cycle() {
+            swim.tick(*step, ()).unwrap();
+            if swim.read(Q6L).unwrap() & 0x80 != 0 {
+                if written == 1000 {
+                    break;
+                }
+                swim.write(Q6H, gcr_byte(written));
+                written += 1;
+            }
+        }
+        swim.read(Q7L);
+        swim.tick(1000, ()).unwrap();
+
+        // The disk turned under the 8000 cells of the write by 8000 x old_len / turn bits
+        let stream = &mut swim.drive(0).stream;
+        let len = stream.track_bits(0).unwrap();
+        let passed = 8000 * old_len as Ticks / turn;
+        assert!((old_len as Ticks + 8000 - passed).abs_diff(len as Ticks) <= 2);
+
+        // The bytes are on the track, one after the other
+        let mut bits = Vec::new();
+        for position in 0..2 * len {
+            stream.track_position = position % len;
+            bits.push(stream.head_bit(0));
+        }
+        let expected: Vec<bool> = (0..8000)
+            .map(|n| gcr_byte(n / 8) & (0x80 >> (n % 8)) != 0)
+            .collect();
+        assert!(bits.windows(8000).any(|window| window == expected));
     }
 
     /// The CRC-32 of a MOOF file
@@ -1550,7 +1649,7 @@ mod tests {
         assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
         // A strobe goes nowhere
         swim.read(LSTRBH);
-        swim.tick(100, ()).unwrap();
+        swim.tick(1000, ()).unwrap();
     }
 
     #[test]
