@@ -844,7 +844,9 @@ impl Tickable for MacPortableBus {
             self.asc.tick(self.speed == EmulatorSpeed::Accurate)?;
         }
 
-        self.swim.intdrive = self.via.pb().drivesel();
+        self.swim.intdrive = self
+            .model
+            .selects_second_internal_drive(self.via.pb().drivesel());
         self.swim.tick(native_ticks, ())?;
         self.scc.tick(native_ticks, ctx.bus_frequency);
 

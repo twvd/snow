@@ -890,7 +890,9 @@ impl Tickable for CompactMacBus {
             if self.model <= MacModel::Plus {
                 self.via.b_in.set_h4(self.video.in_hblank());
             } else {
-                self.swim.intdrive = self.via.pa().drivesel();
+                self.swim.intdrive = self
+                    .model
+                    .selects_second_internal_drive(self.via.pa().drivesel());
             }
 
             // VBlank interrupt

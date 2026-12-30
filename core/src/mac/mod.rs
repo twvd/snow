@@ -355,6 +355,21 @@ impl MacModel {
         }
     }
 
+    /// Whether the drive select output of the VIA selects the second internal floppy drive, the
+    /// one in slot 3, rather than the one in slot 1.
+    ///
+    /// On the Macintosh SE, "When vDriveSel is set high, the /ENBL1 line of the IWM selects the
+    /// lower internal floppy disk drive. When vDriveSel is set low, the /ENBL1 line selects the
+    /// (optional) upper internal floppy disk drive" (Guide to the Macintosh Family Hardware, 2nd
+    /// edition, VIA data register A). The .Sony driver in the ROMs of the SE, SE FDHD and Portable
+    /// sets the output for the first internal drive and clears it for the second.
+    pub(crate) const fn selects_second_internal_drive(self, drivesel: bool) -> bool {
+        match self {
+            Self::SE | Self::SeFdhd | Self::Portable | Self::Portable15MB => !drivesel,
+            _ => drivesel,
+        }
+    }
+
     /// The buses this Mac model has before any optional device is added, with the device each
     /// slot has without being asked. A description only: no machine needs to exist.
     pub fn buses(self) -> Vec<Bus> {
