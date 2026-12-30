@@ -106,7 +106,7 @@ impl FloppySectorData {
 
     /// Encodes the sectors into the bit cells of tracks, as a drive formats and writes them:
     /// GCR for a 400K or 800K disk, MFM for a 1.44MB or 720K disk (which needs the fluxfox
-    /// feature). An unformatted track is noise.
+    /// feature). An unformatted track is empty.
     pub fn encode(&self) -> Result<FloppyBitData> {
         let mut bits = self.encode_formatted()?;
         for (i, &formatted) in self.formatted.iter().enumerate() {
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unformatted_track_encodes_as_noise() {
+    fn an_unformatted_track_encodes_as_empty() {
         let mut sectors = FloppySectorData::new_blank(FloppyType::Mac800K, "");
         sectors.format(FloppyType::Mac800K);
         sectors.formatted[2 * 5 + 1] = false;

@@ -245,7 +245,7 @@ impl FloppyImageLoader for Woz {
             .map(String::as_str)
             .unwrap_or_else(|| filename.unwrap_or_default());
 
-        // The tracks not in the image keep the random bits of a new image
+        // The tracks not in the image stay empty, as in a new image
         let mut img = FloppyBitData::new_empty(floppy_type, title);
         for (k, v) in &woz.metadata {
             img.set_metadata(k, v);

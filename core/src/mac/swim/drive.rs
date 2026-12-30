@@ -1055,7 +1055,7 @@ mod tests {
     }
 
     /// Writes the bit under the head of a drive that was just made, changing its value, and
-    /// returns the new value. A blank disk is filled with noise.
+    /// returns the new value. A blank disk reads as noise.
     fn flip_bit(drv: &mut FloppyDrive) -> bool {
         let bit = !drv.stream.floppy().unwrap().get_track_bit(0, 4, 0);
         drv.stream.write_bit(0, bit);
@@ -1627,6 +1627,24 @@ mod tests {
         let disk = FloppyDisk::bits(FloppyBitData::new(FloppyType::Mac800K, ""), None, false);
         drv.disk_insert(disk);
         assert_eq!(drv.stream.head(true), 0);
+    }
+
+    #[test]
+    fn the_seed_sets_the_noise_of_an_unwritten_side() {
+        let read = |seed| {
+            let mut drv = drive(0, DriveType::GCR800K);
+            let disk = FloppyDisk::bits(FloppyBitData::new(FloppyType::Mac400K, ""), None, false);
+            drv.disk_insert(disk);
+            drv.stream.not_ready = false;
+            drv.stream.seed_weak_bits(Some(seed));
+            (0..1000)
+                .map(|_| drv.stream.next_bit(1))
+                .collect::<Vec<_>>()
+        };
+        let noise = read(0);
+        assert!(noise.contains(&true) && noise.contains(&false));
+        assert_eq!(noise, read(0));
+        assert_ne!(noise, read(1));
     }
 
     #[test]
