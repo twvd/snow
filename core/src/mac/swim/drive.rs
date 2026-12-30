@@ -510,7 +510,7 @@ impl FloppyDrive {
                 if (self.stream.track + 1) >= Self::DISK_TRACKS {
                     error!("Drive {}: head moving further than track 79!", self.idx);
                 } else {
-                    self.stream.track += 1;
+                    self.stream.step_to(self.stream.track + 1);
                 }
             }
             HeadStepDirection::Down => {
@@ -519,13 +519,10 @@ impl FloppyDrive {
                     // without looking at the track 0 signal
                     trace!("Drive {}: head moving lower than track 0", self.idx);
                 } else {
-                    self.stream.track -= 1;
+                    self.stream.step_to(self.stream.track - 1);
                 }
             }
         }
-
-        self.stream.flux_ticks = 0;
-        self.stream.flux_left = 0;
 
         // * The Mac ROM runs a 434 cycle wait loop with a limit of 80,
         //   meaning we have 34720 cycles, around 4.34ms (on Mac Plus).
@@ -566,7 +563,7 @@ impl FloppyDrive {
 
         match reg {
             DriveWriteReg::MOTORON => {
-                self.stream.track_position = 0;
+                self.stream.rewind();
                 self.motor = true;
 
                 // 400K drive datasheet 2.3.3 'Motor start time' is 400ms.
@@ -631,7 +628,7 @@ impl FloppyDrive {
         // The stream records nothing on a disk whose write_protected is set.
         self.stream.set_disk(Some(disk));
         self.switched = true;
-        self.stream.track_position = 0;
+        self.stream.rewind();
         // The turn of a track depends on the disk (see `turn_cells()`)
         self.update_ticks_per_bit();
         if self.motor {
@@ -746,8 +743,14 @@ impl FloppyDrive {
         }
 
         // 60 pulses a turn (800K drive ERS 669-0452-A, 3.2.4.11): on a bitstream
-        // track, from where the disk is in its turn
-        if let Some(bits) = self.stream.track_bits(0) {
+        // track, from where the disk is in its turn under the head that counts it
+        let bits = self.stream.position_bits;
+        if bits != 0
+            && self
+                .stream
+                .track_bits(self.stream.selected_head())
+                .is_some()
+        {
             let position = (self.stream.track_position % bits) as Ticks;
             let edge = position * Self::TACHO_SPEED * 2 / bits as Ticks;
             return !edge.is_multiple_of(2);
@@ -990,6 +993,7 @@ mod tests {
         let Some(bits) = drv.stream.track_bits(0) else {
             unreachable!()
         };
+        drv.stream.position_bits = bits;
 
         let mut last = drv.get_tacho();
         let mut edges = 0;
@@ -1001,6 +1005,23 @@ mod tests {
             }
         }
         edges
+    }
+
+    #[test]
+    fn disk_keeps_its_angle_on_another_track() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        drv.stream.set_disk(Some(blank("", false)));
+        drv.motor = true;
+        drv.stream.track = 15;
+        let outer = drv.stream.track_bits(0).unwrap();
+        drv.stream.position_bits = outer;
+        drv.stream.track_position = outer / 2;
+
+        drv.stream.track = 16;
+        let inner = drv.stream.track_bits(0).unwrap();
+        assert_ne!(inner, outer);
+        drv.stream.next_bit(0);
+        assert_eq!(drv.stream.track_position, inner / 2 + 1);
     }
 
     #[test]
@@ -2302,6 +2323,22 @@ mod tests {
             .set_actual_track_length(0, track, 76000);
         write_cells(&mut drv, 80000);
         assert_eq!(track_length(&drv), 76000);
+    }
+
+    #[test]
+    fn a_reformat_keeps_the_head_on_the_cell_it_writes() {
+        let mut drv = drive(0, DriveType::SuperDrive);
+        blank_of(&mut drv, FloppyType::Mac800K).unwrap();
+        drv.write_drive_reg(MFMMODE);
+        for _ in 0..30000 {
+            drv.stream.next_bit(0);
+        }
+        let start = drv.stream.track_position;
+
+        // Back at its start, the write goes on in the cells the track grows by
+        write_cells(&mut drv, 74641);
+        assert_eq!(track_length(&drv), 100000);
+        assert_eq!(drv.stream.track_position, start + 1);
     }
 
     #[test]

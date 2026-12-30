@@ -733,6 +733,7 @@ impl Swim {
             if let Some(stream) = stream {
                 // Advance read/write operation
                 let head = stream.head(self.sel);
+                stream.select_head(head, ticks);
                 match self.mode {
                     SwimMode::Iwm => {
                         let reading = !self.q6 && !self.q7;
@@ -1176,7 +1177,20 @@ mod tests {
         let flux: Vec<u8> = (0..20_000)
             .map(|n: u32| LENGTHS[(n.wrapping_mul(2_654_435_761) >> 24) as usize % 10])
             .collect();
+        flux_moof(&[(TRACK, flux)])
+    }
 
+    /// An 800K disk with flux tracks on side 0, as a MOOF file has them: (track, intervals)
+    fn flux_moof(tracks: &[(usize, Vec<u8>)]) -> FloppyBitData {
+        let tracks: Vec<(usize, usize, Vec<u8>)> = tracks
+            .iter()
+            .map(|(track, flux)| (*track, 0, flux.clone()))
+            .collect();
+        flux_moof_sides(&tracks)
+    }
+
+    /// An 800K disk with flux tracks, as a MOOF file has them: (track, side, intervals)
+    fn flux_moof_sides(tracks: &[(usize, usize, Vec<u8>)]) -> FloppyBitData {
         let mut file = b"MOOF\xFF\n\r\n\0\0\0\0".to_vec();
         // INFO: version 1, an 800K disk
         let mut info = [0; 44];
@@ -1185,22 +1199,32 @@ mod tests {
         file.extend(b"INFO");
         file.extend(44u32.to_le_bytes());
         file.extend(info);
-        // FLUX: the track is entry 0 of TRKS
+        // FLUX: track n is entry n of TRKS
         let mut map = [0xFF; 160];
-        map[TRACK * 2] = 0;
+        for (n, (track, side, _)) in tracks.iter().enumerate() {
+            map[track * 2 + side] = n as u8;
+        }
         file.extend(b"FLUX");
         file.extend(160u32.to_le_bytes());
         file.extend(map);
-        // TRKS: its bytes start at block 3
+        // TRKS: their bytes from block 3 on
         let mut trks = [0; 1280];
-        trks[0] = 3;
-        trks[2] = flux.len().div_ceil(512) as u8;
-        trks[4..8].copy_from_slice(&(flux.len() as u32).to_le_bytes());
+        let mut block = 3;
+        for (n, (_, _, flux)) in tracks.iter().enumerate() {
+            let blocks = flux.len().div_ceil(512);
+            trks[n * 8..n * 8 + 2].copy_from_slice(&(block as u16).to_le_bytes());
+            trks[n * 8 + 2..n * 8 + 4].copy_from_slice(&(blocks as u16).to_le_bytes());
+            trks[n * 8 + 4..n * 8 + 8].copy_from_slice(&(flux.len() as u32).to_le_bytes());
+            block += blocks;
+        }
         file.extend(b"TRKS");
         file.extend(1280u32.to_le_bytes());
         file.extend(trks);
-        file.resize(3 * 512, 0);
-        file.extend(&flux);
+        for (_, _, flux) in tracks {
+            file.resize(file.len().div_ceil(512) * 512, 0);
+            file.extend(flux);
+        }
+        file.resize(file.len().div_ceil(512) * 512, 0);
         let crc = crc32(&file[12..]);
         file[8..12].copy_from_slice(&crc.to_le_bytes());
 
@@ -1217,6 +1241,93 @@ mod tests {
             iwm_read(&mut swim, 1_400_000),
             (4671, 11_028_963_911_143_296_831)
         );
+    }
+
+    #[test]
+    fn flux_track_turns_under_the_other_head() {
+        let spinning = || {
+            let mut swim = swim_with(DriveType::GCR800K, flux_image());
+            swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+            swim.drive(0).not_ready = 0;
+            swim.read(ENABLE);
+            swim
+        };
+        let place = |swim: &mut Swim| {
+            let stream = &swim.drive(0).stream;
+            (stream.track_position, stream.flux_left)
+        };
+
+        // Head 1 reads the blank side for a while, in the middle of the flux track's turn
+        let mut switched = spinning();
+        switched.tick(300_000, ()).unwrap();
+        switched.sel = true;
+        switched.tick(123_457, ()).unwrap();
+        switched.sel = false;
+        switched.tick(1, ()).unwrap();
+
+        let mut stayed = spinning();
+        stayed.tick(300_000 + 123_457 + 1, ()).unwrap();
+        assert_eq!(place(&mut switched), place(&mut stayed));
+    }
+
+    #[test]
+    fn step_keeps_the_angle_between_flux_tracks() {
+        // A quarter of a turn of 20000 intervals of 32 ticks, then of 30000 of 16
+        let image = flux_moof(&[(TRACK, vec![32; 20_000]), (TRACK + 1, vec![16; 30_000])]);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        stream.track = TRACK;
+        let tick_rate = stream.tick_rate as i64;
+        stream.track_position = 5000;
+        stream.flux_left = 16 * tick_rate;
+
+        // 160016 of 640000 ticks: 120012 of 480000
+        stream.step_to(TRACK + 1);
+        assert_eq!(stream.track_position, 7500);
+        assert_eq!(stream.flux_left, 4 * tick_rate);
+
+        stream.step_to(TRACK);
+        assert_eq!(stream.track_position, 5000);
+        assert_eq!(stream.flux_left, 16 * tick_rate);
+    }
+
+    #[test]
+    fn a_head_left_for_many_turns_comes_back_where_the_disk_is() {
+        // A turn of 10000 intervals of 32 flux ticks: 640000 ticks at 16 MHz
+        let image = flux_moof(&[(TRACK, vec![32; 10_000])]);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        stream.track = TRACK;
+        let place = |stream: &mut stream::FloppyStream, ticks: Ticks| {
+            stream.track_position = 100;
+            stream.flux_left = 0;
+            stream.select_head(1, 0);
+            stream.select_head(1, ticks);
+            stream.select_head(0, 0);
+            (stream.track_position, stream.flux_left)
+        };
+        let near = place(stream, 1000);
+        assert_eq!(near, (116, 12 * 16_000_000));
+        assert_eq!(place(stream, 1000 + 3600 * 640_000), near);
+    }
+
+    #[test]
+    fn tach_follows_the_clock_on_a_flux_track_under_the_selected_head() {
+        // Side 0 has no track here, side 1 a flux track
+        let image = flux_moof_sides(&[(TRACK, 1, vec![32; 20_000])]);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let drive = swim.drive(0);
+        drive.stream.track = TRACK;
+        drive.stream.select_head(1, 0);
+        drive.stream.position_bits = 1000;
+
+        // The transition the head is at doesn't count as a place in a bitstream turn
+        drive.stream.track_position = 0;
+        let tach = drive.get_tacho();
+        for position in 1..200 {
+            drive.stream.track_position = position;
+            assert_eq!(drive.get_tacho(), tach);
+        }
     }
 
     #[test]
