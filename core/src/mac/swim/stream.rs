@@ -29,6 +29,11 @@ enum Disk {
 /// to 74,640 cells, of a 720K MFM track 100,000.
 const MFM_TRACK_CELLS: usize = 90_000;
 
+/// The cells in a row without a flux transition that a drive reads as they are. From the next one
+/// on, it picks up noise (see `FloppyStream::read_cell()`). Valid data has at most 2 in GCR and 3
+/// in MFM.
+const MAX_EMPTY_CELLS: usize = 4;
+
 /// A write that goes on cell after cell
 struct WriteRun {
     head: usize,
@@ -92,8 +97,10 @@ pub struct FloppyStream {
 
     head_bit: [bool; 2],
 
-    /// Noise source for garbage read while the drive is not ready, and for the weak bits the
-    /// controller reads
+    /// Cells in a row without a flux transition, as they came off the disk
+    empty_cells: usize,
+
+    /// Noise source for garbage read while the drive is not ready, and for weak bits
     weak_bit_rng: WeakBitRng,
 }
 
@@ -125,6 +132,7 @@ impl FloppyStream {
             flux_ticks: 0,
             flux_ticks_left: 0,
             head_bit: [false; 2],
+            empty_cells: 0,
             weak_bit_rng: WeakBitRng::default(),
         }
     }
@@ -286,10 +294,29 @@ impl FloppyStream {
         self.track_position = (self.track_position + 1) % tracklen;
 
         // Garbage if drive is not yet ready
-        if self.not_ready {
-            return self.weak_bit();
+        let bit = if self.not_ready {
+            self.weak_bit()
+        } else {
+            self.head_bit(head)
+        };
+        self.read_cell(bit)
+    }
+
+    /// Passes a cell that comes off a Mac disk through the read amplifier of the drive. Returns
+    /// the bit the controller gets.
+    ///
+    /// Valid sequences are 1, 01 and 001 in GCR, and up to 0001 in MFM. With no flux transitions
+    /// for longer, the automatic gain control of the drive makes it pick up noise, and give
+    /// transitions at random intervals. This is sometimes called 'weak bits'. Some copy
+    /// protection schemes rely on it. A track that was never written reads as noise this way.
+    #[inline]
+    pub fn read_cell(&mut self, bit: bool) -> bool {
+        if bit {
+            self.empty_cells = 0;
+            return true;
         }
-        self.head_bit(head)
+        self.empty_cells += 1;
+        self.empty_cells > MAX_EMPTY_CELLS && self.weak_bit()
     }
 
     /// Writes a bit to the current track position. Nothing is recorded on a write-protected

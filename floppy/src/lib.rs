@@ -12,7 +12,6 @@ pub use sectors::FloppySectorData;
 use std::collections::HashMap;
 
 use anyhow::Result;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_big_array::{Array, BigArray};
 use strum::EnumIter;
@@ -225,7 +224,8 @@ impl FloppyBitData {
     /// Creates a new, empty image for the specified type
     /// Tracks are sized to their approximate size
     ///
-    /// Image is filled with random noise
+    /// The tracks have no flux transitions, as on a disk that was never written: a drive reads
+    /// noise there
     pub fn new(floppy_type: FloppyType, title: &str) -> Self {
         let mut img = Self::new_internal(floppy_type, title);
         for side in 0..FLOPPY_MAX_SIDES {
@@ -261,15 +261,14 @@ impl FloppyBitData {
     }
 
     /// Resizes the length of a track to the actual size used in the image. Cells past the old
-    /// end are noise.
+    /// end have no flux transition.
     pub fn set_actual_track_length(&mut self, side: usize, track: usize, sz: usize) {
         let TrackLength::Bits(_old_sz) = self.get_track_length(side, track) else {
             panic!("Invalid operation on a flux track")
         };
 
         self.bitlen[side][track] = sz;
-        let mut rng = rand::rng();
-        self.trackdata[side][track].resize_with(sz / 8 + 1, || rng.random());
+        self.trackdata[side][track].resize(sz / 8 + 1, 0);
     }
 
     pub fn get_track_type(&self, side: usize, track: usize) -> TrackType {
@@ -403,7 +402,7 @@ impl FloppyBitData {
             })
     }
 
-    /// Fills a track with noise, of the length of a track of the disk's type
+    /// Clears a track, to the length of a track of the disk's type
     pub(crate) fn unformat_track(&mut self, side: usize, track: usize) {
         self.set_actual_track_length(side, track, 0);
         self.trackdata[side][track].clear();

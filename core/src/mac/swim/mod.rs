@@ -239,7 +239,6 @@ struct SwimChip {
     iwm_mode: IwmMode,
     shdata: u8,
     datareg: u8,
-    iwm_zeroes: usize,
     write_shift: u8,
     write_pos: usize,
     write_buffer: Option<u8>,
@@ -308,7 +307,6 @@ impl Swim {
 
                 shdata: 0,
                 datareg: 0,
-                iwm_zeroes: 0,
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
@@ -749,7 +747,6 @@ impl Debuggable for Swim {
                     dbgprop_header!("Reading"),
                     dbgprop_byte!("Data register", self.chip.datareg),
                     dbgprop_byte_bin!("Read shifter", self.chip.shdata),
-                    dbgprop_udec!("Zeroes", self.chip.iwm_zeroes),
                     dbgprop_header!("Writing"),
                     dbgprop_byte_bin!("Write shifter", self.chip.write_shift),
                     dbgprop_udec!("Write position", self.chip.write_pos),
@@ -1055,13 +1052,13 @@ mod tests {
 
     #[test]
     fn ism_mfm_track_bit_for_bit() {
-        // A disk with no transition at all: only what the test writes can be read
+        // A disk of MFM zeros (cells 10): no marks but the ones the test writes, and no noise
         let mut image = FloppyBitData::new(FloppyType::Mfm144M, "");
         let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
             unreachable!()
         };
         for pos in 0..len {
-            image.set_track_bit(0, TRACK, pos, false);
+            image.set_track_bit(0, TRACK, pos, pos % 2 == 0);
         }
         let mut swim = swim_with(DriveType::SuperDrive, image);
         let turn = swim.drive(0).get_ticks_per_bit() * len as Ticks;
@@ -1101,7 +1098,7 @@ mod tests {
         // The write ends when the FIFO runs empty
         assert_eq!(swim.read(ISM_ERROR), Some(0x01));
 
-        // Read a whole turn: each byte with the handshake register that announced it and the
+        // Read back what was written, within a turn: each byte with the handshake register that announced it and the
         // time it came at
         swim.write(ISM_MODE_ZERO, MODE_WRITE | MODE_ACTION);
         swim.write(ISM_MODE_ONE, MODE_CLEAR_FIFO);
@@ -1109,7 +1106,7 @@ mod tests {
         swim.write(ISM_MODE_ONE, MODE_ACTION);
         let (mut count, mut sum, mut time) = (0, 0, 0);
         for step in STEPS.iter().cycle() {
-            if time >= turn {
+            if time >= turn || count == 45 {
                 break;
             }
             swim.tick(*step, ()).unwrap();

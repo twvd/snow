@@ -257,26 +257,10 @@ impl Swim {
 
 impl SwimChip {
     /// Shifts a bit into the read data shift register
-    fn iwm_shift_bit(&mut self, stream: &FloppyStream, bit: bool) {
+    fn iwm_shift_bit(&mut self, bit: bool) {
         self.shdata <<= 1;
         if bit {
-            // 1 coming off the disk
-            self.iwm_zeroes = 0;
             self.shdata |= 1;
-        } else {
-            // 0 coming off the disk (no transition within the bit cell window)
-            //
-            // If this happens more than twice (valid sequences are 1, 01, 001),
-            // meaning there are no flux transitions for a period beyond the drive/IWM
-            // specs, the analogue characteristics (automatic gain control) of the
-            // drive will cause it to start picking up more noise and generate spurious
-            // transitions at random intervals.
-            // This is sometimes called 'weak bits'. Some copy protection schemes rely on
-            // this phenomenon.
-            self.iwm_zeroes += 1;
-            if self.iwm_zeroes > 4 && stream.weak_bit() {
-                self.shdata |= 1;
-            }
         }
 
         if self.shdata & 0x80 != 0 {
@@ -334,9 +318,9 @@ impl SwimChip {
             // Transition occured within the window, shift bits into the
             // IWM shift register.
             for _ in 0..(time.get_zeroes()) {
-                self.iwm_shift_bit(stream, false);
+                self.iwm_shift_bit(stream.read_cell(false));
             }
-            self.iwm_shift_bit(stream, true);
+            self.iwm_shift_bit(stream.read_cell(true));
             stream.transition_read(head);
         }
 
@@ -362,7 +346,7 @@ impl SwimChip {
     fn iwm_tick_bit(&mut self, stream: &mut FloppyStream, head: usize) -> Result<()> {
         // Progress the head over the track
         let bit = stream.next_bit(head);
-        self.iwm_shift_bit(stream, bit);
+        self.iwm_shift_bit(bit);
 
         if self.write_pos == 0 && self.write_buffer.is_some() {
             // Write idle and new data in write FIFO, start writing 8 new bits
