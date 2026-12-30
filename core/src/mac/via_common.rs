@@ -260,7 +260,7 @@ pub struct ViaCommon<W: ViaWiring> {
     /// Timer 1 was loaded by a write to T1C-H and holds its count for the next cycle
     t1_loaded: bool,
 
-    /// Timer 1 ran out in free-running mode and reloads in the next cycle
+    /// Timer 1 ran out and reloads in the next cycle
     t1_reload: bool,
 
     /// Timer 1 output state, overlaid on PB7 if enabled
@@ -546,9 +546,10 @@ impl<W: ViaWiring> ViaCommon<W> {
     ///
     /// A timer shows the count written to its high counter for the whole next
     /// cycle before it counts down (R6522 data sheet, figures 15 and 18), so
-    /// it runs out after N + 2 cycles (N + 1.5 on a real 6522). In
-    /// free-running mode, Timer 1 takes another cycle to reload from
-    /// the latch, which makes its period N + 2 cycles.
+    /// it runs out after N + 2 cycles (N + 1.5 on a real 6522). After it
+    /// shows $FFFF, Timer 1 reloads from the latch in the next cycle, in
+    /// one-shot mode too (W65C22 data sheet, figure 2-3), which makes its
+    /// period N + 2 cycles. Timer 2 counts on from $FFFF.
     pub fn tick_timers(&mut self, ticks: Ticks) -> Result<()> {
         // Timer 1
         let mut t1ticks: u16 = ticks.try_into()?;
@@ -564,16 +565,18 @@ impl<W: ViaWiring> ViaCommon<W> {
         let t1ovf;
         (self.t1cnt.0, t1ovf) = self.t1cnt.0.overflowing_sub(t1ticks);
 
-        if t1ovf && self.t1_enable {
-            self.set_irq(IRQ_T1);
-            if !self.acr.t1_freerun() {
-                // Single shot mode
-                self.t1_enable = false;
-                self.t1_output = true;
-            } else {
-                // Free running mode
-                self.t1_reload = true;
-                self.t1_output = !self.t1_output;
+        if t1ovf {
+            self.t1_reload = true;
+            if self.t1_enable {
+                self.set_irq(IRQ_T1);
+                if !self.acr.t1_freerun() {
+                    // Single shot mode
+                    self.t1_enable = false;
+                    self.t1_output = true;
+                } else {
+                    // Free running mode
+                    self.t1_output = !self.t1_output;
+                }
             }
         }
 
@@ -810,7 +813,13 @@ mod tests {
         via.read(ViaReg::T1CL);
         assert_eq!(via.ifr, 0);
 
-        // Counter keeps running but does not fire again
+        // Reloads from the latch in the next cycle, but does not fire again
+        assert_eq!(via.t1cnt.0, 0xFFFF);
+        via.tick_timers(1).unwrap();
+        assert_eq!(via.t1cnt.0, 0x0010);
+        via.tick_timers(0x11).unwrap();
+        assert_eq!(via.t1cnt.0, 0xFFFF);
+        assert_eq!(via.ifr, 0);
         via.tick_timers(0xFFFF).unwrap();
         via.tick_timers(0xFFFF).unwrap();
         assert_eq!(via.ifr, 0);
