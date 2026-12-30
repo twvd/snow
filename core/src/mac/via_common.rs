@@ -274,6 +274,9 @@ pub struct ViaCommon<W: ViaWiring> {
 
     t2_enable: bool,
 
+    /// Timer 2 was loaded by a write to T2C-H and holds its count for the next cycle
+    t2_loaded: bool,
+
     /// Levels of the control lines, by interrupt flag (set = high)
     lines: u8,
 }
@@ -310,6 +313,7 @@ impl<W: ViaWiring> ViaCommon<W> {
             t2cnt: Field16(0),
             t2latch: Field16(0),
             t2_enable: false,
+            t2_loaded: false,
 
             lines: IRQ_CA1 | IRQ_CA2 | IRQ_CB1 | IRQ_CB2,
         }
@@ -326,6 +330,7 @@ impl<W: ViaWiring> ViaCommon<W> {
         self.pcr = RegisterPCR(0);
         self.acr = RegisterACR(0);
         self.t1_loaded = false;
+        self.t2_loaded = false;
         self.t1_reload = false;
     }
 
@@ -479,6 +484,7 @@ impl<W: ViaWiring> ViaCommon<W> {
 
                 // Start timer
                 self.t2_enable = true;
+                self.t2_loaded = true;
                 self.t2cnt = self.t2latch;
             }
 
@@ -538,10 +544,10 @@ impl<W: ViaWiring> ViaCommon<W> {
 
     /// Advances the timers by the given amount of VIA clock cycles
     ///
-    /// Timer 1 shows the count written to T1C-H for the whole next cycle
-    /// before it counts down (R6522 data sheet, figure 15), so it runs out
-    /// after N + 2 cycles (N + 1.5 on a real 6522). Timer 2 runs out after
-    /// N + 1. In free-running mode, Timer 1 takes another cycle to reload from
+    /// A timer shows the count written to its high counter for the whole next
+    /// cycle before it counts down (R6522 data sheet, figures 15 and 18), so
+    /// it runs out after N + 2 cycles (N + 1.5 on a real 6522). In
+    /// free-running mode, Timer 1 takes another cycle to reload from
     /// the latch, which makes its period N + 2 cycles.
     pub fn tick_timers(&mut self, ticks: Ticks) -> Result<()> {
         // Timer 1
@@ -572,8 +578,13 @@ impl<W: ViaWiring> ViaCommon<W> {
         }
 
         // Timer 2
+        let mut t2ticks: u16 = ticks.try_into()?;
+        if self.t2_loaded && t2ticks > 0 {
+            self.t2_loaded = false;
+            t2ticks -= 1;
+        }
         let t2ovf;
-        (self.t2cnt.0, t2ovf) = self.t2cnt.0.overflowing_sub(ticks.try_into()?);
+        (self.t2cnt.0, t2ovf) = self.t2cnt.0.overflowing_sub(t2ticks);
 
         if t2ovf && self.t2_enable {
             self.t2_enable = false;
@@ -896,6 +907,9 @@ mod tests {
         assert_eq!(via.t2cnt.0, 0x0102);
         assert_eq!(via.read(ViaReg::T2CH), 0x01);
 
+        // Holds the written count for the next cycle
+        via.tick_timers(1).unwrap();
+        assert_eq!(via.t2cnt.0, 0x0102);
         via.tick_timers(0x0102).unwrap();
         assert_eq!(via.ifr, 0);
         via.tick_timers(1).unwrap();
