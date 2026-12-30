@@ -758,6 +758,14 @@ impl FloppyStream {
         self.flux_left <= 0
     }
 
+    /// Converts flux ticks to periods of a clock `fclks_per_clk` times slower than the
+    /// controller's
+    pub fn convert_flux_to_clks(&self, flux: FluxTicks, fclks_per_clk: Ticks) -> FluxTicks {
+        let clks =
+            i64::from(flux) * self.tick_rate as i64 / (FLUX_TICK_RATE * fclks_per_clk as i64);
+        clks.try_into().unwrap_or(FluxTicks::MAX)
+    }
+
     /// Converts ticks of the controller to flux ticks
     pub fn flux_ticks_in(&self, ticks: Ticks) -> FluxTicks {
         let flux = ticks as i64 * FLUX_TICK_RATE / self.tick_rate as i64;

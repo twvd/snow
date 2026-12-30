@@ -83,10 +83,11 @@ enum FluxTransitionTime {
 }
 
 impl FluxTransitionTime {
-    pub fn from_ticks_ex(ticks: FluxTicks, _fast: bool, _highf: bool) -> Option<Self> {
+    /// Decodes the time between two transitions, `ticks` periods of the IWM's CLK, in the IWM
+    /// mode with this fast and 8 MHz bits
+    pub fn from_ticks_ex(ticks: FluxTicks, fast: bool, highf: bool) -> Option<Self> {
         // Below is from Integrated Woz Machine (IWM) Specification, 1982, rev 19, page 4.
-        // TODO fast/low frequency mode.. The Mac SE sets mode to 0x17, which makes things not work?
-        match (true, true) {
+        match (fast, highf) {
             (false, false) | (true, false) => match ticks {
                 7..=20 => Some(Self::Short),
                 21..=34 => Some(Self::Medium),
@@ -255,7 +256,7 @@ struct SwimChip {
     write_pos: usize,
     write_buffer: Option<u8>,
 
-    /// The part of the IWM's write cell gone by, in units of 1 / FLOPPY_CLOCK tick
+    /// The FCLK periods of the IWM's write cell gone by
     write_phase: Ticks,
 
     /// The bits of the write in progress, up to a turn of them
@@ -993,9 +994,20 @@ mod tests {
         0xAA | (x as u8 & 0x55)
     }
 
-    /// The controller with a disk turning in its first drive, which is ready
+    /// Sets the IWM mode, with the drive disabled
+    fn set_iwm_mode(swim: &mut Swim, mode: u8) {
+        swim.read(DISABLE);
+        swim.read(Q6H);
+        swim.write(Q7H, mode);
+        swim.read(Q7L);
+        swim.read(Q6L);
+    }
+
+    /// The controller with a disk turning in its first drive, which is ready, and the IWM in
+    /// the mode of the Macintosh SE: slow, 8 MHz, so 32 ticks a bit cell
     fn swim_with(drive: DriveType, image: FloppyBitData) -> Swim {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[drive]);
+        set_iwm_mode(&mut swim, 0x17);
         swim.drive(0)
             .disk_insert(FloppyDisk::bits(image, None, false));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
@@ -1062,7 +1074,7 @@ mod tests {
 
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11661, 4_984_287_252_669_102_532)
+            (11674, 9_382_163_810_659_338_651)
         );
     }
 
@@ -1094,9 +1106,9 @@ mod tests {
         swim.read(Q6L);
         swim.read(Q7L);
 
-        // A turn of 16-clock cells of 7.8336 MHz, all ones
+        // A turn of 32-tick cells, all ones
         let bits = swim.drive(0).stream.track_bits(0).unwrap();
-        assert_eq!(bits as Ticks, 60 * 7_833_600 / (rpm * 16));
+        assert_eq!(bits as Ticks, 60 * 16_000_000 / (rpm * 32));
         let stream = &mut swim.drive(0).stream;
         let mut ones = 0;
         for position in 0..bits {
@@ -1116,7 +1128,7 @@ mod tests {
         swim.read(ENABLE);
         let old_len = swim.drive(0).stream.track_bits(0).unwrap();
         let rpm = swim.drive(0).get_track_rpm();
-        let turn = 60 * 7_833_600 / (rpm * 16);
+        let turn = 60 * 16_000_000 / (rpm * 32);
 
         // Write 1000 bytes
         swim.write(Q6H, 0);

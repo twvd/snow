@@ -89,6 +89,33 @@ bitfield! {
     }
 }
 
+/// The clock of the IWM's serial logic, CLK, comes from its FCLK input: "In fast mode the CLK
+/// clock is equivalent to the clock input on FCLK. In slow mode CLK is equivalent to the clock
+/// input on FCLK divided by two." A bit cell is 16 CLK periods with the 8 MHz clock descriptor
+/// and 14 with the 7 MHz one: "in 7M and slow mode the bit cell time will be 28 FCLK clock
+/// input periods in duration, in 8M and slow mode the cell time will be 32 periods, and in 8M
+/// and fast mode the cell time will be 16 periods" (IWM specification, rev 19, page 2). The
+/// controller ticks at FCLK, so these are counts of its ticks.
+///
+/// The Macintosh gets 2 us cells either way: the 128K, 512K and Plus clock FCLK at 7.8336 MHz
+/// in fast mode ($1F), the later Macs at 15.6672 MHz in slow mode ($17).
+impl IwmMode {
+    /// Gets the FCLK periods in a CLK period
+    pub fn get_fclks_per_clk(self) -> Ticks {
+        if self.fast() { 1 } else { 2 }
+    }
+
+    /// Gets the CLK periods in a bit cell
+    pub fn get_clks_per_cell(self) -> Ticks {
+        if self.speed() { 16 } else { 14 }
+    }
+
+    /// Gets the FCLK periods in a bit cell
+    pub fn get_fclks_per_cell(self) -> Ticks {
+        self.get_clks_per_cell() * self.get_fclks_per_clk()
+    }
+}
+
 impl Swim {
     /// The MOTOR-ON state: ENABLE is on, or the one-second timer still holds
     /// it. It enables the selected drive, and selects the registers.
@@ -153,7 +180,17 @@ impl Swim {
             14 => {
                 self.q7 = false;
             }
-            15 => self.q7 = true,
+            15 => {
+                if !self.q7 {
+                    // "In asynchronous mode the write shift register is loaded every 8 bit
+                    // cell times starting seven CLK periods after the write state begins"
+                    // (IWM specification, rev 19, page 2)
+                    let mode = self.chip.iwm_mode;
+                    self.chip.write_phase =
+                        mode.get_fclks_per_cell() - 7 * mode.get_fclks_per_clk();
+                }
+                self.q7 = true;
+            }
             _ => (),
         }
     }
@@ -279,12 +316,6 @@ impl Swim {
     }
 }
 
-/// The IWM writes a bit every 16 periods of its 7.8336 MHz clock on the Macintosh: FCLK in
-/// fast mode on the Plus, FCLK / 2 in slow mode on the SE and later (IWM specification, rev
-/// 19: a 2 us cell at 8 MHz). A real SE writes cells of 16.000 periods.
-const WRITE_CELL_CLOCKS: Ticks = 16;
-const FLOPPY_CLOCK: Ticks = 7_833_600;
-
 impl SwimChip {
     /// Shifts a bit into the read data shift register
     fn iwm_shift_bit(&mut self, bit: bool) {
@@ -351,13 +382,12 @@ impl SwimChip {
             since = since.min(stream.flux_ticks_in(cycles - entered));
         }
 
-        // Check bit cell window
+        // Check bit cell window, counted in periods of the IWM's CLK
         // TODO incorporate actual drive speed from PWM on 128K/512K?
-        if let Some(time) = FluxTransitionTime::from_ticks_ex(
-            since + jitter,
-            self.iwm_mode.fast(),
-            self.iwm_mode.speed(),
-        ) {
+        let clks = stream.convert_flux_to_clks(since + jitter, self.iwm_mode.get_fclks_per_clk());
+        if let Some(time) =
+            FluxTransitionTime::from_ticks_ex(clks, self.iwm_mode.fast(), self.iwm_mode.speed())
+        {
             // Transition occured within the window, shift bits into the
             // IWM shift register.
             for _ in 0..(time.get_zeroes()) {
@@ -385,18 +415,18 @@ impl SwimChip {
             return Ok(());
         }
         // The IWM writes on its own clock while the disk turns under the head
-        let write_cell = stream.minute_ticks / 60 * WRITE_CELL_CLOCKS;
+        let write_cell = self.iwm_mode.get_fclks_per_cell();
         let mut left = ticks;
         while left > 0 {
             let step = if self.iwm_writing() {
-                left.min((write_cell - self.write_phase).div_ceil(FLOPPY_CLOCK))
+                left.min(write_cell.saturating_sub(self.write_phase).max(1))
             } else {
                 left
             };
             left -= step;
             self.iwm_turn_disk(stream, head, step, rate, cycles - left, reading)?;
             if self.iwm_writing() {
-                self.write_phase += step * FLOPPY_CLOCK;
+                self.write_phase += step;
                 if self.write_phase >= write_cell {
                     self.write_phase -= write_cell;
                     self.iwm_write_cell(stream, head);
@@ -437,11 +467,9 @@ impl SwimChip {
     fn iwm_write_cell(&mut self, stream: &mut FloppyStream, head: usize) {
         if self.write_pos == 0 {
             let Some(v) = self.write_buffer.take() else {
-                // No byte when the next one is due: the write ends, and the next one starts
-                // its clock with its first byte
+                // No byte when the next one is due: the write ends
                 stream.splice_track(head, self.write_start, &self.write_turn);
                 self.write_turn.clear();
-                self.write_phase = 0;
                 return;
             };
             self.write_shift = v;
@@ -455,7 +483,8 @@ impl SwimChip {
             self.write_start = stream.track_position;
         }
         self.write_turn.push(bit);
-        let turn = (60 * FLOPPY_CLOCK / (stream.rpm * WRITE_CELL_CLOCKS)) as usize;
+        let turn =
+            (stream.minute_ticks / (stream.rpm * self.iwm_mode.get_fclks_per_cell())) as usize;
         if self.write_turn.len() >= turn {
             stream.replace_track(head, self.write_start, &self.write_turn);
             self.write_turn.clear();
