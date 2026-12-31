@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use crate::flux::FluxTicks;
+use crate::flux::{FluxTicks, NS_PER_TICK};
 use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackLength};
 
 use anyhow::{Result, bail};
@@ -68,6 +68,9 @@ struct PayloadTrack {
 /// PCE PFI image format loader
 pub struct PFI {}
 
+/// Flux ticks in a second
+const TICKS_PER_SECOND: u64 = 1_000_000_000 / NS_PER_TICK as u64;
+
 /// Reads a big-endian number
 fn read_be(bytes: &[u8]) -> u32 {
     let mut value = 0;
@@ -81,9 +84,11 @@ impl FloppyImageLoader for PFI {
     fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
 
-        let mut tracks: HashMap<(usize, usize), &[u8]> = HashMap::new();
+        // The clock rate and the data of each track
+        let mut tracks: HashMap<(usize, usize), (u32, &[u8])> = HashMap::new();
         let mut cur_track = 0;
         let mut cur_side = 0;
+        let mut cur_clock = 0;
         let mut saw_header = false;
 
         // Parse chunks from file
@@ -119,22 +124,22 @@ impl FloppyImageLoader for PFI {
                 b"TRAK" => {
                     let payload = PayloadTrack::read(&mut cursor)?;
 
-                    if payload.clock != 8_000_000 {
-                        bail!(
-                            "Unsupported clock rate {} on side {} track {}",
-                            payload.clock,
-                            cur_side,
-                            cur_track
-                        );
-                    }
                     cur_track = payload.track as usize;
                     cur_side = payload.head as usize;
+                    cur_clock = payload.clock;
+                    if cur_clock == 0 {
+                        bail!("No clock rate on side {} track {}", cur_side, cur_track);
+                    }
                 }
                 b"TEXT" => (),
                 b"DATA" => {
                     tracks.insert(
                         (cur_side, cur_track),
-                        &data[(startpos as usize + 8)..(startpos as usize + chunk.size as usize)],
+                        (
+                            cur_clock,
+                            &data[(startpos as usize + 8)
+                                ..(startpos as usize + chunk.size as usize)],
+                        ),
                     );
                 }
                 b"INDX" => (),
@@ -161,7 +166,7 @@ impl FloppyImageLoader for PFI {
         );
 
         // Fill tracks
-        for ((side, track), data) in tracks {
+        for ((side, track), (clock, data)) in tracks {
             if let TrackLength::Transitions(t) = img.get_track_length(side, track)
                 && t > 0
             {
@@ -170,6 +175,10 @@ impl FloppyImageLoader for PFI {
             }
             img.origtracktype[side][track] = OriginalTrackType::RawFlux;
 
+            // The time from the start of the track, in clocks of the capture and in flux ticks:
+            // each pulse takes the ticks to its end, so that rounding doesn't add up
+            let mut clocks: u64 = 0;
+            let mut ticks: u64 = 0;
             let mut p = 0;
             while p < data.len() {
                 let code = data[p];
@@ -198,7 +207,9 @@ impl FloppyImageLoader for PFI {
                     4..=7 => u32::from(code - 4) << 8 | u32::from(bytes[1]),
                     _ => u32::from(code),
                 };
-                let Ok(ticks) = FluxTicks::try_from(pulse) else {
+                clocks += u64::from(pulse);
+                let end = (clocks * TICKS_PER_SECOND + u64::from(clock) / 2) / u64::from(clock);
+                let Ok(transition) = FluxTicks::try_from(end - ticks) else {
                     bail!(
                         "Transition too long: side {}, track {}, position {}",
                         side,
@@ -206,7 +217,8 @@ impl FloppyImageLoader for PFI {
                         p
                     );
                 };
-                img.push_flux(side, track, ticks);
+                img.push_flux(side, track, transition);
+                ticks = end;
                 p += size;
             }
         }
