@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use crate::flux::FluxTicks;
+use super::a2r2::read_capture_turn;
 use crate::{FloppyBitData, FloppyType, OriginalTrackType};
 
 use anyhow::{Context, Result, bail};
@@ -155,7 +155,7 @@ impl FloppyImageLoader for A2Rv3 {
         let mut info = None;
         let mut meta = String::new();
         let mut captures = vec![];
-        let mut resolution = None;
+        let mut resolution = 125_000;
 
         // Parse chunks from file
         while let Ok(chunk) = A2RChunkHeader::read(&mut cursor) {
@@ -165,10 +165,7 @@ impl FloppyImageLoader for A2Rv3 {
                 b"INFO" => info = Some(A2RChunkInfo::read(&mut cursor)?),
                 b"RWCP" => {
                     let rwcp = A2RChunkRwcp::read(&mut cursor)?;
-                    if rwcp.resolution != 125000 {
-                        debug!("Converting resolution: {} -> 125000", rwcp.resolution);
-                        resolution = Some(rwcp.resolution);
-                    }
+                    resolution = rwcp.resolution;
                     while let A2RCaptureEntry::Capture(capture) =
                         A2RCaptureEntry::read(&mut cursor)?
                     {
@@ -224,22 +221,16 @@ impl FloppyImageLoader for A2Rv3 {
             let side = capture.get_side();
             let track = capture.get_track();
             img.origtracktype[side][track] = OriginalTrackType::RawFlux;
-            let mut last = 0;
-            for &b in &capture.capture {
-                last += FluxTicks::from(b);
-                if b == 255 {
-                    continue;
-                }
-                if let Some(res) = resolution {
-                    // Perform conversion
-                    let converted = last as u64 * res as u64 / 125000u64;
-                    last = converted.try_into()?;
-                }
-                img.push_flux(side, track, last);
-                last = 0;
-            }
-            if last > 0 {
-                img.push_flux(side, track, last);
+            // The turn ends at the index signal after the hard sectors (A2R 3 reference, RWCP chunk)
+            let index = capture
+                .indices
+                .get(usize::from(info.hard_sectors))
+                .copied()
+                .unwrap_or(0);
+            let turn =
+                read_capture_turn(&capture.capture, u64::from(resolution), u64::from(index))?;
+            for transition in turn {
+                img.push_flux(side, track, transition);
             }
         }
 
