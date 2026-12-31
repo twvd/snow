@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 
 use super::FloppyImageLoader;
+use crate::flux::FluxTicks;
 use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackLength};
 
 use anyhow::{Result, bail};
@@ -66,6 +67,15 @@ struct PayloadTrack {
 
 /// PCE PFI image format loader
 pub struct PFI {}
+
+/// Reads a big-endian number
+fn read_be(bytes: &[u8]) -> u32 {
+    let mut value = 0;
+    for &b in bytes {
+        value = value << 8 | u32::from(b);
+    }
+    value
+}
 
 impl FloppyImageLoader for PFI {
     fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
@@ -162,41 +172,42 @@ impl FloppyImageLoader for PFI {
 
             let mut p = 0;
             while p < data.len() {
-                match data[p] {
-                    0 => {
-                        bail!(
-                            "Invalid 00 in side {}, track {}, position {}",
-                            side,
-                            track,
-                            p
-                        );
-                    }
-                    1 => {
-                        img.push_flux(
-                            side,
-                            track,
-                            i16::from_be_bytes(data[p..(p + 2)].try_into()?),
-                        );
-                        p += 2;
-                    }
-                    2 | 3 => {
-                        bail!(
-                            "Transition too long: side {}, track {}, position {}",
-                            side,
-                            track,
-                            p
-                        );
-                    }
-                    4..=7 => {
-                        let d = [data[p] - 4, data[p + 1]];
-                        img.push_flux(side, track, i16::from_be_bytes(d));
-                        p += 1;
-                    }
-                    _ => {
-                        img.push_flux(side, track, data[p] as i16);
-                    }
-                }
-                p += 1;
+                let code = data[p];
+                // Codes 01-03 are followed by a pulse length of 2-4 bytes, 04-07 by its low byte
+                let size = match code {
+                    0 => bail!(
+                        "Invalid 00 in side {}, track {}, position {}",
+                        side,
+                        track,
+                        p
+                    ),
+                    1..=3 => usize::from(code) + 2,
+                    4..=7 => 2,
+                    _ => 1,
+                };
+                let Some(bytes) = data.get(p..p + size) else {
+                    bail!(
+                        "Pulse cut short: side {}, track {}, position {}",
+                        side,
+                        track,
+                        p
+                    );
+                };
+                let pulse = match code {
+                    1..=3 => read_be(&bytes[1..]),
+                    4..=7 => u32::from(code - 4) << 8 | u32::from(bytes[1]),
+                    _ => u32::from(code),
+                };
+                let Ok(ticks) = FluxTicks::try_from(pulse) else {
+                    bail!(
+                        "Transition too long: side {}, track {}, position {}",
+                        side,
+                        track,
+                        p
+                    );
+                };
+                img.push_flux(side, track, ticks);
+                p += size;
             }
         }
 

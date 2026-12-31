@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
+use crate::flux::FluxTicks;
 use crate::{FloppyBitData, FloppyType, OriginalTrackType};
 
 use anyhow::{Context, Result, bail};
@@ -225,7 +226,7 @@ impl FloppyImageLoader for A2Rv3 {
             img.origtracktype[side][track] = OriginalTrackType::RawFlux;
             let mut last = 0;
             for &b in &capture.capture {
-                last += b as i16;
+                last += FluxTicks::from(b);
                 if b == 255 {
                     continue;
                 }

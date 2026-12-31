@@ -5,6 +5,7 @@ use log::*;
 use proc_bitfield::bitfield;
 use serde::{Deserialize, Serialize};
 use snow_floppy::TrackType;
+use snow_floppy::flux::FluxTicks;
 
 use super::stream::FloppyStream;
 use super::{FluxTransitionTime, MOTOR_TIMER, Place, Swim, SwimChip, SwimMode};
@@ -374,7 +375,7 @@ impl SwimChip {
         // Introduce some pseudo-random jitter on the timing to emulate
         // the minor differences introduced by motor RPM instability and
         // physical movement of the disk donut.
-        let jitter = -3 + (cycles % 6) as i16;
+        let jitter = -3 + (cycles % 6) as FluxTicks;
 
         // The time since the last transition, or since the bit cell timer started again
         let mut since = stream.transition_ticks();
