@@ -1110,6 +1110,13 @@ impl Scc {
         self.geoport.as_ref().is_some_and(|pod| pod.streaming())
     }
 
+    /// The PSC's DMA of channel A's GeoPort stream switched blocks, receiving or sending
+    pub fn geoport_block_switch(&mut self, tx: bool) {
+        if let Some(pod) = &mut self.geoport {
+            pod.block_switch(tx);
+        }
+    }
+
     /// Whether the GeoPort adapter's clock lets channel A send another byte
     pub fn geoport_take_tx_credit(&mut self) -> bool {
         self.geoport

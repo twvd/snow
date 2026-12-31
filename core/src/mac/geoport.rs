@@ -81,6 +81,48 @@ pub struct GeoPortAdapter {
     /// Bytes due that the receiver had no room for yet
     #[serde(skip)]
     rx_pending: u32,
+    /// When the adapter last sent and took bytes: the place in its frame of a block switch
+    #[serde(skip)]
+    last_tick: Ticks,
+    /// Moving the DMA's block switches to their places in the sound frames
+    #[serde(skip)]
+    switches: Switches,
+    /// Bytes of the adapter's clock that let none out of the Mac, to move its switches later
+    #[serde(skip)]
+    tx_hold: u32,
+}
+
+/// Where the receive blocks of the stream's DMA switch in a sound frame: 9 ms in. The DSP
+/// reads the block done before the frame, mostly at once, but busy (training a modem) as
+/// late as some 7.5 ms in; and the switch must come before the next frame.
+const RX_SWITCH_AT: u64 = 288;
+
+/// Where the transmit blocks switch: as a frame begins. The DSP writes the next block
+/// anywhere in the frame, as soon as the modem code gets to it, so the DMA sends the block
+/// of the frame before while the DSP fills the other.
+const TX_SWITCH_AT: u64 = 0;
+
+/// Receive blocks to let by before moving the switches: the stream comes onto the frame
+/// clock only after its first frames
+const SWITCH_SETTLE: u32 = 50;
+
+/// Where the DMA's block switches fall in the frames depends on when the driver started
+/// it; the adapter moves them once, after the stream settled
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Switches {
+    /// No receive block yet since the stream began
+    #[default]
+    Settling,
+    /// Receive blocks since the stream began, and where in its frame the last one switched
+    Counting {
+        blocks: u32,
+        last: u64,
+    },
+    /// The receive switches moved; receive blocks since, before the transmit switches move
+    RxMoved {
+        blocks: u32,
+    },
+    Done,
 }
 
 /// Bytes of the stream in a sound frame, each way: 80 frames of 4 bytes
@@ -607,6 +649,8 @@ impl GeoPortAdapter {
             self.stream = Some(now);
             self.made_due = 0;
             self.rx_pending = 0;
+            self.switches = Switches::default();
+            self.tx_hold = 0;
             self.tx_pos = None;
             self.line = Line::default();
         }
@@ -617,6 +661,60 @@ impl GeoPortAdapter {
         let ok = self.tx_credit > 0;
         self.tx_credit = self.tx_credit.saturating_sub(1);
         ok
+    }
+
+    /// Where in its sound frame the adapter's last tick fell, in bytes of the stream
+    fn place_in_frame(&self) -> Option<u64> {
+        let at = self.frame_at?;
+        let period = i128::from(self.frame_period);
+        if period == 0 {
+            return None;
+        }
+        let into = (i128::from(self.last_tick) - i128::from(at)).rem_euclid(period);
+        Some((into * i128::from(FRAME_BYTES) / period) as u64)
+    }
+
+    /// The PSC's DMA of the stream switched blocks, of the receiver or the transmitter. The
+    /// adapter's clock has no tie to the frames, so the switches fall where the driver's DMA
+    /// happened to start; once the stream settled, the adapter sends the bytes of a few frames
+    /// at once to bring the receive switches to RX_SWITCH_AT, then gives the transmitter more
+    /// or less of its clock, by the nearer way, to bring its switches to TX_SWITCH_AT.
+    pub fn block_switch(&mut self, tx: bool) {
+        if self.stream.is_none() {
+            return;
+        }
+        let Some(at) = self.place_in_frame() else {
+            return;
+        };
+        self.switches = match (self.switches, tx) {
+            (Switches::Settling, false) => Switches::Counting {
+                blocks: 1,
+                last: at,
+            },
+            (Switches::Counting { blocks, last }, false) => {
+                if blocks + 1 >= SWITCH_SETTLE && at.abs_diff(last) <= 4 {
+                    self.rx_pending +=
+                        ((at + FRAME_BYTES - RX_SWITCH_AT) % FRAME_BYTES) as u32 & !3;
+                    Switches::RxMoved { blocks: 0 }
+                } else {
+                    Switches::Counting {
+                        blocks: blocks + 1,
+                        last: at,
+                    }
+                }
+            }
+            (Switches::RxMoved { blocks }, false) => Switches::RxMoved { blocks: blocks + 1 },
+            (Switches::RxMoved { blocks }, true) if blocks >= 2 => {
+                let d = ((at + FRAME_BYTES - TX_SWITCH_AT) % FRAME_BYTES) as u32;
+                if d > FRAME_BYTES as u32 / 2 {
+                    self.tx_hold += (FRAME_BYTES as u32 - d) & !3;
+                } else {
+                    self.tx_credit += d & !3;
+                }
+                Switches::Done
+            }
+            (s, _) => s,
+        };
     }
 
     /// A sound frame of the Mac began: the stream runs on the sound clock
@@ -654,6 +752,7 @@ impl GeoPortAdapter {
 
     /// Passes the time: returns what the adapter sends. `rx_held` is what the receiver holds.
     pub fn tick(&mut self, now: Ticks, frequency: Ticks, rx_held: usize) -> Vec<u8> {
+        self.last_tick = now;
         let mut out = Vec::new();
         if let Some(Reply::At(at)) = self.reply
             && now >= at
@@ -683,7 +782,9 @@ impl GeoPortAdapter {
             } else {
                 TX_CREDIT_MAX
             };
-            self.tx_credit = (self.tx_credit + due).min(max);
+            let held = self.tx_hold.min(due);
+            self.tx_hold -= held;
+            self.tx_credit = (self.tx_credit + due - held).min(max);
             // The line: 4-byte frames at 8 kHz, the other channel's sample (silent), then
             // the line's, 16-bit big-endian
             let room = RX_ROOM.saturating_sub(rx_held + out.len());
@@ -859,5 +960,39 @@ mod tests {
             per_frame.push(n);
         }
         assert_eq!(&per_frame[2..], [FRAME_BYTES as usize; 2]);
+    }
+
+    /// Once the stream settled, the DMA's block switches move to their places in the frames
+    #[test]
+    fn block_switches_move_clear_of_the_dsp() {
+        const P: Ticks = FREQ / 100;
+        let mut pod = GeoPortAdapter::default();
+        pod.dtr(true);
+        pod.rx_poll(0);
+        pod.tick(0, FREQ, 0);
+        pod.tx(0xA5, 0);
+        pod.frame(0);
+        pod.frame(P);
+        let at = |b: u64| P + (b * P).div_ceil(FRAME_BYTES);
+        // The receiver's blocks switch 36 bytes into the frames, where the DSP reads
+        pod.tick(at(36), FREQ, RX_ROOM);
+        for _ in 1..SWITCH_SETTLE {
+            pod.block_switch(false);
+        }
+        let before = pod.rx_pending;
+        pod.block_switch(false);
+        assert_eq!(
+            pod.rx_pending - before,
+            36 + FRAME_BYTES as u32 - RX_SWITCH_AT as u32
+        );
+        // The transmitter's, 255 bytes in: the adapter holds 64 bytes of its clock back
+        pod.block_switch(false);
+        pod.block_switch(false);
+        pod.tick(at(255), FREQ, RX_ROOM);
+        pod.block_switch(true);
+        assert_eq!(pod.tx_hold, 64);
+        assert_eq!(pod.switches, Switches::Done);
+        pod.tick(at(255) + 80 * FREQ / STREAM_RATE, FREQ, RX_ROOM);
+        assert_eq!(pod.tx_hold, 0);
     }
 }

@@ -764,6 +764,9 @@ impl Psc {
                 if circular && set.count <= rest {
                     let (base, count) = (self.dma_sets[c][1].addr, self.dma_sets[c][1].count);
                     self.circ_second[c] = !self.circ_second[c];
+                    if c != DMA_SCCB {
+                        scc.geoport_block_switch(c == DMA_SCCA_TX);
+                    }
                     let addr = if self.circ_second[c] {
                         base.wrapping_add((count + 3) & !3)
                     } else {
