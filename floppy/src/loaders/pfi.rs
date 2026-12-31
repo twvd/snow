@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use crate::flux::{FluxTicks, NS_PER_TICK};
+use super::turn::convert_turn;
+use crate::flux::NS_PER_TICK;
 use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackLength};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
 use binrw::{BinRead, binrw};
 use log::*;
@@ -84,8 +85,9 @@ impl FloppyImageLoader for PFI {
     fn load(data: &[u8], filename: Option<&str>) -> Result<FloppyBitData> {
         let mut cursor = Cursor::new(data);
 
-        // The clock rate and the data of each track
+        // The clock rate and the data of each track, and its index positions in clocks
         let mut tracks: HashMap<(usize, usize), (u32, &[u8])> = HashMap::new();
+        let mut indices: HashMap<(usize, usize), Vec<u64>> = HashMap::new();
         let mut cur_track = 0;
         let mut cur_side = 0;
         let mut cur_clock = 0;
@@ -137,12 +139,21 @@ impl FloppyImageLoader for PFI {
                         (cur_side, cur_track),
                         (
                             cur_clock,
-                            &data[(startpos as usize + 8)
-                                ..(startpos as usize + chunk.size as usize)],
+                            &data[startpos as usize..(startpos as usize + chunk.size as usize)],
                         ),
                     );
                 }
-                b"INDX" => (),
+                b"INDX" => {
+                    let positions =
+                        &data[startpos as usize..(startpos as usize + chunk.size as usize)];
+                    indices.insert(
+                        (cur_side, cur_track),
+                        positions
+                            .chunks_exact(4)
+                            .map(|p| u64::from(read_be(p)))
+                            .collect(),
+                    );
+                }
                 b"END " => break,
                 _ => {
                     warn!(
@@ -175,10 +186,7 @@ impl FloppyImageLoader for PFI {
             }
             img.origtracktype[side][track] = OriginalTrackType::RawFlux;
 
-            // The time from the start of the track, in clocks of the capture and in flux ticks:
-            // each pulse takes the ticks to its end, so that rounding doesn't add up
-            let mut clocks: u64 = 0;
-            let mut ticks: u64 = 0;
+            let mut intervals = vec![];
             let mut p = 0;
             while p < data.len() {
                 let code = data[p];
@@ -207,22 +215,127 @@ impl FloppyImageLoader for PFI {
                     4..=7 => u32::from(code - 4) << 8 | u32::from(bytes[1]),
                     _ => u32::from(code),
                 };
-                clocks += u64::from(pulse);
-                let end = (clocks * TICKS_PER_SECOND + u64::from(clock) / 2) / u64::from(clock);
-                let Ok(transition) = FluxTicks::try_from(end - ticks) else {
-                    bail!(
-                        "Transition too long: side {}, track {}, position {}",
-                        side,
-                        track,
-                        p
-                    );
-                };
-                img.push_flux(side, track, transition);
-                ticks = end;
+                intervals.push(u64::from(pulse));
                 p += size;
+            }
+            // A capture of more than a turn gives the next index
+            let turn = match indices.get(&(side, track)).map(Vec::as_slice) {
+                Some([first, second, ..]) => second.saturating_sub(*first),
+                _ => 0,
+            };
+            let transitions = convert_turn(&intervals, turn, TICKS_PER_SECOND, u64::from(clock))
+                .with_context(|| format!("Side {} track {}", side, track))?;
+            for transition in transitions {
+                img.push_flux(side, track, transition);
             }
         }
 
         Ok(img)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flux::FluxTicks;
+
+    /// A chunk: its ID, size, payload and CRC
+    fn make_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(payload);
+        let crc = crc::Crc::<u32>::new(&CRC_PFI).checksum(&chunk);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        chunk
+    }
+
+    /// Pulse lengths as PCE writes them, in the shortest code
+    fn encode_pulses(pulses: &[u32]) -> Vec<u8> {
+        let mut data = vec![];
+        for &pulse in pulses {
+            let bytes = pulse.to_be_bytes();
+            match pulse {
+                0..8 => data.extend_from_slice(&[4, pulse as u8]),
+                8..256 => data.push(pulse as u8),
+                256..1024 => data.extend_from_slice(&[4 | (pulse >> 8) as u8, pulse as u8]),
+                1024..0x10000 => data.extend_from_slice(&[1, bytes[2], bytes[3]]),
+                0x10000..0x100_0000 => data.extend_from_slice(&[2, bytes[1], bytes[2], bytes[3]]),
+                _ => data.extend_from_slice(&[3, bytes[0], bytes[1], bytes[2], bytes[3]]),
+            }
+        }
+        data
+    }
+
+    /// A PFI image of track 0 side 0
+    fn make_image(clock: u32, indices: &[u32], pulses: &[u32]) -> Vec<u8> {
+        let mut track = vec![];
+        for value in [0, 0, clock] {
+            track.extend_from_slice(&value.to_be_bytes());
+        }
+        let positions: Vec<u8> = indices.iter().flat_map(|i| i.to_be_bytes()).collect();
+        let mut image = make_chunk(b"PFI ", &[0; 4]);
+        image.extend(make_chunk(b"TRAK", &track));
+        if !indices.is_empty() {
+            image.extend(make_chunk(b"INDX", &positions));
+        }
+        image.extend(make_chunk(b"DATA", &encode_pulses(pulses)));
+        image.extend(make_chunk(b"END ", &[]));
+        image
+    }
+
+    fn load_track(image: &[u8]) -> Result<Vec<FluxTicks>> {
+        let img = PFI::load(image, None)?;
+        let TrackLength::Transitions(count) = img.get_track_length(0, 0) else {
+            bail!("No flux track");
+        };
+        Ok((0..count)
+            .map(|i| img.get_track_transition(0, 0, i))
+            .collect())
+    }
+
+    #[test]
+    fn pulses_of_every_code_from_the_first_byte() {
+        let pulses = [2000, 300, 70_000, 20_000_000, 5, 40, 255, 1000, 65_535, 32];
+        let got = load_track(&make_image(8_000_000, &[], &pulses)).unwrap();
+        let expected: Vec<FluxTicks> = pulses.iter().map(|&p| p as FluxTicks).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn pulse_too_long() {
+        assert!(load_track(&make_image(8_000_000, &[], &[32, 3_000_000_000, 32])).is_err());
+    }
+
+    #[test]
+    fn capture_at_16_mhz() {
+        // Halves of odd lengths round over the track, not pulse by pulse
+        let got = load_track(&make_image(16_000_000, &[], &[64, 33, 33, 64])).unwrap();
+        assert_eq!(got, [32, 17, 16, 32]);
+    }
+
+    #[test]
+    fn capture_of_two_turns_gives_one() {
+        let mut seed = 1u32;
+        let turn: Vec<u32> = (0..6000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                16 + (seed >> 16) % 32
+            })
+            .collect();
+        let length: u32 = turn.iter().sum();
+        let pulses: Vec<u32> = turn.iter().chain(&turn).copied().collect();
+        // The index a few cells off
+        let got = load_track(&make_image(
+            8_000_000,
+            &[0, length + 50, 2 * length],
+            &pulses,
+        ))
+        .unwrap();
+        let expected: Vec<FluxTicks> = turn[1..]
+            .iter()
+            .chain(&turn[..1])
+            .map(|&p| p as FluxTicks)
+            .collect();
+        assert_eq!(got, expected);
     }
 }

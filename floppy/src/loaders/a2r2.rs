@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
+use super::turn::convert_turn;
 use crate::flux::{FluxTicks, NS_PER_TICK};
 use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackLength};
 
@@ -98,20 +99,9 @@ impl A2RCapture {
     }
 }
 
-/// The transitions on each side of the index among which `read_capture_turn()` looks for the end
-/// of the turn
-const FOLD_WINDOW: usize = 512;
-
-/// The intervals compared to find the end of the turn
-const FOLD_COMPARE: usize = 2048;
-
-/// Gets the flux transitions of one turn of an A2R timing capture, which runs on past a turn.
-/// `ps_per_tick` is the length of its ticks in picoseconds and `turn` the ticks from its start to
-/// the index (0: unknown, the whole capture is taken).
-///
-/// The index gives the end of the turn only to a few bit cells, and a turn cut there would break
-/// the sector across it. The turn ends instead at the transition near the index after which the
-/// intervals best repeat those after the first transition: that transition is the first one again.
+/// Gets the flux transitions of one turn of an A2R timing capture, which runs on past a turn
+/// (see `convert_turn()`). `ps_per_tick` is the length of its ticks in picoseconds and `turn` the
+/// ticks from its start to the index (0: unknown, the whole capture is taken).
 pub(super) fn read_capture_turn(
     capture: &[u8],
     ps_per_tick: u64,
@@ -126,47 +116,7 @@ pub(super) fn read_capture_turn(
             pulse = 0;
         }
     }
-    let (start, end) = find_turn(&intervals, turn).unwrap_or((0, intervals.len()));
-
-    let ps_per_flux_tick = NS_PER_TICK as u64 * 1000;
-    let mut transitions = vec![];
-    let mut time = 0;
-    let mut flux_time = 0;
-    for &interval in &intervals[start..end] {
-        time += interval;
-        let next = (time * ps_per_tick + ps_per_flux_tick / 2) / ps_per_flux_tick;
-        transitions.push(FluxTicks::try_from(next - flux_time).context("Transition too long")?);
-        flux_time = next;
-    }
-    Ok(transitions)
-}
-
-/// Finds the intervals of the turn after the first transition of a capture, `turn` ticks long
-/// from the index: from the second interval to the one that ends on the first transition again.
-fn find_turn(intervals: &[u64], turn: u64) -> Option<(usize, usize)> {
-    if turn == 0 {
-        return None;
-    }
-    // The transition nearest to a turn after the first one
-    let mut time = 0;
-    let first = *intervals.first()?;
-    let index = intervals.iter().position(|&interval| {
-        time += interval;
-        time >= first + turn
-    })?;
-    let lowest = index.saturating_sub(FOLD_WINDOW).max(1);
-    let highest = index + FOLD_WINDOW;
-    let compare = FOLD_COMPARE.min(intervals.len().checked_sub(highest + 2)?);
-    if compare < FOLD_COMPARE / 8 {
-        return None;
-    }
-    let difference = |end: usize| -> u64 {
-        (0..compare)
-            .map(|i| intervals[end + 1 + i].abs_diff(intervals[1 + i]).pow(2))
-            .sum()
-    };
-    let end = (lowest..=highest).min_by_key(|&end| difference(end))?;
-    Some((1, end + 1))
+    convert_turn(&intervals, turn, ps_per_tick, NS_PER_TICK as u64 * 1000)
 }
 
 /// Applesauce A2R v2.x image file loader
