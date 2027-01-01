@@ -9,12 +9,24 @@
 //! - UDP port 1954, multicast group 239.192.76.84
 //! - Packets are LLAP frames prefixed with a 4-byte sender ID
 //! - RTS/CTS collision avoidance is handled locally (not sent over network)
+//!
+//! This implementation adds the proposed LToUDP-U addition to the protocol to
+//! help solve some of the issues with using LToUDP over Wifi:
+//!
+//! Wi-Fi access points hold multicast frames for the next beacon and never
+//! resend them. As a result, multicast on Wifi is very lossy and high latency
+//! which makes it barely usable for LToUDP, even with good signal strength.
+//!
+//! This implementation uses the protocol extension described in
+//! docs/misc/LToUDP-U.txt to allow the use of unicast packets between peers
+//! who recognize their mutual support for the extension.
 
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 #[cfg(feature = "afp_server")]
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use log::*;
 #[cfg(feature = "afp_server")]
@@ -32,6 +44,70 @@ pub const LTOUDP_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 192, 76, 84);
 
 /// Maximum LLAP packet size (3 byte header + 597 byte data)
 pub const MAX_LLAP_SIZE: usize = 600;
+
+/// The LLAP type of a LToUDP-U probe and its response, which no LocalTalk
+/// driver accepts (Macs behind old implementations of LToUDP will just
+/// drop the packet).
+const PROBE_TYPE: u8 = 0x00;
+
+/// The probe's length field stashed in the DDP length of the packet which
+/// the Mac LocalTalk driver will read if it receives such a probe.
+const PROBE_LEN: u16 = 7;
+
+/// The probe's signature (The last byte is a version number)
+const PROBE_SIGNATURE: [u8; 4] = [b'L', b'T', b'U', 0x01];
+
+/// The Probe's capability field indicates that the node accepts unicast
+/// on the port it sends from
+const CAP_UNICAST: u8 = 1 << 0;
+
+/// How long the bridge waits for a probe's answer before it probes again
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a node stays unicast after its last unicast packet: another
+/// program may have taken its node ID and stayed quiet
+const NODE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The state of a node in the peer cache
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerState {
+    /// No entry
+    None,
+    /// The bridge sent the node a probe and waits for the answer
+    Tentative,
+    /// The node accepts unicast
+    Unicast,
+}
+
+/// An entry into the peer cache. The cache only contains entries for nodes
+/// that send from a port other than LTOUDP_PORT (typically implementations
+/// that support LToUDP-U).
+#[derive(Clone, Copy)]
+struct Peer {
+    state: PeerState,
+    /// The address and port it sends from
+    addr: SocketAddrV4,
+    /// When it last sent us unicast or answered our probe
+    last_received: Instant,
+    /// When the bridge last sent it a probe
+    probe_timestamp: Instant,
+}
+
+impl Peer {
+    fn new() -> Self {
+        Self {
+            state: PeerState::None,
+            addr: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            last_received: Instant::now(),
+            probe_timestamp: Instant::now(),
+        }
+    }
+
+    /// Return true if we can send unicast packets to this peer
+    fn use_unicast(&self) -> bool {
+        self.state == PeerState::Unicast && self.last_received.elapsed() < NODE_TIMEOUT
+    }
+}
 
 /// LLAP packet types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,7 +219,13 @@ impl std::fmt::Display for LocalTalkStatus {
 pub struct LocalTalkBridge {
     /// UDP socket for multicast communication (None in private mode)
     socket: Option<UdpSocket>,
-    /// Sender ID for loopback detection (typically process ID)
+    /// The second socket, used to send from so that we get a dynamic port
+    /// number (the multicast socket sits on 1954). This socket will also
+    /// receive unicasts from peers.
+    unicast_socket: Option<UdpSocket>,
+    /// The peer cache, indexed by LLAP node
+    peers: Box<[Peer; 256]>,
+    /// Sender ID for loopback detection, random at start
     sender_id: u32,
     /// Our node address (set from SCC WR6, also learned from outgoing packets)
     node_address: u8,
@@ -204,25 +286,31 @@ impl LocalTalkBridge {
         // Join the multicast group
         socket.join_multicast_v4(&LTOUDP_MULTICAST, &Ipv4Addr::UNSPECIFIED)?;
 
+        // Create the sender & unicast socket
+        let unicast_socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+
+        let bridge = Self::with_sockets(socket, unicast_socket)?;
         info!(
-            "LocalTalk bridge started on port {}, multicast {}, sender_id={}",
-            LTOUDP_PORT,
-            LTOUDP_MULTICAST,
-            std::process::id()
+            "LocalTalk bridge started on port {}, multicast {}, sender_id={:08x}",
+            LTOUDP_PORT, LTOUDP_MULTICAST, bridge.sender_id
         );
-        Self::with_socket(socket)
+        Ok(bridge)
     }
 
-    /// Create a bridge on an already bound socket
-    fn with_socket(socket: UdpSocket) -> io::Result<Self> {
+    /// Create a bridge on an already bound socket pair
+    fn with_sockets(socket: UdpSocket, unicast_socket: UdpSocket) -> io::Result<Self> {
         // Set non-blocking for polling
         socket.set_nonblocking(true)?;
+        unicast_socket.set_nonblocking(true)?;
 
-        // Use process ID as sender ID for loopback detection
-        let sender_id = std::process::id();
+        // A random sender ID: process IDs can be the same on two hosts,
+        // and a peer with our ID drops everything we send as its own
+        let sender_id = rand::random();
 
         Ok(Self {
             socket: Some(socket),
+            unicast_socket: Some(unicast_socket),
+            peers: Box::new([Peer::new(); 256]),
             sender_id,
             node_address: 0,
             server_node: 0,
@@ -290,7 +378,9 @@ impl LocalTalkBridge {
 
         Ok(Self {
             socket: None,
-            sender_id: std::process::id(),
+            unicast_socket: None,
+            peers: Box::new([Peer::new(); 256]),
+            sender_id: rand::random(),
             node_address: 0,
             server_node,
             address_search_mode: false,
@@ -480,9 +570,23 @@ impl LocalTalkBridge {
         Vec::new()
     }
 
-    /// Send an LLAP packet over UDP multicast
+    /// Return the unicast destination of a peer if any. Returns None if the
+    /// packet isn't eligible for unicast or the peer isn't known as a unicast
+    /// capable peer.
+    fn unicast_dest(&self, llap: &[u8]) -> Option<SocketAddrV4> {
+        // We avoid anything that is not an LLAP data packet
+        // (short or long) and we avoid LLAP broadcasts.
+        if !matches!(llap[2], 0x01 | 0x02) || llap[0] == 0xFF {
+            return None;
+        }
+        let peer = &self.peers[llap[0] as usize];
+        peer.use_unicast().then_some(peer.addr)
+    }
+
+    /// Send an LLAP packet over UDP
     fn send_udp(&mut self, llap: &[u8]) {
-        let Some(socket) = &self.socket else {
+        // Do we have a socket to send from ? (private mode doesn't)
+        let Some(socket) = &self.unicast_socket else {
             return;
         };
 
@@ -491,14 +595,167 @@ impl LocalTalkBridge {
         packet.extend_from_slice(&self.sender_id.to_be_bytes());
         packet.extend_from_slice(llap);
 
-        let dest = SocketAddr::V4(SocketAddrV4::new(LTOUDP_MULTICAST, LTOUDP_PORT));
+        // Check if we can send as unicast and if yes, get the address,
+        // otherwise send as multicast.
+        let dest = self
+            .unicast_dest(llap)
+            .unwrap_or(SocketAddrV4::new(LTOUDP_MULTICAST, LTOUDP_PORT));
 
+        // Here we go...
         match socket.send_to(&packet, dest) {
             Ok(_) => {
                 self.tx_packets += 1;
             }
             Err(e) => {
                 warn!("LocalTalk: UDP send error: {}", e);
+            }
+        }
+    }
+
+    /// Send a probe (from node 0) or a probe response (to node 0), unicast
+    fn send_probe(&self, to: SocketAddrV4, dest: u8, src: u8) {
+        let Some(socket) = &self.unicast_socket else {
+            return;
+        };
+        let mut packet = Vec::with_capacity(14);
+        packet.extend_from_slice(&self.sender_id.to_be_bytes());
+        packet.extend_from_slice(&[dest, src, PROBE_TYPE]);
+        packet.extend_from_slice(&PROBE_LEN.to_be_bytes());
+        packet.extend_from_slice(&PROBE_SIGNATURE);
+        packet.push(CAP_UNICAST);
+        if let Err(e) = socket.send_to(&packet, to) {
+            warn!("LocalTalk: UDP send error: {}", e);
+        }
+    }
+
+    /// We received a probe or a probe response.
+    ///
+    /// For a probe we send the response immediately.
+    ///
+    /// For a response we mark its node unicast if it comes from the address
+    /// and port the probe went to.
+    fn handle_probe(&mut self, data: &[u8], from: SocketAddrV4) {
+        // Is this a valid probe ?
+        if data.len() < 10 || data[5..9] != PROBE_SIGNATURE {
+            return;
+        }
+        let (dst, src, caps) = (data[0], data[1], data[9]);
+        // Check probe type
+        if src == 0 && dst != 0 && dst != 0xFF {
+            // It's a probe, send the response with the dest node as the src
+            self.send_probe(from, 0, dst);
+        } else if dst == 0 && src != 0 && src != 0xFF && caps & CAP_UNICAST != 0 {
+            // It's a probe response, not a broadcast, and it has unicast
+            // in its capabilities, let's take a peek at our peer cache.
+            let peer = &mut self.peers[src as usize];
+            if peer.state == PeerState::None || peer.addr != from {
+                // We don't have an entry, or that probe response isn't coming
+                // from the (IP) address we think that node is on, ignore it.
+                return;
+            }
+            // We found a friend, let's brag about it !
+            if !peer.use_unicast() {
+                info!("LocalTalk: node {} at {} accepts unicast", src, from);
+            }
+            peer.state = PeerState::Unicast;
+            peer.last_received = Instant::now();
+        }
+    }
+
+    /// We received a packet on the multicast socket, from a port other than
+    /// LTOUDP_PORT. Check the status of that peer and if appropriate, send
+    /// it a probe. The caller will still forward the packet to the Mac.
+    /// (This is not called for ENQs)
+    fn heard_multicast(&mut self, node: u8, from: SocketAddrV4) {
+        let peer = &mut self.peers[node as usize];
+        // Have we already just sent a probe to that guy ?
+        let probe_pending =
+            peer.state == PeerState::Tentative && peer.probe_timestamp.elapsed() < PROBE_TIMEOUT;
+        // If we did, or this is already a known unicast peer with a matching
+        // address, do nothing, we're good.
+        if peer.addr == from && (peer.use_unicast() || probe_pending) {
+            return;
+        }
+        // Mark it tentative and send a probe
+        peer.state = PeerState::Tentative;
+        peer.addr = from;
+        peer.probe_timestamp = Instant::now();
+        self.send_probe(from, node, 0);
+    }
+
+    /// We received a datagram from the network (sender ID has already been
+    /// checked and stripped). The unicast argument tells us if it arrived
+    /// on the unicast socket, otherwise it's a multicast.
+    fn handle_datagram(&mut self, data: &[u8], from: SocketAddr, unicast: bool) {
+        // Not an IPv4 ? we don't know what to do (shouldn't happen, it's
+        // a v4 socket but ...), just pass it on
+        let SocketAddr::V4(from) = from else {
+            self.handle_rx_packet(data);
+            return;
+        };
+        // If it looks like a probe (type 00), go handle it. We never pass type
+        // 00 packets to the Mac, they are invalid anyways.
+        let (src, ptype) = (data[1], data[2]);
+        if ptype == PROBE_TYPE {
+            self.handle_probe(data, from);
+            return;
+        }
+        // It has a valid source, let's look a bit more closely
+        if src != 0 && src != 0xFF {
+            let peer = &mut self.peers[src as usize];
+            if from.port() == LTOUDP_PORT {
+                // It's coming from the legacy port, that peer can't be using the
+                // new protocol, make sure our cache knows about it.
+                peer.state = PeerState::None;
+            } else if unicast {
+                // It's a unicast, make sure that peer is marked as such, keep the
+                // address around (in case it changed) and timestamp.
+                peer.state = PeerState::Unicast;
+                peer.addr = from;
+                peer.last_received = Instant::now();
+            } else if ptype != 0x81 {
+                // It's a multicast and not an ENQ, go check if we need to send a
+                // probe. We don't deal with ENQs as their source is meaningless
+                // at this point.
+                self.heard_multicast(src, from);
+            }
+        }
+        // Finally pass it on.
+        self.handle_rx_packet(data);
+    }
+
+    /// Read the datagrams waiting on a socket, other than our own
+    fn read_socket(
+        socket: &UdpSocket,
+        sender_id: u32,
+        unicast: bool,
+        datagrams: &mut Vec<(Vec<u8>, SocketAddr, bool)>,
+    ) {
+        let mut buf = [0u8; 4 + MAX_LLAP_SIZE + 64]; // Extra space for safety
+
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((len, from)) => {
+                    if len < 4 + 3 {
+                        // Too small: need at least sender_id (4) + LLAP header (3)
+                        continue;
+                    }
+
+                    // Loopback detection: skip packets from ourselves
+                    let packet_sender_id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    if packet_sender_id == sender_id {
+                        continue;
+                    }
+
+                    datagrams.push((buf[4..len].to_vec(), from, unicast));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(e) => {
+                    warn!("LocalTalk: UDP recv error: {}", e);
+                    break;
+                }
             }
         }
     }
@@ -546,46 +803,17 @@ impl LocalTalkBridge {
         // Collect pending UDP packets. Not in the middle of a frame the guest
         // is sending: this runs for every byte it writes, and the line is
         // the guest's until it finishes.
-        let udp_packets = if let Some(socket) =
-            self.socket.as_ref().filter(|_| self.tx_buffer.is_empty())
-        {
-            let mut packets = Vec::new();
-            let mut buf = [0u8; 4 + MAX_LLAP_SIZE + 64]; // Extra space for safety
-
-            loop {
-                match socket.recv_from(&mut buf) {
-                    Ok((len, _)) => {
-                        if len < 4 + 3 {
-                            // Too small: need at least sender_id (4) + LLAP header (3)
-                            continue;
-                        }
-
-                        // Extract sender ID
-                        let packet_sender_id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-
-                        // Loopback detection: skip packets from ourselves
-                        if packet_sender_id == self.sender_id {
-                            continue;
-                        }
-
-                        packets.push(buf[4..len].to_vec());
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(e) => {
-                        warn!("LocalTalk: UDP recv error: {}", e);
-                        break;
-                    }
+        let mut datagrams = Vec::new();
+        if self.tx_buffer.is_empty() {
+            for (socket, unicast) in [(&self.socket, false), (&self.unicast_socket, true)] {
+                if let Some(socket) = socket {
+                    Self::read_socket(socket, self.sender_id, unicast, &mut datagrams);
                 }
             }
-            packets
-        } else {
-            Vec::new()
-        };
+        }
 
-        for llap in udp_packets {
-            self.handle_rx_packet(&llap);
+        for (data, from, unicast) in datagrams {
+            self.handle_datagram(&data, from, unicast);
             received_any = true;
         }
 
@@ -791,7 +1019,8 @@ mod tests {
     /// network nor meet another instance's traffic on the LToUDP port
     fn test_bridge() -> LocalTalkBridge {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        LocalTalkBridge::with_socket(socket).unwrap()
+        let unicast_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        LocalTalkBridge::with_sockets(socket, unicast_socket).unwrap()
     }
 
     #[test]
@@ -838,6 +1067,148 @@ mod tests {
         bridge.return_frame(vec![42, 10, 0x85]);
         assert_eq!(bridge.read_to_scc(), Some(vec![42, 10, 0x01, 1]));
         assert_eq!(bridge.read_to_scc(), None);
+    }
+
+    /// Read both bridges' sockets until the condition holds
+    fn poll_until(
+        a: &mut LocalTalkBridge,
+        b: &mut LocalTalkBridge,
+        done: impl Fn(&LocalTalkBridge, &LocalTalkBridge) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done(a, b) {
+            assert!(Instant::now() < deadline, "the probes did not arrive");
+            a.poll();
+            b.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Get the address and port a bridge sends from
+    fn unicast_addr(bridge: &LocalTalkBridge) -> SocketAddrV4 {
+        let SocketAddr::V4(addr) = bridge
+            .unicast_socket
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+        else {
+            panic!()
+        };
+        addr
+    }
+
+    /// Manufacture a probe or a probe response, without the sender ID
+    fn probe(dst: u8, src: u8) -> [u8; 10] {
+        [dst, src, PROBE_TYPE, 0, 7, b'L', b'T', b'U', 1, CAP_UNICAST]
+    }
+
+    #[test]
+    fn test_probes_switch_directed_data_to_unicast() {
+        let mut a = test_bridge();
+        let mut b = test_bridge();
+        a.sender_id = 1;
+        b.sender_id = 2;
+        let a_addr = unicast_addr(&a);
+        let data_for_10 = [10, 20, 0x01, 0, 5, 1, 2, 3];
+
+        // Node 10 sends to the group from a's own port: b probes it, and
+        // keeps to multicast until a's response comes back
+        b.handle_datagram(
+            &[0xFF, 10, 0x01, 0, 5, 1, 2, 3],
+            SocketAddr::V4(a_addr),
+            false,
+        );
+        assert_eq!(b.unicast_dest(&data_for_10), None);
+        poll_until(&mut a, &mut b, |_, b| {
+            b.unicast_dest(&data_for_10) == Some(a_addr)
+        });
+        // a knows nothing of b's nodes yet
+        assert!(a.peers.iter().all(|p| p.state == PeerState::None));
+
+        // Broadcasts and control packets stay multicast
+        assert_eq!(b.unicast_dest(&[0xFF, 20, 0x01, 0, 5, 1, 2, 3]), None);
+        assert_eq!(b.unicast_dest(&[10, 10, 0x81]), None);
+        // A node heard from port 1954 goes back to multicast
+        let old = SocketAddrV4::new(Ipv4Addr::LOCALHOST, LTOUDP_PORT);
+        b.handle_datagram(&[0xFF, 10, 0x01, 0, 5, 1, 2, 3], SocketAddr::V4(old), false);
+        assert_eq!(b.unicast_dest(&data_for_10), None);
+    }
+
+    #[test]
+    fn test_a_response_counts_only_from_where_the_probe_went() {
+        let mut bridge = test_bridge();
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000);
+        let other = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001);
+        let data_for_10 = [10, 20, 0x01, 0, 5, 1, 2, 3];
+
+        // No probe went to node 10: its response is ignored
+        bridge.handle_datagram(&probe(0, 10), SocketAddr::V4(peer), true);
+        assert_eq!(bridge.peers[10].state, PeerState::None);
+        bridge.handle_datagram(
+            &[0xFF, 10, 0x01, 0, 5, 1, 2, 3],
+            SocketAddr::V4(peer),
+            false,
+        );
+        bridge.handle_datagram(&probe(0, 10), SocketAddr::V4(other), true);
+        assert_eq!(bridge.unicast_dest(&data_for_10), None);
+        // Nor a response without CAP_UNICAST, nor one with a bad signature
+        let mut response = probe(0, 10);
+        response[9] = 0;
+        bridge.handle_datagram(&response, SocketAddr::V4(peer), true);
+        assert_eq!(bridge.unicast_dest(&data_for_10), None);
+        response = probe(0, 10);
+        response[7] = b'X';
+        bridge.handle_datagram(&response, SocketAddr::V4(peer), true);
+        assert_eq!(bridge.unicast_dest(&data_for_10), None);
+        bridge.handle_datagram(&probe(0, 10), SocketAddr::V4(peer), true);
+        assert_eq!(bridge.unicast_dest(&data_for_10), Some(peer));
+        // Probes and responses never reach the guest
+        assert_eq!(bridge.rx_queue_len(), 1);
+    }
+
+    #[test]
+    fn test_unicast_marks_its_node() {
+        let mut bridge = test_bridge();
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000);
+        let other = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001);
+        let data_for_10 = [10, 20, 0x01, 0, 5, 1, 2, 3];
+
+        bridge.handle_datagram(&[20, 10, 0x01, 0, 5, 1, 2, 3], SocketAddr::V4(peer), true);
+        assert_eq!(bridge.unicast_dest(&data_for_10), Some(peer));
+        // The same node to the group, from another address: it starts
+        // again, and gets a probe
+        bridge.handle_datagram(
+            &[0xFF, 10, 0x01, 0, 5, 1, 2, 3],
+            SocketAddr::V4(other),
+            false,
+        );
+        assert_eq!(bridge.unicast_dest(&data_for_10), None);
+        assert_eq!(bridge.peers[10].state, PeerState::Tentative);
+        // A node silent for NODE_TIMEOUT goes back to multicast
+        bridge.handle_datagram(&[20, 10, 0x01, 0, 5, 1, 2, 3], SocketAddr::V4(peer), true);
+        bridge.peers[10].last_received -= NODE_TIMEOUT;
+        assert_eq!(bridge.unicast_dest(&data_for_10), None);
+    }
+
+    #[test]
+    fn test_probes_wait_for_their_timeout() {
+        let mut bridge = test_bridge();
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000);
+        let data = [0xFF, 10, 0x01, 0, 5, 1, 2, 3];
+
+        bridge.handle_datagram(&data, SocketAddr::V4(peer), false);
+        assert_eq!(bridge.peers[10].state, PeerState::Tentative);
+        let first = bridge.peers[10].probe_timestamp;
+        bridge.handle_datagram(&data, SocketAddr::V4(peer), false);
+        assert_eq!(bridge.peers[10].probe_timestamp, first);
+        let old = first - PROBE_TIMEOUT;
+        bridge.peers[10].probe_timestamp = old;
+        bridge.handle_datagram(&data, SocketAddr::V4(peer), false);
+        assert!(bridge.peers[10].probe_timestamp > old);
+        // An ENQ's source is only a candidate: no probe
+        bridge.handle_datagram(&[30, 30, 0x81], SocketAddr::V4(peer), false);
+        assert_eq!(bridge.peers[30].state, PeerState::None);
     }
 
     #[test]
