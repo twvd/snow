@@ -10,8 +10,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use log::*;
 
-use super::Emulator;
 use super::comm::EmulatorEvent;
+use super::{Emulator, EmulatorConfig};
 use crate::debuggable::{DebuggableProperties, DebuggableProperty};
 #[cfg(feature = "printer")]
 use crate::devices::PrinterConfig;
@@ -92,19 +92,19 @@ fn floppy_slots(buses: &[Bus]) -> impl Iterator<Item = (&Bus, &Slot)> {
         })
 }
 
-impl Emulator {
+impl EmulatorConfig {
     /// The bus with this id: one of the Mac model's, which the machine gives, or one that a
     /// device of the machine adds, which that device gives
-    pub(super) fn bus_ops(&mut self, id: &str) -> Option<&mut dyn BusOps> {
-        if self.model.buses().iter().any(|bus| bus.id == id) {
-            return self.config.bus_ops(id);
+    pub(super) fn any_bus_ops(&mut self, id: &str) -> Option<&mut dyn BusOps> {
+        if self.model().buses().iter().any(|bus| bus.id == id) {
+            return self.bus_ops(id);
         }
         let (bus, slot, index) = self
             .added_buses()
             .into_iter()
             .find(|(added, _, _, _)| added.id == id)
             .map(|(_, bus, slot, index)| (bus, slot, index))?;
-        let device = self.config.bus_ops(&bus)?.device(&slot)?;
+        let device = self.bus_ops(&bus)?.device(&slot)?;
         device.extra_buses().into_iter().nth(index)
     }
 
@@ -113,8 +113,8 @@ impl Emulator {
     /// it, and its place in the device's `ModelInfo::buses`
     fn added_buses(&mut self) -> Vec<(Bus, String, String, usize)> {
         let mut added = vec![];
-        for bus in self.model.buses() {
-            let Some(ops) = self.config.bus_ops(&bus.id) else {
+        for bus in self.model().buses() {
+            let Some(ops) = self.bus_ops(&bus.id) else {
                 continue;
             };
             for slot in bus.slots {
@@ -132,6 +132,42 @@ impl Emulator {
             }
         }
         added
+    }
+
+    /// The buses of the machine, their slots and the devices in them, as they are now: the
+    /// buses of the Mac model, then those that devices add
+    pub(super) fn buses(&mut self) -> Vec<Bus> {
+        let mut buses = self.model().buses();
+        // A bus that a device adds goes at the end of the list, and is filled in its turn
+        let mut index = 0;
+        while index < buses.len() {
+            let mut added = vec![];
+            let bus_id = buses[index].id.clone();
+            if let Some(ops) = self.any_bus_ops(&bus_id) {
+                for slot in &mut buses[index].slots {
+                    slot.device = ops.device(&slot.id).map(|device| {
+                        let info = device.info();
+                        added.extend(info.buses.iter().map(|extra| extra.bus(&bus_id, &slot.id)));
+                        Device {
+                            model: device.info().model,
+                            rom: device.rom().map(Path::to_path_buf),
+                            function: device.config(),
+                            name: device.name(),
+                        }
+                    });
+                }
+            }
+            buses.extend(added);
+            index += 1;
+        }
+        buses
+    }
+}
+
+impl Emulator {
+    /// The bus with this id, of the Mac model or added by a device
+    pub(super) fn bus_ops(&mut self, id: &str) -> Option<&mut dyn BusOps> {
+        self.config.any_bus_ops(id)
     }
 
     /// The device in a slot, seen through its function
@@ -161,30 +197,7 @@ impl Emulator {
     /// The buses of the machine, their slots and the devices in them, as they are now: the
     /// buses of the Mac model, then those that devices add
     pub fn buses(&mut self) -> Vec<Bus> {
-        let mut buses = self.model.buses();
-        // A bus that a device adds goes at the end of the list, and is filled in its turn
-        let mut index = 0;
-        while index < buses.len() {
-            let mut added = vec![];
-            let bus_id = buses[index].id.clone();
-            if let Some(ops) = self.bus_ops(&bus_id) {
-                for slot in &mut buses[index].slots {
-                    slot.device = ops.device(&slot.id).map(|device| {
-                        let info = device.info();
-                        added.extend(info.buses.iter().map(|extra| extra.bus(&bus_id, &slot.id)));
-                        Device {
-                            model: device.info().model,
-                            rom: device.rom().map(Path::to_path_buf),
-                            function: device.config(),
-                            name: device.name(),
-                        }
-                    });
-                }
-            }
-            buses.extend(added);
-            index += 1;
-        }
-        buses
+        self.config.buses()
     }
 
     /// The debugger's view of the devices of the machine: each bus, each of its slots, and for

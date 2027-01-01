@@ -82,17 +82,17 @@ fn saved_image<'a>(config: &'a mut EmulatorConfig, bus: &str, slot: &str) -> Opt
         } else {
             None
         }
-    } else if let FunctionMut::HardDisk(disk) = config.bus_ops(bus)?.device(slot)?.function() {
+    } else if let FunctionMut::HardDisk(disk) = config.any_bus_ops(bus)?.device(slot)?.function() {
         disk.savestate_image()
     } else {
         None
     }
 }
 
-/// The slots of the machine, as (bus id, slot id), in the order of its list of buses
-fn slots(config: &EmulatorConfig) -> Vec<(String, String)> {
+/// The slots of the machine, as (bus id, slot id), in the order of its list of buses: those of
+/// the Mac model, then those that devices add
+fn slots(config: &mut EmulatorConfig) -> Vec<(String, String)> {
     config
-        .model()
         .buses()
         .into_iter()
         .flat_map(|bus| {
@@ -111,7 +111,7 @@ fn restore_image(
     filename: &Path,
 ) -> Result<()> {
     let device = config
-        .bus_ops(bus)
+        .any_bus_ops(bus)
         .and_then(|ops| ops.device(slot))
         .with_context(|| {
             format!(
