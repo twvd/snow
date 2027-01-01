@@ -128,7 +128,7 @@ with no HTTPS stripping. The host sees these connections on its loopback interfa
 option is off by default: it opens these services to any software that runs in the emulated system. The workspace keeps
 it with the network.
 
-A NeXT on a network looks for a parent NetInfo server at startup, and waits until one answers. With
+A [NeXT](../next.md) on a network looks for a parent NetInfo server at startup, and waits until one answers. With
 'Answer as the NetInfo parent of a NeXT', in the 'NeXT' group of the settings, the gateway answers, with a domain that
 has nothing in it but the gateway itself. The option is on by default. Turn it off if another machine on the emulated
 network is the NetInfo server. The gateway also gives a NeXT its host name.
