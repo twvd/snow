@@ -9,6 +9,9 @@ fullscreen mode or zen mode is activated. To enable or disable this toast, use t
 'Options -> Hide fullscreen/zen mode toasts' or click 'Do not show again' when the
 toast shows.
 
+On a [NeXT](next.md#mouse) in relative mouse mode, the emulated system gets the
+right mouse button: use Ctrl+right-click for this menu.
+
 ![Fullscreen context menu](../images/fs_context.png)
 
 When switching to fullscreen mode, Snow will automatically switch to

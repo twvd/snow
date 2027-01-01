@@ -106,6 +106,8 @@ pub enum EmulatorCommand {
         rely: i16,
         btn: Option<bool>,
     },
+    /// The right button of the mouse, on a machine whose mouse has one (the NeXT)
+    MouseRightButton(bool),
     Run,
     Stop,
     Reset,

@@ -252,6 +252,8 @@ pub struct SnowGui {
     mouse_grab_hint_shown: bool,
     capture_shortcut: CaptureShortcut,
     mouse_button_down: bool,
+    /// The machine has the right mouse button down
+    mouse_right_button_down: bool,
     /// The toolbar's Power key button holds the key down
     power_key_down: bool,
 
@@ -390,11 +392,16 @@ pub struct SnowGui {
 
     /// Shared flag set when the user clicks "Do not show again" on a mode toast
     mode_toast_hide_requested: Arc<AtomicBool>,
+    /// The same for the toast about the mouse of a NeXT
+    next_mouse_toast_hide_requested: Arc<AtomicBool>,
 }
 
 impl SnowGui {
     const TOAST_DURATION: Duration = Duration::from_secs(3);
     const MODE_TOAST_KIND: u32 = 0;
+    const NEXT_MOUSE_TOAST_KIND: u32 = 1;
+    /// How long the toast about the mouse of a NeXT stays: there is more to read, and a button
+    const NEXT_MOUSE_TOAST_DURATION: Duration = Duration::from_secs(10);
     /// The widest a toast's text gets before it wraps
     const TOAST_TEXT_WIDTH: f32 = 450.0;
     const ZOOM_FACTORS: [f32; 8] = [0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0];
@@ -472,6 +479,7 @@ impl SnowGui {
 
         let settings = AppSettings::load();
         let mode_toast_hide_requested = Arc::new(AtomicBool::new(false));
+        let next_mouse_toast_hide_requested = Arc::new(AtomicBool::new(false));
 
         let mut app = Self {
             settings: settings.clone(),
@@ -490,38 +498,25 @@ impl SnowGui {
             mouse_grab_hint_shown: false,
             capture_shortcut: Default::default(),
             mouse_button_down: false,
+            mouse_right_button_down: false,
             power_key_down: false,
 
             wev_recv,
             mode_toast_hide_requested: mode_toast_hide_requested.clone(),
-            toasts: {
-                let hide_flag = mode_toast_hide_requested;
-                egui_toast::Toasts::new()
-                    .anchor(egui::Align2::CENTER_BOTTOM, (0.0, -30.0))
-                    .direction(egui::Direction::BottomUp)
-                    .custom_contents(ToastKind::Info, Self::draw_toast)
-                    .custom_contents(ToastKind::Warning, Self::draw_toast)
-                    .custom_contents(ToastKind::Error, Self::draw_toast)
-                    .custom_contents(ToastKind::Success, Self::draw_toast)
-                    .custom_contents(Self::MODE_TOAST_KIND, move |ui, toast| {
-                        egui::Frame::window(ui.style())
-                            .inner_margin(10.0)
-                            .stroke(egui::Stroke::NONE)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(toast.text.clone());
-                                    if ui.button("Do not show again").clicked() {
-                                        hide_flag.store(true, Ordering::Relaxed);
-                                        toast.close();
-                                    }
-                                    if ui.button(toast.style.close_button_text.clone()).clicked() {
-                                        toast.close();
-                                    }
-                                });
-                            })
-                            .response
-                    })
-            },
+            next_mouse_toast_hide_requested: next_mouse_toast_hide_requested.clone(),
+            toasts: egui_toast::Toasts::new()
+                .anchor(egui::Align2::CENTER_BOTTOM, (0.0, -30.0))
+                .direction(egui::Direction::BottomUp)
+                .custom_contents(ToastKind::Info, Self::draw_toast)
+                .custom_contents(ToastKind::Warning, Self::draw_toast)
+                .custom_contents(ToastKind::Error, Self::draw_toast)
+                .custom_contents(ToastKind::Success, Self::draw_toast)
+                .custom_contents(Self::MODE_TOAST_KIND, move |ui, toast| {
+                    Self::draw_hideable_toast(ui, toast, &mode_toast_hide_requested)
+                })
+                .custom_contents(Self::NEXT_MOUSE_TOAST_KIND, move |ui, toast| {
+                    Self::draw_hideable_toast(ui, toast, &next_mouse_toast_hide_requested)
+                }),
             egui_ctx: cc.egui_ctx.clone(),
             displays: vec![FramebufferWidget::new(&cc.egui_ctx)],
             registers: RegistersWidget::new(),
@@ -738,7 +733,10 @@ impl SnowGui {
             self.toasts.add(
                 egui_toast::Toast::default()
                     .kind(ToastKind::Custom(Self::MODE_TOAST_KIND))
-                    .text("RIGHT-CLICK to exit fullscreen or other actions")
+                    .text(format!(
+                        "{} to exit fullscreen or other actions",
+                        self.right_click_label()
+                    ))
                     .options(
                         egui_toast::ToastOptions::default()
                             .duration(Self::TOAST_DURATION)
@@ -784,7 +782,7 @@ impl SnowGui {
             self.toasts.add(
                 egui_toast::Toast::default()
                     .kind(ToastKind::Custom(Self::MODE_TOAST_KIND))
-                    .text("RIGHT-CLICK for actions")
+                    .text(format!("{} for actions", self.right_click_label()))
                     .options(
                         egui_toast::ToastOptions::default()
                             .duration(Self::TOAST_DURATION)
@@ -800,6 +798,44 @@ impl SnowGui {
 
     fn is_ui_hidden(&self) -> bool {
         self.in_fullscreen || self.in_zen_mode
+    }
+
+    /// Whether the machine gets the right mouse button: a NeXT does, in relative mode. Its
+    /// tablet, the absolute mode, has no such button. Snow's own right-click is then
+    /// Ctrl+right-click.
+    fn machine_has_right_button(&self) -> bool {
+        self.emu.get_model().is_some_and(MacModel::is_next) && self.emu.is_mouse_relative()
+    }
+
+    /// Snow's own right-click, as toasts name it
+    fn right_click_label(&self) -> &'static str {
+        if self.machine_has_right_button() {
+            "CTRL+RIGHT-CLICK"
+        } else {
+            "RIGHT-CLICK"
+        }
+    }
+
+    /// Tells the user of a NeXT how to get the mouse back. Shown when the relative mode starts,
+    /// with the machine or later: once the mouse is captured, the buttons of a toast can't be
+    /// clicked.
+    fn show_next_mouse_toast(&mut self) {
+        if !self.machine_has_right_button() || self.settings.hide_next_mouse_toast {
+            return;
+        }
+        self.toasts.add(
+            Toast::default()
+                .kind(ToastKind::Custom(Self::NEXT_MOUSE_TOAST_KIND))
+                .text(format!(
+                    "The right mouse button goes to the NeXT.\n\
+                     CTRL+RIGHT-CLICK or {CAPTURE_SHORTCUT} releases the mouse."
+                ))
+                .options(
+                    ToastOptions::default()
+                        .duration(Self::NEXT_MOUSE_TOAST_DURATION)
+                        .show_progress(true),
+                ),
+        );
     }
 
     /// Whether the mouse can be grabbed right now.
@@ -849,7 +885,8 @@ impl SnowGui {
                     // Don't show the 'dont show again' button because the user can't click it anyway.
                     .kind(ToastKind::Info)
                     .text(format!(
-                        "RIGHT-CLICK or {CAPTURE_SHORTCUT} to release the mouse"
+                        "{} or {CAPTURE_SHORTCUT} to release the mouse",
+                        self.right_click_label()
                     ))
                     .options(
                         egui_toast::ToastOptions::default()
@@ -901,6 +938,30 @@ impl SnowGui {
         let whole = egui::Vec2::new(scaled.x.trunc(), scaled.y.trunc());
         self.mouse_rel_remainder = scaled - whole;
         whole.to_pos2()
+    }
+
+    /// Draws a toast with a button that raises `hide_flag`, to never show it again
+    fn draw_hideable_toast(
+        ui: &mut egui::Ui,
+        toast: &mut Toast,
+        hide_flag: &AtomicBool,
+    ) -> egui::Response {
+        egui::Frame::window(ui.style())
+            .inner_margin(10.0)
+            .stroke(egui::Stroke::NONE)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(toast.text.clone());
+                    if ui.button("Do not show again").clicked() {
+                        hide_flag.store(true, Ordering::Relaxed);
+                        toast.close();
+                    }
+                    if ui.button(toast.style.close_button_text.clone()).clicked() {
+                        toast.close();
+                    }
+                });
+            })
+            .response
     }
 
     /// Draws a toast as egui-toast does, except that its text wraps at `TOAST_TEXT_WIDTH`
@@ -1128,6 +1189,7 @@ impl SnowGui {
                                 .clicked()
                             {
                                 self.emu.set_mouse_mode(mode);
+                                self.show_next_mouse_toast();
                             }
                         }
                     });
@@ -1374,6 +1436,15 @@ impl SnowGui {
                 {
                     self.settings.save();
                 }
+                if ui
+                    .checkbox(
+                        &mut self.settings.hide_next_mouse_toast,
+                        "Hide NeXT mouse toast",
+                    )
+                    .clicked()
+                {
+                    self.settings.save();
+                }
                 ui.separator();
                 ui.menu_button("Input", |ui| {
                     ui.set_min_width(Self::SUBMENU_WIDTH);
@@ -1409,8 +1480,8 @@ impl SnowGui {
                         )
                         .on_hover_text(format!(
                             "In relative mouse mode, confine the mouse cursor to the window. \
-                            Click the screen to capture the mouse, right-click to release it. \
-                            {CAPTURE_SHORTCUT} does both."
+                            Click the screen to capture the mouse, right-click to release it \
+                            (Ctrl+right-click on a NeXT). {CAPTURE_SHORTCUT} does both."
                         ))
                         .clicked()
                     {
@@ -3986,6 +4057,7 @@ impl SnowGui {
         ) {
             Ok(p) => {
                 self.connect_displays(p.displays);
+                self.show_next_mouse_toast();
                 self.apply_workspace_bridges();
                 Some(p.refused)
             }
@@ -4680,6 +4752,7 @@ impl SnowGui {
         ) {
             Ok(p) => {
                 self.connect_displays(p.displays);
+                self.show_next_mouse_toast();
                 // The network of the NAT gateway isn't in a save state
                 self.emu.set_nat_config(self.nat_config());
                 // Images created by restoring the state
@@ -4937,6 +5010,13 @@ impl eframe::App for SnowGui {
             .swap(false, Ordering::Relaxed)
         {
             self.settings.hide_mode_toasts = true;
+            self.settings.save();
+        }
+        if self
+            .next_mouse_toast_hide_requested
+            .swap(false, Ordering::Relaxed)
+        {
+            self.settings.hide_next_mouse_toast = true;
             self.settings.save();
         }
 
@@ -5931,6 +6011,7 @@ impl eframe::App for SnowGui {
         }
 
         let was_grabbed = self.mouse_grabbed;
+        let mut machine_right_click = false;
 
         for event in &raw_input.events {
             match event {
@@ -5963,6 +6044,31 @@ impl eframe::App for SnowGui {
                         self.emu.update_mouse_button(false);
                         self.on_user_input();
                     }
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if self.machine_has_right_button()
+                    && !modifiers.ctrl
+                    && self.mouse_input_active(ctx) =>
+                {
+                    self.mouse_right_button_down = true;
+                    machine_right_click = true;
+                    self.emu.update_mouse_right_button(true);
+                    self.on_user_input();
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    ..
+                } if self.mouse_right_button_down => {
+                    // As for the primary button
+                    self.mouse_right_button_down = false;
+                    machine_right_click = true;
+                    self.emu.update_mouse_right_button(false);
+                    self.on_user_input();
                 }
                 egui::Event::PointerButton {
                     button: egui::PointerButton::Secondary,
@@ -6016,10 +6122,24 @@ impl eframe::App for SnowGui {
                 egui::Event::WindowFocused(false) => {
                     self.emu.release_all_inputs();
                     self.mouse_button_down = false;
+                    self.mouse_right_button_down = false;
                     self.release_mouse_grab();
                 }
                 _ => (),
             }
+        }
+
+        if machine_right_click {
+            // Keep the context menu of fullscreen and Zen mode closed
+            raw_input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Secondary,
+                        ..
+                    }
+                )
+            });
         }
 
         if was_grabbed {

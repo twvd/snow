@@ -51,6 +51,10 @@ const MOD_RCMD: u8 = 0x10;
 const MOD_LALT: u8 = 0x20;
 const MOD_RALT: u8 = 0x40;
 
+/// The mouse buttons that are down
+const BUTTON_LEFT: u8 = 0x01;
+const BUTTON_RIGHT: u8 = 0x02;
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct Kms {
     regs: [u8; 4],
@@ -289,8 +293,8 @@ impl Kms {
                     0x11 => {
                         0x2000_0000
                             | 0x0100_0000
-                            | (u32::from(self.buttons & 2 == 0) << 8)
-                            | u32::from(self.buttons & 1 == 0)
+                            | (u32::from(self.buttons & BUTTON_RIGHT == 0) << 8)
+                            | u32::from(self.buttons & BUTTON_LEFT == 0)
                     }
                     0xF0 => 0x2000_0000 | 0x0100 | 1,
                     0xF1 => 0x2000_0000 | 0x0100_0000 | 0x0100 | 2,
@@ -414,19 +418,28 @@ impl Kms {
         self.regs[1] |= KM_NMI;
     }
 
+    /// The right button of the host's mouse
+    pub fn right_button(&mut self, down: bool) {
+        self.set_button(BUTTON_RIGHT, down);
+    }
+
+    fn set_button(&mut self, button: u8, down: bool) {
+        // A button change goes out with the motion before it
+        if self.mouse_dirty {
+            self.mouse_poll();
+        }
+        if down {
+            self.buttons |= button;
+        } else {
+            self.buttons &= !button;
+        }
+        self.mouse_dirty = true;
+    }
+
     /// Host mouse input: accumulated until the next poll
     pub fn mouse_event(&mut self, dx: i32, dy: i32, button: Option<bool>) {
-        if let Some(b) = button {
-            // A button change goes out with the motion before it
-            if self.mouse_dirty {
-                self.mouse_poll();
-            }
-            if b {
-                self.buttons |= 1;
-            } else {
-                self.buttons &= !1;
-            }
-            self.mouse_dirty = true;
+        if let Some(down) = button {
+            self.set_button(BUTTON_LEFT, down);
         }
         self.mouse_host.0 += dx as f32;
         self.mouse_host.1 += dy as f32;
@@ -466,9 +479,9 @@ impl Kms {
         self.mouse_buttons_sent = self.buttons;
         let ev = 0x0100_0000
             | ((((-sy) as u32) & 0x7F) << 9)
-            | (u32::from(self.buttons & 2 == 0) << 8)
+            | (u32::from(self.buttons & BUTTON_RIGHT == 0) << 8)
             | ((((-sx) as u32) & 0x7F) << 1)
-            | u32::from(self.buttons & 1 == 0);
+            | u32::from(self.buttons & BUTTON_LEFT == 0);
         self.queue_event(ev);
     }
 
@@ -486,7 +499,7 @@ impl Kms {
             }
         }
         if self.buttons != 0 {
-            self.mouse_event(0, 0, Some(false));
+            self.set_button(BUTTON_LEFT | BUTTON_RIGHT, false);
         }
     }
 }
@@ -530,5 +543,27 @@ mod tests {
         kms.release_all();
         kms.mouse_poll();
         assert!(events(&mut kms).is_empty(), "nothing left to release");
+    }
+
+    #[test]
+    fn mouse_buttons_are_separate() {
+        let mut kms = Kms::new();
+        kms.write(2, KMS_EN);
+        // Poll the keyboard (0) and the mouse (1)
+        kms.command(0xC6, 0x01FF_FFFF);
+        let mut change = |change: fn(&mut Kms)| {
+            change(&mut kms);
+            kms.mouse_poll();
+            events(&mut kms)
+        };
+        // A clear bit is a button that is down: bit 8 the right one, bit 0 the left one
+        assert_eq!(change(|kms| kms.right_button(true)), [0x0100_0001]);
+        assert_eq!(
+            change(|kms| kms.mouse_event(0, 0, Some(true))),
+            [0x0100_0000]
+        );
+        assert_eq!(change(|kms| kms.right_button(false)), [0x0100_0100]);
+        assert_eq!(change(|kms| kms.right_button(true)), [0x0100_0000]);
+        assert_eq!(change(Kms::release_all), [0x0100_0101]);
     }
 }

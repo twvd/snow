@@ -594,6 +594,19 @@ impl EmulatorState {
         }
     }
 
+    /// The right button, for a machine whose mouse has one
+    pub fn update_mouse_right_button(&self, state: bool) {
+        if !self.is_running() || self.mouse_mode == MouseMode::Disabled {
+            return;
+        }
+
+        if let Some(ref sender) = self.cmdsender {
+            sender
+                .send(EmulatorCommand::MouseRightButton(state))
+                .unwrap();
+        }
+    }
+
     pub fn update_key(&self, key: Scancode, pressed: bool) {
         use snow_core::keymap::{KeyEvent, Keymap};
 

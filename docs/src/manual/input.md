@@ -128,6 +128,9 @@ Use the left Ctrl and Alt keys. The emulated system does not get the G. In
 absolute positioning mode, or with mouse capture disabled, the shortcut does
 nothing and the emulated system gets all three keys.
 
+On a [NeXT](next.md#mouse), the emulated system gets the right mouse button:
+use Ctrl+right-click to release the mouse.
+
 Mouse capturing can be enabled/disabled using the 'Options > Input > Capture
 mouse (relative mode)' menu option and is enabled by default. This option
 persists globally.
