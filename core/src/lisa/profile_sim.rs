@@ -4,8 +4,6 @@
 //! slot trait, `ParallelDevice`, is the lines of the port, which the machine drives from the
 //! pins of the VIAs behind the connector.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +14,7 @@ use crate::devices::{
     HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
 };
 use crate::mac::MacModel;
-use crate::mac::scsi::disk_image::DiskImage;
+use crate::mac::scsi::disk_image::{DiskImage, FileDiskImage};
 use crate::tickable::Ticks;
 
 /// What the parallel port of a Lisa sees of the device plugged in it: the lines of the port
@@ -145,15 +143,10 @@ enum Frame {
 #[derive(Serialize, Deserialize)]
 pub struct ProfileSim {
     kind: HardDiskKind,
-    /// The image. A save state holds it with the drive.
-    data: Vec<u8>,
-    /// The image the user gave, or branched off to. A restored machine keeps its writes in
-    /// memory until the disk is branched off.
-    path: Option<PathBuf>,
+    /// The image. None only while a save state is restored, which holds the image apart,
+    /// through `HardDiskFunction::savestate_image()`.
     #[serde(skip)]
-    file: Option<File>,
-    /// Writes go to the file. Without, they stay in memory.
-    writable: bool,
+    backend: Option<Box<dyn DiskImage>>,
     /// The drive reports all of its image, not at most MAX_BLOCKS
     full_size: bool,
 
@@ -190,10 +183,7 @@ impl ProfileSim {
             .copy_from_slice(&SPARE_SOFT_INTERLEAVE_START);
         Self {
             kind,
-            data: vec![],
-            path: None,
-            file: None,
-            writable: false,
+            backend: None,
             full_size: false,
             now: 0,
             phase: Phase::Ready,
@@ -211,34 +201,29 @@ impl ProfileSim {
         }
     }
 
-    /// A drive with its image, which writes go to if it's writable
-    pub fn open(kind: HardDiskKind, path: &Path, writable: bool) -> Result<Self> {
+    /// A drive with its image file
+    pub fn open(kind: HardDiskKind, path: &Path) -> Result<Self> {
         let mut drive = Self::new(kind);
-        drive.load(path, writable)?;
-        drive.path = Some(path.to_path_buf());
+        drive.set_image(Box::new(FileDiskImage::open(path, true)?))?;
         Ok(drive)
     }
 
     /// An image made for a Mac disk has a part block at the end, which isn't used
-    fn load(&mut self, path: &Path, writable: bool) -> Result<()> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(path)
-            .with_context(|| format!("Cannot open {}", path.display()))?;
-        let mut data = vec![];
-        file.read_to_end(&mut data)?;
-        if data.len() / BLOCK_SIZE < BLOCKS_5MB {
+    fn set_image(&mut self, image: Box<dyn DiskImage>) -> Result<()> {
+        if image.byte_len() / BLOCK_SIZE < BLOCKS_5MB {
             bail!(
                 "A Lisa hard disk has at least {} blocks of {} bytes",
                 BLOCKS_5MB,
                 BLOCK_SIZE
             );
         }
-        self.data = data;
-        self.file = writable.then_some(file);
-        self.writable = writable;
+        self.backend = Some(image);
         Ok(())
+    }
+
+    /// The path of the image file
+    fn media(&self) -> Option<PathBuf> {
+        Some(self.backend.as_ref()?.image_path()?.to_path_buf())
     }
 
     pub fn kind(&self) -> HardDiskKind {
@@ -439,7 +424,7 @@ impl ProfileSim {
     fn multi_read_block(&mut self) {
         let block = self.write_target;
         if block < self.block_count() {
-            let stored = &self.data[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE];
+            let stored = self.stored_block(block);
             self.outgoing.extend_from_slice(&[0; STATUS_SIZE]);
             self.outgoing.extend_from_slice(&stored[LABEL_SIZE..]);
             self.outgoing.extend_from_slice(&stored[..LABEL_SIZE]);
@@ -481,7 +466,16 @@ impl ProfileSim {
     }
 
     fn block_count(&self) -> usize {
-        self.data.len() / BLOCK_SIZE
+        self.backend
+            .as_ref()
+            .map_or(0, |image| image.byte_len() / BLOCK_SIZE)
+    }
+
+    /// A block of the image, label first. It must be within the image.
+    fn stored_block(&self, block: usize) -> Vec<u8> {
+        self.backend.as_ref().map_or_else(Vec::new, |image| {
+            image.read_bytes(block * BLOCK_SIZE, BLOCK_SIZE)
+        })
     }
 
     fn device_block(&self) -> [u8; BLOCK_SIZE] {
@@ -523,9 +517,9 @@ impl ProfileSim {
             self.outgoing.extend_from_slice(&device_block);
         } else if block < self.block_count() {
             self.outgoing.extend_from_slice(&[0; STATUS_SIZE]);
-            let stored = &self.data[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE];
+            let stored = self.stored_block(block);
             match self.kind {
-                HardDiskKind::Profile => self.outgoing.extend_from_slice(stored),
+                HardDiskKind::Profile => self.outgoing.extend_from_slice(&stored),
                 // Data first here too: the boot ROM takes the first 20 bytes for
                 // a label, and finds the file id it wants in the boot block's data
                 HardDiskKind::Widget => {
@@ -544,12 +538,11 @@ impl ProfileSim {
     fn write_block(&mut self) {
         let block = self.write_target;
         let mut status = 0;
-        if block < self.block_count() && self.incoming.len() == BLOCK_SIZE {
-            let at = block * BLOCK_SIZE;
-            self.data[at..at + BLOCK_SIZE].copy_from_slice(&self.incoming);
-            if let Err(e) = self.write_to_file(at) {
-                log::error!("Writing the ProFile image: {:#}", e);
-            }
+        if block < self.block_count()
+            && self.incoming.len() == BLOCK_SIZE
+            && let Some(image) = &mut self.backend
+        {
+            image.write_bytes(block * BLOCK_SIZE, &self.incoming);
         } else {
             log::warn!(
                 "ProFile write of {} bytes to block {:06X}",
@@ -562,14 +555,6 @@ impl ProfileSim {
         self.outgoing.clear();
         self.outgoing.extend_from_slice(&[status, 0, 0, 0]);
         self.outgoing_pos = 0;
-    }
-
-    fn write_to_file(&mut self, at: usize) -> Result<()> {
-        if let Some(file) = self.file.as_mut() {
-            file.seek(SeekFrom::Start(at as u64))?;
-            file.write_all(&self.data[at..at + BLOCK_SIZE])?;
-        }
-        Ok(())
     }
 
     /// The host read a byte with the strobe
@@ -647,7 +632,7 @@ impl DeviceOps for ProfileSim {
 
     fn config(&self) -> FunctionConfig {
         FunctionConfig::HardDisk(HardDiskConfig {
-            media: self.path.clone(),
+            media: self.media(),
             full_size: self.full_size,
             scsi_name: None,
         })
@@ -662,30 +647,28 @@ impl DeviceOps for ProfileSim {
 impl HardDiskFunction for ProfileSim {
     fn status(&self) -> HardDiskStatus {
         HardDiskStatus {
-            media: self.path.clone(),
+            media: self.media(),
             capacity: self.block_count() * BLOCK_SIZE,
             scsi_name: None,
         }
     }
 
     fn branch(&mut self, path: &Path) -> Result<()> {
-        let mut file =
-            File::create(path).with_context(|| format!("Cannot create {}", path.display()))?;
-        file.write_all(&self.data)
-            .with_context(|| format!("Cannot write {}", path.display()))?;
-        self.file = Some(file);
-        self.writable = true;
-        self.path = Some(path.to_path_buf());
-        Ok(())
+        self.backend
+            .as_deref_mut()
+            .context("The disk has no image")?
+            .branch_media(path)
     }
 
-    fn load_image(&mut self, _image: Box<dyn DiskImage>) -> Result<()> {
-        bail!("A Lisa hard disk takes its image from a file")
+    fn load_image(&mut self, image: Box<dyn DiskImage>) -> Result<()> {
+        if self.backend.is_some() {
+            bail!("The disk already has an image");
+        }
+        self.set_image(image)
     }
 
-    /// None: the drive's own state holds the image
     fn savestate_image(&self) -> Option<&[u8]> {
-        None
+        self.backend.as_ref()?.media_bytes()
     }
 
     fn set_full_size(&mut self, full_size: bool) -> Result<()> {
@@ -710,7 +693,7 @@ fn create(kind: HardDiskKind, config: &DeviceConfig) -> Result<MadeDevice> {
         .media
         .as_ref()
         .context("A Lisa hard disk needs its image file")?;
-    let mut drive = ProfileSim::open(kind, media, true)?;
+    let mut drive = ProfileSim::open(kind, media)?;
     drive.full_size = disk.full_size;
     Ok(MadeDevice::LisaParallel(Box::new(drive)))
 }
@@ -750,10 +733,49 @@ pub const INFO_WIDGET: ModelInfo = ModelInfo {
 mod tests {
     use super::*;
 
+    /// An image in memory
+    struct MemImage(Vec<u8>);
+
+    impl DiskImage for MemImage {
+        fn byte_len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn read_bytes(&self, offset: usize, length: usize) -> Vec<u8> {
+            self.0[offset..offset + length].to_vec()
+        }
+
+        fn write_bytes(&mut self, offset: usize, data: &[u8]) {
+            self.0[offset..offset + data.len()].copy_from_slice(data);
+        }
+
+        fn media_bytes(&self) -> Option<&[u8]> {
+            Some(&self.0)
+        }
+
+        fn image_path(&self) -> Option<&Path> {
+            None
+        }
+    }
+
+    /// Without the size check of `set_image()`
+    fn drive_of(kind: HardDiskKind, blocks: usize) -> ProfileSim {
+        let mut drive = ProfileSim::new(kind);
+        drive.backend = Some(Box::new(MemImage(vec![0; blocks * BLOCK_SIZE])));
+        drive
+    }
+
+    fn byte(drive: &ProfileSim, at: usize) -> u8 {
+        drive.savestate_image().unwrap()[at]
+    }
+
+    fn set_byte(drive: &mut ProfileSim, at: usize, val: u8) {
+        drive.backend.as_mut().unwrap().write_bytes(at, &[val]);
+    }
+
     fn drive(blocks: usize) -> ProfileSim {
-        let mut drive = ProfileSim::new(HardDiskKind::Profile);
-        drive.data = vec![0; blocks * BLOCK_SIZE];
-        drive.data[BLOCK_SIZE] = 0xAB;
+        let mut drive = drive_of(HardDiskKind::Profile, blocks);
+        set_byte(&mut drive, BLOCK_SIZE, 0xAB);
         drive
     }
 
@@ -811,7 +833,7 @@ mod tests {
         }
         handshake(&mut drive, STATE_WRITTEN);
         assert_eq!(read_bytes(&mut drive, STATUS_SIZE), [0; STATUS_SIZE]);
-        assert_eq!(drive.data[2 * BLOCK_SIZE + 5], 5);
+        assert_eq!(byte(&drive, 2 * BLOCK_SIZE + 5), 5);
         // Ready for the next one
         handshake(&mut drive, STATE_READY);
     }
@@ -830,7 +852,7 @@ mod tests {
         }
         handshake(&mut drive, STATE_WRITTEN);
         assert_eq!(read_bytes(&mut drive, STATUS_SIZE), [0; STATUS_SIZE]);
-        assert_eq!(drive.data[2 * BLOCK_SIZE + 5], 5);
+        assert_eq!(byte(&drive, 2 * BLOCK_SIZE + 5), 5);
     }
 
     #[test]
@@ -843,7 +865,7 @@ mod tests {
         }
         handshake(&mut drive, STATE_WRITTEN);
         assert_eq!(read_bytes(&mut drive, STATUS_SIZE), [0; STATUS_SIZE]);
-        assert_eq!(drive.data[3 * BLOCK_SIZE + 5], 5);
+        assert_eq!(byte(&drive, 3 * BLOCK_SIZE + 5), 5);
     }
 
     #[test]
@@ -874,9 +896,7 @@ mod tests {
     }
 
     fn widget(blocks: usize) -> ProfileSim {
-        let mut drive = ProfileSim::new(HardDiskKind::Widget);
-        drive.data = vec![0; blocks * BLOCK_SIZE];
-        drive
+        drive_of(HardDiskKind::Widget, blocks)
     }
 
     /// Sends a frame with its check byte
@@ -904,8 +924,8 @@ mod tests {
     #[test]
     fn widget_single_read_sends_data_first() {
         let mut drive = widget(4);
-        drive.data[LABEL_SIZE + 4] = 0xAA;
-        drive.data[LABEL_SIZE + 5] = 0xAA;
+        set_byte(&mut drive, LABEL_SIZE + 4, 0xAA);
+        set_byte(&mut drive, LABEL_SIZE + 5, 0xAA);
         command(&mut drive, CMD_READ, 0);
         handshake(&mut drive, STATE_READ);
         let bytes = read_bytes(&mut drive, STATUS_SIZE + BLOCK_SIZE);
@@ -925,7 +945,7 @@ mod tests {
         handshake(&mut drive, STATE_WRITTEN);
         assert_eq!(read_bytes(&mut drive, STATUS_SIZE), [0; STATUS_SIZE]);
         // Stored label first
-        assert_eq!(drive.data[BLOCK_SIZE], sent[DATA_SIZE]);
+        assert_eq!(byte(&drive, BLOCK_SIZE), sent[DATA_SIZE]);
         command(&mut drive, CMD_READ, 1);
         handshake(&mut drive, STATE_READ);
         let bytes = read_bytes(&mut drive, STATUS_SIZE + BLOCK_SIZE);
@@ -936,10 +956,10 @@ mod tests {
     fn widget_multi_read_sends_data_first() {
         let mut drive = widget(4);
         // Label of block 1, then of block 2
-        drive.data[BLOCK_SIZE] = 0xA1;
-        drive.data[BLOCK_SIZE + LABEL_SIZE] = 0xD1;
-        drive.data[2 * BLOCK_SIZE] = 0xA2;
-        drive.data[2 * BLOCK_SIZE + LABEL_SIZE] = 0xD2;
+        set_byte(&mut drive, BLOCK_SIZE, 0xA1);
+        set_byte(&mut drive, BLOCK_SIZE + LABEL_SIZE, 0xD1);
+        set_byte(&mut drive, 2 * BLOCK_SIZE, 0xA2);
+        set_byte(&mut drive, 2 * BLOCK_SIZE + LABEL_SIZE, 0xD2);
         frame(&mut drive, &[FRAME_MULTI, 0, 2, 0, 0, 1]);
         for (data, label) in [(0xD1, 0xA1), (0xD2, 0xA2)] {
             handshake(&mut drive, STATE_MULTI_READ);
@@ -971,10 +991,10 @@ mod tests {
         drive.set_cmd(false, 0x69);
         drive.tick(BLOCK_TICKS);
         assert_eq!(read_bytes(&mut drive, STATUS_SIZE), [0; STATUS_SIZE]);
-        assert_eq!(drive.data[BLOCK_SIZE], 0xA1);
-        assert_eq!(drive.data[BLOCK_SIZE + LABEL_SIZE], 0xD1);
-        assert_eq!(drive.data[2 * BLOCK_SIZE], 0xA2);
-        assert_eq!(drive.data[2 * BLOCK_SIZE + LABEL_SIZE], 0xD2);
+        assert_eq!(byte(&drive, BLOCK_SIZE), 0xA1);
+        assert_eq!(byte(&drive, BLOCK_SIZE + LABEL_SIZE), 0xD1);
+        assert_eq!(byte(&drive, 2 * BLOCK_SIZE), 0xA2);
+        assert_eq!(byte(&drive, 2 * BLOCK_SIZE + LABEL_SIZE), 0xD2);
         handshake(&mut drive, STATE_READY);
     }
 
@@ -1013,56 +1033,77 @@ mod tests {
         handshake(&mut drive, STATE_READY);
     }
 
+    /// Writes block 2, full of $22
+    fn write_block_2(drive: &mut ProfileSim) {
+        command(drive, CMD_WRITE, 2);
+        handshake(drive, STATE_WRITE);
+        for _ in 0..BLOCK_SIZE {
+            drive.strobe_write(0x22);
+        }
+        handshake(drive, STATE_WRITTEN);
+        assert_eq!(read_bytes(drive, STATUS_SIZE), [0; STATUS_SIZE]);
+    }
+
+    /// The image file only changes with the `mmap` feature, as a SCSI disk's. The guest reads
+    /// back what it wrote either way.
+    #[test]
+    fn writes_to_the_image_file_need_mmap() {
+        let dir = std::env::temp_dir().join(format!("snow-lisa-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.image");
+        let image = vec![0x11; BLOCKS_5MB * BLOCK_SIZE];
+        let mut written = image.clone();
+        written[2 * BLOCK_SIZE..3 * BLOCK_SIZE].fill(0x22);
+        std::fs::write(&path, &image).unwrap();
+
+        let mut drive = ProfileSim::open(HardDiskKind::Profile, &path).unwrap();
+        write_block_2(&mut drive);
+        assert!(drive.savestate_image().unwrap() == written);
+        drop(drive);
+        let expected = if cfg!(feature = "mmap") {
+            &written
+        } else {
+            &image
+        };
+        assert!(std::fs::read(&path).unwrap() == *expected);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "mmap")]
     #[test]
     fn branch_carries_on_in_a_copy() {
         let dir = std::env::temp_dir().join(format!("snow-lisa-branch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (original, branch) = (dir.join("original.image"), dir.join("branch.image"));
         // With a part block at the end, which the copy keeps
-        let mut image = vec![0x11; BLOCKS_5MB * BLOCK_SIZE + 100];
+        let image = vec![0x11; BLOCKS_5MB * BLOCK_SIZE + 100];
         std::fs::write(&original, &image).unwrap();
 
-        // As opened, and as restored from a save state, with no file
-        for restored in [false, true] {
-            let mut drive = ProfileSim::open(HardDiskKind::Profile, &original, true).unwrap();
-            if restored {
-                drive.file = None;
-            }
-            drive.set_full_size(true).unwrap();
-            assert!(drive.branch(&dir.join("none").join("b.image")).is_err());
-            assert_eq!(
-                HardDiskFunction::status(&drive).media,
-                Some(original.clone())
-            );
-            drive.branch(&branch).unwrap();
-            assert_eq!(std::fs::read(&branch).unwrap(), image);
-            assert_eq!(
-                drive.config(),
-                FunctionConfig::HardDisk(HardDiskConfig {
-                    media: Some(branch.clone()),
-                    full_size: true,
-                    scsi_name: None,
-                })
-            );
+        let mut drive = ProfileSim::open(HardDiskKind::Profile, &original).unwrap();
+        drive.set_full_size(true).unwrap();
+        assert!(drive.branch(&dir.join("none").join("b.image")).is_err());
+        assert_eq!(
+            HardDiskFunction::status(&drive).media,
+            Some(original.clone())
+        );
+        drive.branch(&branch).unwrap();
+        assert!(std::fs::read(&branch).unwrap() == image);
+        assert_eq!(
+            drive.config(),
+            FunctionConfig::HardDisk(HardDiskConfig {
+                media: Some(branch.clone()),
+                full_size: true,
+                scsi_name: None,
+            })
+        );
 
-            command(&mut drive, CMD_WRITE, 2);
-            handshake(&mut drive, STATE_WRITE);
-            for _ in 0..BLOCK_SIZE {
-                drive.strobe_write(0x22);
-            }
-            handshake(&mut drive, STATE_WRITTEN);
-            assert_eq!(std::fs::read(&original).unwrap(), image);
-            let mut written = image.clone();
-            written[2 * BLOCK_SIZE..3 * BLOCK_SIZE].fill(0x22);
-            assert_eq!(std::fs::read(&branch).unwrap(), written);
-        }
-
-        // Over its own file, the image as it is
-        let mut drive = ProfileSim::open(HardDiskKind::Widget, &original, true).unwrap();
-        drive.data[0] = 0x33;
-        drive.branch(&original).unwrap();
-        image[0] = 0x33;
-        assert_eq!(std::fs::read(&original).unwrap(), image);
+        write_block_2(&mut drive);
+        drop(drive);
+        assert!(std::fs::read(&original).unwrap() == image);
+        let mut written = image;
+        written[2 * BLOCK_SIZE..3 * BLOCK_SIZE].fill(0x22);
+        assert!(std::fs::read(&branch).unwrap() == written);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -2818,29 +2818,55 @@ mod tests {
         assert!(done.is_ok(), "The batch of instructions never ends");
     }
 
+    /// On the built-in port, and on both connectors of a Parallel Interface Card
     #[cfg(feature = "savestates")]
     #[test]
-    fn a_save_state_holds_the_lisa_hard_disk() {
+    fn a_save_state_holds_the_images_of_the_lisa_hard_disks() {
+        const CARD_BUS: &str = "LisaParallel:LisaSlot.2";
+
         let dir = TestDir::new("state_lisa");
-        let mut devices = video_configs(MacModel::Lisa25, &dir.file("video.rom", 0));
-        // The list is in the order of the buses: the port comes before `Built-in`
-        devices.insert(
-            0,
-            lisa_disk(DeviceModel::ProFile, dir.file("p.image", LISA_DISK_SIZE)),
-        );
-        let mut emu = make(MacModel::Lisa25, devices.clone()).unwrap();
-        assert_eq!(emu.devices(), devices);
+        let disks = [
+            (bus_id::LISA_PARALLEL, "0", 0x11),
+            (CARD_BUS, "0", 0x22),
+            (CARD_BUS, "1", 0x33),
+        ];
+        let mut devices = vec![DeviceConfig {
+            bus: bus_id::LISA_SLOT.into(),
+            slot: "2".into(),
+            model: Some(DeviceModel::LisaParallelCard),
+            rom: Some(dir.file("card.rom", 0x800)),
+            function: FunctionConfig::GenericAdapter,
+        }];
+        for (bus, slot, fill) in disks {
+            let image = dir.0.join(format!("{fill}.image"));
+            std::fs::write(&image, vec![fill; LISA_DISK_SIZE]).unwrap();
+            devices.push(DeviceConfig {
+                bus: bus.into(),
+                slot: slot.into(),
+                ..lisa_disk(DeviceModel::ProFile, image)
+            });
+        }
+        let mut emu = make(MacModel::Lisa25, devices).unwrap();
         let state = dir.0.join("lisa.snows");
         emu.save_state(&state, None).unwrap();
         drop(emu);
-        let (mut restored, displays) = Emulator::load_state(&state, &dir.0).unwrap();
+
+        // Each disk carries on from a temporary copy of its image
+        let tmp = dir.0.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (mut restored, displays) = Emulator::load_state(&state, &tmp).unwrap();
         assert_eq!(displays.len(), 1);
-        assert_eq!(restored.devices(), devices);
-        let status = restored
-            .device_function(bus_id::LISA_PARALLEL, "0")
-            .unwrap()
-            .status();
-        assert!(matches!(status, FunctionStatus::HardDisk(d) if d.capacity == LISA_DISK_SIZE));
+        assert_eq!(restored.temp_files().len(), disks.len());
+        for (bus, slot, fill) in disks {
+            let status = restored.device_function(bus, slot).unwrap().status();
+            let FunctionStatus::HardDisk(disk) = status else {
+                panic!("Not a hard disk");
+            };
+            assert_eq!(disk.capacity, LISA_DISK_SIZE);
+            let copy = disk.media.unwrap();
+            assert!(copy.starts_with(&tmp));
+            assert!(std::fs::read(copy).unwrap() == vec![fill; LISA_DISK_SIZE]);
+        }
     }
 
     #[test]
@@ -2901,8 +2927,9 @@ mod tests {
 
         // The other connector takes a disk while the machine runs
         let other = DeviceConfig {
+            bus: disk.bus.clone(),
             slot: "0".into(),
-            ..disk.clone()
+            ..lisa_disk(DeviceModel::ProFile, dir.file("q.image", LISA_DISK_SIZE))
         };
         emu.add_device(&other).unwrap();
         assert!(emu.devices().contains(&other));
