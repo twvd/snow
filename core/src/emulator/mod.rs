@@ -2025,6 +2025,48 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::EthernetNewAddress(bus, slot) => {
+                        #[cfg(feature = "ethernet")]
+                        match self.renew_ethernet_address(&bus, &slot) {
+                            Ok(mac) => self.user_success(&format!(
+                                "{}: new Ethernet address {}. The Mac uses it once it restarts; \
+                                 save the workspace to keep it.",
+                                self.slot_label(&bus, &slot),
+                                crate::devices::format_mac(mac)
+                            )),
+                            Err(e) => self.user_error(&format!(
+                                "{}: {:#}",
+                                self.slot_label(&bus, &slot),
+                                e
+                            )),
+                        }
+                        #[cfg(not(feature = "ethernet"))]
+                        let _ = (bus, slot);
+                        self.status_update()?;
+                    }
+                    EmulatorCommand::EthernetSetAddress(bus, slot, mac) => {
+                        #[cfg(feature = "ethernet")]
+                        {
+                            let label = self.slot_label(&bus, &slot);
+                            match self.set_ethernet_address(&bus, &slot, mac) {
+                                Ok(warning) => {
+                                    let done = format!(
+                                        "{label}: Ethernet address {}. The Mac uses it once it \
+                                         restarts; save the workspace to keep it.",
+                                        crate::devices::format_mac(mac)
+                                    );
+                                    match warning {
+                                        Some(w) => self.user_warning(&format!("{done} {w}")),
+                                        None => self.user_success(&done),
+                                    }
+                                }
+                                Err(e) => self.user_error(&format!("{label}: {e:#}")),
+                            }
+                        }
+                        #[cfg(not(feature = "ethernet"))]
+                        let _ = (bus, slot, mac);
+                        self.status_update()?;
+                    }
                     EmulatorCommand::EthernetStartCapture(bus, slot, filename) => {
                         match self.ethernet_in(&bus, &slot)?.start_capture(&filename) {
                             Ok(_) => {

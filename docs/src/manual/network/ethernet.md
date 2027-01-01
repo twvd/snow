@@ -82,8 +82,10 @@ machines on the network see the same machine.
 
 ## Ethernet links
 
-Snow currently supports a NAT-based ethernet link that runs in userland on the host system. This link only supports
-TCP and UDP connections.
+Snow supports a NAT-based ethernet link that runs in userland on the host system. This link only supports
+TCP and UDP connections. To put the emulated system on a real network, with every protocol (EtherTalk included) and
+connections coming in, Snow can also use a tap interface on Linux and Windows, and Apple's vmnet on macOS: see
+[Using tap interfaces](#using-tap-interfaces-linux-and-windows) and [Using vmnet](#using-vmnet-macos).
 
 <div class="warning">
 The NAT engine does not translate ICMP, which means you cannot ping through the NAT engine, even though TCP or UDP
@@ -196,11 +198,32 @@ By using this mode, you lose encryption for part of the network route. Be aware 
 submit any sensitive information over the internet from within the emulated system.
 </div>
 
-### Using tap interfaces (Linux only)
+### Ethernet addresses
 
-On Linux hosts, Snow can attach the virtual Ethernet adapter to a tap adapter, supporting all layer 2 and higher
+Each Ethernet adapter gets a random Ethernet (MAC) address with its maker's prefix when it is added, and the workspace
+keeps it. The address shows at the top of the adapter's menu. On a real network (tap or vmnet), no two machines may
+have the same address: a DHCP server gives both the same IP address, and they get each other's packets.
+
+- A copy of a workspace has the same address. When another Snow on the same computer already uses it, the adapter
+  gets a new random address when the machine starts, and the log says so. Save the workspace to keep it.
+- A machine elsewhere on the network (another computer's Snow or another emulator) can have the adapter's address too.
+  When its packets come in, the adapter's menu shows 'Another machine on the network uses this address'.
+- 'New address' in the adapter's menu gives it a new random address. The emulated Mac takes its address from the
+  adapter when it starts: restart it to use the new one, and save the workspace to keep it.
+- 'Set address' in the adapter's menu gives it an address of your choice, typed as six hexadecimal numbers
+  (`08:00:07:12:34:56`). Use it to keep an address your DHCP server reserves an IP address for, so that the emulated
+  Mac gets the same IP address every time, or to move a machine to another computer with its address. Snow refuses an
+  address that another adapter of the machine or another Snow on the computer has, and warns when the first three
+  numbers aren't the prefix of the adapter's maker: the Mac's network driver may refuse the address. Restart the
+  emulated Mac to use it, and save the workspace to keep it.
+
+### Using tap interfaces (Linux and Windows)
+
+On Linux and Windows hosts, Snow can attach the virtual Ethernet adapter to a tap adapter, supporting all layer 2 and higher
 protocols. This is a feature which allows advanced users to create more complex network setups and requires more
-advanced networking and Linux knowledge. This also allows for the use of EtherTalk.
+advanced networking knowledge. This also allows for the use of EtherTalk.
+
+#### Linux
 
 First, you need to create a tap interface that is owned by your user. For a tap interface to show up in Snow, the
 interface name needs to start with either 'tap' or 'snow'. By making your user own the interface, you do not need to run
@@ -219,9 +242,48 @@ tap_n_'.
 
 For some examples of how to set up a network, see [Tap bridge network setups](../../guides/tapbridgesetups.md)
 
+#### Windows
+
+On Windows, Snow uses the adapters of the TAP-Windows driver (version 9, `tap0901`), which OpenVPN installs; its
+installer can install the driver alone. Each adapter is a network connection of its own in Windows, under 'Network
+Connections', and Snow lists the adapters by their connection names: 'Devices' -> 'SCSI #_n_: Ethernet' -> 'TAP device:
+_name_'. An adapter can be in use by one program at a time, so give each emulated machine an adapter of its own;
+OpenVPN's 'addtap' tool adds more. Snow doesn't need to run as administrator.
+
+The adapter shows as connected while Snow uses it. To put the emulated system on the host's network, select the host's
+network adapter and the TAP adapter in 'Network Connections', right-click and choose 'Bridge Connections'; the emulated
+system then gets its address from the network's DHCP server, as another computer on the network would. A bridge
+takes about half a minute after the adapter connects before it passes frames. Alternatively, share the host's
+connection with the TAP adapter ('Properties' -> 'Sharing' of the host's adapter): Windows then gives the emulated
+system an address of its own network, 192.168.137.0/24.
+
 For troubleshooting and diagnostics of a tap-attached Ethernet adapter,
 open ['View' -> 'Peripherals'](../debugging/peripherals.md)
 and extend 'SCSI Controller', 'Targets', 'ID #_n_ - Ethernet'. This will show the interface status, MAC address of the
 emulated adapter and some statistics on transmitted/received packets.
 
 ![Ethernet peripheral view](../../images/ethernet_debug.png)
+
+### Using vmnet (macOS)
+
+On macOS hosts, Snow can attach the virtual Ethernet adapter to a network of Apple's vmnet framework, as QEMU and other
+virtual machines do, supporting all layer 2 and higher protocols, EtherTalk included. The Devices menu has three
+kinds:
+
+- 'vmnet: shared (macOS NAT)': macOS's own NAT, with its DHCP server. The emulated system reaches the internet, and the
+  host and the other virtual machines on the network reach it.
+- 'vmnet: host only': a network of the host and its virtual machines alone.
+- 'vmnet: bridged to _interface_': on the network the host's interface is on, as another computer there. The
+  emulated system gets its address from the network's DHCP server, and the other computers on the network reach it.
+
+vmnet needs Snow to run as root, for example with `sudo /Applications/Snow.app/Contents/MacOS/Snow`. Without it, the link
+fails to start and Snow logs why.
+
+### Using socket_vmnet (macOS)
+
+[socket_vmnet](https://github.com/lima-vm/socket_vmnet) runs vmnet as a service, as root, and hands its network out on a
+Unix socket, so that Snow doesn't need to run as root. Install it, for example with Homebrew (`brew install
+socket_vmnet`, then `sudo brew services start socket_vmnet`), and Snow lists its socket in the Devices menu as
+'socket_vmnet: _path_'. It looks for the socket at `/opt/homebrew/var/run/socket_vmnet`,
+`/usr/local/var/run/socket_vmnet` and `/var/run/socket_vmnet`. The network is vmnet's shared network, unless
+socket_vmnet is set up otherwise.

@@ -122,6 +122,8 @@ pub trait EthernetFunction {
     fn status(&self) -> EthernetStatus;
     /// Connects the adapter to something else on the host. Called when the user picks a link.
     fn set_link(&mut self, link: EthernetLinkType) -> Result<()>;
+    /// Gives the adapter another address. The guest takes it when it starts again.
+    fn set_mac(&mut self, mac: [u8; 6]) -> Result<()>;
     /// Gives the adapter the machine's NAT gateway, which every adapter on a NAT link shares.
     /// Called when the machine is made or restored, and when the adapter is added.
     #[cfg(feature = "ethernet")]
@@ -472,6 +474,8 @@ pub struct EthernetStatus {
     pub link: EthernetLinkType,
     /// A capture of its packets to a file, if any
     pub capture: Option<EthernetCaptureStatus>,
+    /// Whether frames of another adapter with the same address came in on the link
+    pub duplicate_address: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,8 +561,25 @@ pub enum EthernetLinkType {
     NATHttpsStripping,
     /// Raw sockets based bridge
     Bridge(u32),
-    /// Tap interface based bridge
+    /// Tap interface based bridge: the TAP device's name (Linux), or the TAP-Windows adapter's
+    /// connection name (Windows)
     TapBridge(String),
+    /// Apple's vmnet framework (macOS)
+    Vmnet(VmnetMode),
+    /// socket_vmnet, at the path of its socket (macOS)
+    SocketVmnet(String),
+}
+
+/// The network a vmnet link is on
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub enum VmnetMode {
+    /// macOS's NAT, with its DHCP: the host and the other virtual machines on it reach the
+    /// emulated system
+    Shared,
+    /// A network of the host and its virtual machines alone
+    HostOnly,
+    /// Bridged onto this host interface, on the host's own network
+    Bridged(String),
 }
 
 // Clippy is wrong, I don't think you can conditionally tag #[default] on an enum based on features

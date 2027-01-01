@@ -316,6 +316,12 @@ pub struct SnowGui {
     /// The host's DNS server, and when it was looked up (see `host_dns()`)
     #[cfg(feature = "ethernet_nat")]
     host_dns: (Option<std::time::Instant>, Option<std::net::IpAddr>),
+    /// The host interfaces vmnet can bridge onto, and when they were looked up
+    #[cfg(all(feature = "ethernet_vmnet", target_os = "macos"))]
+    vmnet_interfaces: (Option<std::time::Instant>, Vec<String>),
+    /// The address typed in an Ethernet adapter's menu, for 'Set address'
+    #[cfg(feature = "ethernet")]
+    eth_address_input: String,
     record_dialog: SnowFileDialog,
     model_dialog: ModelSelectionDialog,
     model_dialog_prefill_pending: bool,
@@ -585,6 +591,10 @@ impl SnowGui {
             nat_dialog: Default::default(),
             #[cfg(feature = "ethernet_nat")]
             host_dns: (None, None),
+            #[cfg(all(feature = "ethernet_vmnet", target_os = "macos"))]
+            vmnet_interfaces: (None, Vec::new()),
+            #[cfg(feature = "ethernet")]
+            eth_address_input: String::new(),
             model_dialog: Default::default(),
             model_dialog_prefill_pending: false,
             about_dialog: AboutDialog::new(&cc.egui_ctx),
@@ -1843,6 +1853,20 @@ impl SnowGui {
         self.host_dns.1
     }
 
+    /// The host interfaces vmnet can bridge onto, looked up again at most every 5 seconds
+    #[cfg(all(feature = "ethernet_vmnet", target_os = "macos"))]
+    fn vmnet_bridge_interfaces(&mut self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        if self
+            .vmnet_interfaces
+            .0
+            .is_none_or(|at| now.duration_since(at) > std::time::Duration::from_secs(5))
+        {
+            self.vmnet_interfaces = (Some(now), snow_core::net::vmnet_bridge_interfaces());
+        }
+        self.vmnet_interfaces.1.clone()
+    }
+
     /// The network of the NAT gateway: the workspace's, else the default of the settings, else
     /// 10.0.0.1/8
     fn nat_config(&self) -> snow_core::devices::NatConfig {
@@ -1863,6 +1887,57 @@ impl SnowGui {
         target: &snow_core::devices::EthernetStatus,
     ) {
         use snow_core::devices::EthernetLinkType;
+
+        let mac = target.mac;
+        ui.weak(format!(
+            "Address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        ));
+        if target.duplicate_address {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Another machine on the network uses this address",
+            );
+        }
+        if ui
+            .button("New address")
+            .on_hover_text(
+                "Gives the adapter a new random address. The Mac uses it once it restarts; \
+                 save the workspace to keep it.",
+            )
+            .clicked()
+        {
+            self.emu.new_eth_address(bus, slot);
+        }
+        ui.horizontal(|ui| {
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.eth_address_input)
+                    .hint_text("08:00:07:12:34:56")
+                    .desired_width(130.0),
+            );
+            let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let parsed = snow_core::devices::parse_ethernet_address(&self.eth_address_input);
+            let set = ui
+                .add_enabled(parsed.is_ok(), egui::Button::new("Set address"))
+                .on_hover_text(
+                    "Gives the adapter this address, for example the one your DHCP server \
+                     keeps an IP address for. The Mac uses it once it restarts; save the \
+                     workspace to keep it.",
+                )
+                .clicked();
+            if let Ok(mac) = parsed
+                && (set || entered)
+            {
+                self.emu.set_eth_address(bus, slot, mac);
+                self.eth_address_input.clear();
+            }
+        });
+        if !self.eth_address_input.trim().is_empty()
+            && let Err(e) = snow_core::devices::parse_ethernet_address(&self.eth_address_input)
+        {
+            ui.weak(e.to_string());
+        }
+        ui.separator();
 
         ui.strong("Link type");
 
@@ -1894,23 +1969,52 @@ impl SnowGui {
                 );
             }
         }
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+        #[cfg(all(feature = "ethernet_tap", any(target_os = "linux", windows)))]
         {
-            let tap_devices: Vec<_> = pnet::datalink::interfaces()
-                .into_iter()
-                .filter(|i| i.name.starts_with("tap") || i.name.starts_with("snow"))
-                .collect();
-
+            let tap_devices = snow_core::net::tap_devices();
             if tap_devices.is_empty() {
+                #[cfg(target_os = "linux")]
                 ui.weak("TAP devices: No TAP devices found");
+                #[cfg(windows)]
+                ui.weak("TAP devices: no TAP-Windows adapters found");
             } else {
-                for interface in tap_devices {
+                for name in tap_devices {
                     ui.radio_value(
                         &mut new_link_type,
-                        EthernetLinkType::TapBridge(interface.name.clone()),
-                        format!("TAP device: {}", interface.name),
+                        EthernetLinkType::TapBridge(name.clone()),
+                        format!("TAP device: {}", name),
                     );
                 }
+            }
+        }
+        #[cfg(all(feature = "ethernet_vmnet", target_os = "macos"))]
+        {
+            use snow_core::devices::VmnetMode;
+
+            ui.radio_value(
+                &mut new_link_type,
+                EthernetLinkType::Vmnet(VmnetMode::Shared),
+                "vmnet: shared (macOS NAT)",
+            );
+            ui.radio_value(
+                &mut new_link_type,
+                EthernetLinkType::Vmnet(VmnetMode::HostOnly),
+                "vmnet: host only",
+            );
+            for name in self.vmnet_bridge_interfaces() {
+                ui.radio_value(
+                    &mut new_link_type,
+                    EthernetLinkType::Vmnet(VmnetMode::Bridged(name.clone())),
+                    format!("vmnet: bridged to {}", name),
+                );
+            }
+            ui.weak("vmnet needs Snow to run as root (sudo)");
+            for path in snow_core::net::socket_vmnet_paths() {
+                ui.radio_value(
+                    &mut new_link_type,
+                    EthernetLinkType::SocketVmnet(path.clone()),
+                    format!("socket_vmnet: {}", path),
+                );
             }
         }
 
