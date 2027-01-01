@@ -1,3 +1,4 @@
+use crate::capture_shortcut::{CAPTURE_SHORTCUT, CaptureShortcut, KeyUse};
 use crate::dialogs::about::AboutDialog;
 use crate::dialogs::confirm::ConfirmDialog;
 use crate::dialogs::diskimage::{DiskImageDialog, DiskImageDialogResult, lisa_disk_limit_checkbox};
@@ -249,6 +250,7 @@ pub struct SnowGui {
     mouse_grabbed: bool,
     mouse_grab_applied: bool,
     mouse_grab_hint_shown: bool,
+    capture_shortcut: CaptureShortcut,
     mouse_button_down: bool,
     /// The toolbar's Power key button holds the key down
     power_key_down: bool,
@@ -486,6 +488,7 @@ impl SnowGui {
             mouse_grabbed: false,
             mouse_grab_applied: false,
             mouse_grab_hint_shown: false,
+            capture_shortcut: Default::default(),
             mouse_button_down: false,
             power_key_down: false,
 
@@ -845,7 +848,9 @@ impl SnowGui {
                 egui_toast::Toast::default()
                     // Don't show the 'dont show again' button because the user can't click it anyway.
                     .kind(ToastKind::Info)
-                    .text("RIGHT-CLICK to release the mouse")
+                    .text(format!(
+                        "RIGHT-CLICK or {CAPTURE_SHORTCUT} to release the mouse"
+                    ))
                     .options(
                         egui_toast::ToastOptions::default()
                             .duration(Self::TOAST_DURATION)
@@ -1402,10 +1407,11 @@ impl SnowGui {
                             &mut self.settings.mouse_capture,
                             "Capture mouse (relative mode)",
                         )
-                        .on_hover_text(
+                        .on_hover_text(format!(
                             "In relative mouse mode, confine the mouse cursor to the window. \
-                            Click the screen to capture the mouse, right-click to release it.",
-                        )
+                            Click the screen to capture the mouse, right-click to release it. \
+                            {CAPTURE_SHORTCUT} does both."
+                        ))
                         .clicked()
                     {
                         self.settings.save();
@@ -3727,6 +3733,23 @@ impl SnowGui {
                 continue;
             }
 
+            // The modifiers of the capture shortcut can change while the UI has the keyboard
+            match &wevent {
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            physical_key: PhysicalKey::Code(kc),
+                            state,
+                            ..
+                        },
+                    ..
+                } => self
+                    .capture_shortcut
+                    .track_modifiers(*kc, state.is_pressed()),
+                WindowEvent::Focused(false) => self.capture_shortcut.release_all(),
+                _ => (),
+            }
+
             if !self.ui_active {
                 continue;
             }
@@ -3754,6 +3777,23 @@ impl SnowGui {
 
                     if ctx.wants_keyboard_input() {
                         continue;
+                    }
+
+                    let available = self.can_grab_mouse();
+                    match self
+                        .capture_shortcut
+                        .filter_key(kc, state.is_pressed(), available)
+                    {
+                        KeyUse::Machine => (),
+                        KeyUse::ToggleCapture => {
+                            if self.mouse_grabbed {
+                                self.release_mouse_grab();
+                            } else {
+                                self.grab_mouse(ctx);
+                            }
+                            continue;
+                        }
+                        KeyUse::Ignore => continue,
                     }
 
                     if let Some(joy) = &mut self.iie_joystick

@@ -16,6 +16,7 @@ mod audio_cpal;
 #[cfg(feature = "audio_sdl2")]
 mod audio_sdl2;
 mod capped_log;
+mod capture_shortcut;
 mod consts;
 mod dialogs;
 mod emulator;
