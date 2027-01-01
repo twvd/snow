@@ -454,6 +454,31 @@ impl ScsiController {
             && (self.phase_match() || !self.reg_tcr.assert_io())
     }
 
+    /// The Current SCSI Bus Status register. It shows the signals of the bus,
+    /// and so also those the chip itself asserts through the Initiator Command
+    /// Register (manual 6.2, 6.5).
+    fn get_csr(&self) -> NcrRegCsr {
+        self.reg_csr
+            .with_rst(self.reg_csr.rst() || self.reg_icr.assert_rst())
+            .with_bsy(self.reg_csr.bsy() || self.reg_icr.assert_bsy())
+            .with_sel(self.reg_csr.sel() || self.reg_icr.assert_sel())
+    }
+
+    /// The Bus and Status register. The chip asserts ACK and ATN only as an
+    /// initiator (manual 6.2, 6.7).
+    fn get_bsr(&self) -> NcrRegBsr {
+        let initiator = !self.reg_mr.target_mode();
+        self.reg_bsr
+            .with_ack(initiator && self.reg_icr.assert_ack())
+            .with_atn(initiator && self.reg_icr.assert_atn())
+            .with_dma_req(self.get_drq())
+            .with_dma_end(
+                self.reg_mr.dma_mode()
+                    && !matches!(self.busphase, ScsiBusPhase::DataIn | ScsiBusPhase::DataOut),
+            )
+            .with_phase_match(self.phase_match())
+    }
+
     pub fn read_dma(&mut self) -> u8 {
         // Note that System 7.1 during bulk transfers will read blocks of 512
         // bytes at a time from the DMA region and then use PIO momentarily
@@ -591,7 +616,7 @@ impl BusMember<Address> for ScsiController {
             NcrReadReg::ICR => Some(self.reg_icr.0),
             NcrReadReg::TCR => Some(self.reg_tcr.0),
             NcrReadReg::CSR => {
-                let val = self.reg_csr.0;
+                let val = self.get_csr().0;
 
                 // MacII has a race condition where it will get stuck if
                 // REQ is immediately set on a Data -> Status transition.
@@ -601,19 +626,7 @@ impl BusMember<Address> for ScsiController {
 
                 Some(val)
             }
-            NcrReadReg::BSR => Some(
-                self.reg_bsr
-                    .with_dma_req(self.get_drq())
-                    .with_dma_end(
-                        self.reg_mr.dma_mode()
-                            && !matches!(
-                                self.busphase,
-                                ScsiBusPhase::DataIn | ScsiBusPhase::DataOut,
-                            ),
-                    )
-                    .with_phase_match(self.phase_match())
-                    .0,
-            ),
+            NcrReadReg::BSR => Some(self.get_bsr().0),
             NcrReadReg::RESET => {
                 if self.scsi_trace_irq && self.reg_bsr.irq() {
                     debug!("SCSI IRQ cleared (RESET register read)");
@@ -741,10 +754,10 @@ impl Debuggable for ScsiController {
                 vec![
                     dbgprop_byte!("MR", self.reg_mr.0),
                     dbgprop_byte!("ICR", self.reg_icr.0),
-                    dbgprop_byte!("CSR", self.reg_csr.0),
+                    dbgprop_byte!("CSR", self.get_csr().0),
                     dbgprop_byte!("CDR", self.reg_cdr),
                     dbgprop_byte!("ODR", self.reg_odr),
-                    dbgprop_byte!("BSR", self.reg_bsr.0),
+                    dbgprop_byte!("BSR", self.get_bsr().0),
                     dbgprop_byte!("TCR", self.reg_tcr.0),
                     dbgprop_byte!("Status", self.bus.status),
                     dbgprop_bool!("DMA armed", self.dma_armed),
@@ -772,12 +785,21 @@ mod tests {
     const REG_ICR: Address = 0x10;
     const REG_MR: Address = 0x20;
     const REG_CSR: Address = 0x40;
+    const REG_BSR: Address = 0x50;
 
     const ICR_ACK: u8 = 1 << 4;
+    const ICR_ATN: u8 = 1 << 1;
     const ICR_SEL: u8 = 1 << 2;
+    const ICR_BSY: u8 = 1 << 3;
     const ICR_RST: u8 = 1 << 7;
     const MR_ARBITRATE: u8 = 1 << 0;
+    const MR_TARGET: u8 = 1 << 6;
+    const CSR_SEL: u8 = 1 << 1;
     const CSR_REQ: u8 = 1 << 5;
+    const CSR_BSY: u8 = 1 << 6;
+    const CSR_RST: u8 = 1 << 7;
+    const BSR_ACK: u8 = 1 << 0;
+    const BSR_ATN: u8 = 1 << 1;
 
     /// A 5380 with a target at ID 0 whose reads wait for the test
     fn ncr_with_slow_target() -> (ScsiController, Arc<Mutex<SlowState>>) {
@@ -819,6 +841,52 @@ mod tests {
         // The target holds the bus without requesting anything
         assert_eq!(ncr.busphase, ScsiBusPhase::Command);
         assert!(!req(ncr));
+    }
+
+    #[test]
+    fn status_registers_show_the_signals_of_the_chip() {
+        let mut ncr = ScsiController::new();
+        for (icr, csr, bsr) in [
+            (ICR_RST, CSR_RST, 0),
+            (ICR_ACK, 0, BSR_ACK),
+            (ICR_BSY, CSR_BSY, 0),
+            (ICR_SEL, CSR_SEL, 0),
+            (ICR_ATN, 0, BSR_ATN),
+            (0, 0, 0),
+        ] {
+            ncr.write(REG_ICR, icr).unwrap();
+            assert_eq!(ncr.read(REG_ICR).unwrap(), icr);
+            assert_eq!(ncr.read(REG_CSR).unwrap(), csr, "ICR {icr:02X}");
+            assert_eq!(
+                ncr.read(REG_BSR).unwrap() & (BSR_ACK | BSR_ATN),
+                bsr,
+                "ICR {icr:02X}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_does_not_assert_ack_and_atn() {
+        let mut ncr = ScsiController::new();
+        ncr.write(REG_MR, MR_TARGET).unwrap();
+        ncr.write(REG_ICR, ICR_ACK | ICR_ATN).unwrap();
+        assert_eq!(ncr.read(REG_BSR).unwrap() & (BSR_ACK | BSR_ATN), 0);
+    }
+
+    #[test]
+    fn bsy_stays_when_the_initiator_hands_it_to_the_target() {
+        let (mut ncr, _) = ncr_with_slow_target();
+        ncr.write(REG_ODR, 0x80).unwrap();
+        ncr.write(REG_MR, MR_ARBITRATE).unwrap();
+        ncr.write(REG_ICR, ICR_SEL | ICR_BSY).unwrap();
+        assert_eq!(ncr.read(REG_CSR).unwrap(), CSR_SEL | CSR_BSY);
+
+        // The target answers, then the initiator releases its signals
+        ncr.write(REG_MR, 0).unwrap();
+        ncr.write(REG_ODR, 0x01).unwrap();
+        assert_eq!(ncr.busphase, ScsiBusPhase::Command);
+        ncr.write(REG_ICR, 0).unwrap();
+        assert_eq!(ncr.read(REG_CSR).unwrap() & (CSR_SEL | CSR_BSY), CSR_BSY);
     }
 
     #[test]
