@@ -1,13 +1,13 @@
 //! The dialog for the NAT gateway: its network, its DNS server, whether it stands for the host,
-//! and the options of HTTPS stripping
+//! whether it is the NetInfo parent of a NeXT, and the options of HTTPS stripping
 
 use eframe::egui;
 use snow_core::devices::NatConfig;
 
 /// The network of the NAT gateway: its address, the length of the network's prefix, the DNS
-/// server, whether the gateway's address reaches the host's 127.0.0.1, and the options of HTTPS
-/// stripping, for the workspace and, with "Save as default", for the workspaces that have none
-/// of their own
+/// server, whether the gateway's address reaches the host's 127.0.0.1, whether the gateway is the
+/// NetInfo parent of a NeXT, and the options of HTTPS stripping, for the workspace and, with "Save
+/// as default", for the workspaces that have none of their own
 #[derive(Default)]
 pub struct NatDialog {
     open: bool,
@@ -18,6 +18,7 @@ pub struct NatDialog {
     /// The host's, when the dialog opened
     host_dns: Option<std::net::IpAddr>,
     host_at_gateway: bool,
+    netinfo: bool,
     strip_plain_fallback: bool,
     strip_skip_local: bool,
     save_default: bool,
@@ -38,6 +39,7 @@ impl NatDialog {
         self.dns = config.dns.map(|dns| dns.to_string()).unwrap_or_default();
         self.host_dns = snow_core::net::host_dns_server();
         self.host_at_gateway = config.host_at_gateway;
+        self.netinfo = config.netinfo;
         self.strip_plain_fallback = config.strip_plain_fallback;
         self.strip_skip_local = config.strip_skip_local;
         self.save_default = false;
@@ -70,6 +72,7 @@ impl NatDialog {
             prefix_len: self.prefix_len,
             dns,
             host_at_gateway: self.host_at_gateway,
+            netinfo: self.netinfo,
             strip_plain_fallback: self.strip_plain_fallback,
             strip_skip_local: self.strip_skip_local,
         };
@@ -78,13 +81,15 @@ impl NatDialog {
     }
 
     /// Puts back the defaults: 10.0.0.1/8, the host's DNS server, the host's 127.0.0.1 out of
-    /// reach, and HTTPS stripping that leaves local machines and servers without HTTPS alone
+    /// reach, the NetInfo parent, and HTTPS stripping that leaves local machines and servers
+    /// without HTTPS alone
     fn reset(&mut self) {
         let config = NatConfig::default();
         self.gateway = std::net::Ipv4Addr::from(config.gateway).to_string();
         self.prefix_len = config.prefix_len;
         self.dns.clear();
         self.host_at_gateway = config.host_at_gateway;
+        self.netinfo = config.netinfo;
         self.strip_plain_fallback = config.strip_plain_fallback;
         self.strip_skip_local = config.strip_skip_local;
     }
@@ -122,6 +127,7 @@ impl NatDialog {
                             prefix_len: self.prefix_len,
                             dns: None,
                             host_at_gateway: false,
+                            netinfo: true,
                             strip_plain_fallback: true,
                             strip_skip_local: true,
                         }
@@ -192,6 +198,15 @@ impl NatDialog {
                  host: the emulated system reaches the host's services that only listen there. \
                  Leave it off unless you trust the software in the emulated system.",
             );
+
+            ui.add_space(8.0);
+            ui.strong("NeXT");
+            ui.checkbox(&mut self.netinfo, "Answer as the NetInfo parent of a NeXT")
+                .on_hover_text(
+                    "A NeXT on a network looks for its parent NetInfo server at startup, and waits \
+                     until one answers. The gateway answers with an empty domain. Turn it off if \
+                     another machine on the emulated network is the NetInfo server.",
+                );
 
             #[cfg(feature = "ethernet_nat_https_stripping")]
             {

@@ -833,6 +833,7 @@ mod tests {
             prefix_len: 24,
             dns: Some("192.168.1.53".parse().unwrap()),
             host_at_gateway: true,
+            netinfo: false,
             strip_plain_fallback: false,
             strip_skip_local: false,
         };
@@ -841,12 +842,12 @@ mod tests {
         let workspace: Workspace = serde_json::from_str(&saved).unwrap();
         assert_eq!(workspace.nat_network, Some(network));
 
-        // A network saved before the host and HTTPS stripping options keeps the host's
-        // localhost out of reach, and has the stripping options on
+        // A network saved before the host, NetInfo and HTTPS stripping options keeps the host's
+        // localhost out of reach, and has the others on
         let old = r#"{"nat_network":{"gateway":[192,168,200,1],"prefix_len":24}}"#;
         let workspace: Workspace = serde_json::from_str(old).unwrap();
         let network = workspace.nat_network.unwrap();
-        assert!(!network.host_at_gateway);
+        assert!(!network.host_at_gateway && network.netinfo);
         assert!(network.strip_plain_fallback && network.strip_skip_local);
     }
 

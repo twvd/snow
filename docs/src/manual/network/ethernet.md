@@ -121,11 +121,17 @@ refused. Services of the host can be reached at its address on its own network.
 
 To reach the host's services that only listen on its loopback address, as many local servers do, tick 'Connections to
 the gateway reach the host's localhost' in the 'Host' group of the NAT gateway's settings. TCP and UDP sent to the
-gateway's address, 10.0.0.1, then go to 127.0.0.1 on the host, except the gateway's own DNS, DHCP and BOOTP. For
+gateway's address, 10.0.0.1, then go to 127.0.0.1 on the host, except the gateway's own DNS, DHCP and BOOTP, and its
+services for a NeXT (below). For
 example, a web server on the host at `http://localhost:8080/` is at `http://10.0.0.1:8080/` for the emulated system,
 with no HTTPS stripping. The host sees these connections on its loopback interface, like those of its own programs. The
 option is off by default: it opens these services to any software that runs in the emulated system. The workspace keeps
 it with the network.
+
+A NeXT on a network looks for a parent NetInfo server at startup, and waits until one answers. With
+'Answer as the NetInfo parent of a NeXT', in the 'NeXT' group of the settings, the gateway answers, with a domain that
+has nothing in it but the gateway itself. The option is on by default. Turn it off if another machine on the emulated
+network is the NetInfo server. The gateway also gives a NeXT its host name.
 
 Snow includes a RARP server that provides the emulated system with a valid IP address, mask, and gateway. To use auto configuration, choose ` Server` to the `Obtain Address` section.
 

@@ -12,11 +12,11 @@
 //! The remote connectivity is implemented fully through userland (OS) sockets.
 //!
 //! Currently only supports TCP and UDP. The gateway also answers BOOTP and DHCP requests
-//! (dhcp.rs) and the BOOTPARAM "whoami" call (bootparam.rs), and passes DNS queries sent to
-//! it on to the host's DNS server. Broadcasts and multicast stay on the emulated network, and
-//! the host's own addresses (127.0.0.0/8, 0.0.0.0/8) can't be reached through it. As an
-//! option, the other TCP and UDP traffic to the gateway's address goes to the host's
-//! 127.0.0.1.
+//! (dhcp.rs) and the BOOTPARAM "whoami" call (bootparam.rs), is the NetInfo parent of a NeXT
+//! (netinfo.rs), and passes DNS queries sent to it on to the host's DNS server. Broadcasts and
+//! multicast stay on the emulated network, and the host's own addresses (127.0.0.0/8,
+//! 0.0.0.0/8) can't be reached through it. As an option, the other TCP and UDP traffic to the
+//! gateway's address goes to the host's 127.0.0.1.
 //!
 //! The MacOS TCP/IP stack seems to struggle with ARP requests during already
 //! active TCP sessions which can stall connections and leave smoltcp in a
@@ -30,6 +30,7 @@ mod https_stripping;
 
 #[cfg(feature = "mactcp_helpers")]
 mod mactcp_helpers;
+mod netinfo;
 mod portmap;
 mod rpc;
 
@@ -422,6 +423,8 @@ struct VirtualDevice {
     subnet_broadcast: Ipv4Address,
     /// Whether TCP and UDP to the gateway, but for its DNS, go to the host's 127.0.0.1
     host_at_gateway: bool,
+    /// Whether the gateway is the NetInfo parent of a NeXT
+    netinfo: bool,
     /// Learned local nodes (for gratuitous ARP): one address per adapter
     local_nodes: Vec<(EthernetAddress, Ipv4Address)>,
     /// The address that each Ethernet address on the emulated network uses, the last one its
@@ -445,6 +448,7 @@ impl VirtualDevice {
         gateway_ip: Ipv4Address,
         subnet_broadcast: Ipv4Address,
         host_at_gateway: bool,
+        netinfo: bool,
     ) -> Self {
         Self {
             rx,
@@ -455,6 +459,7 @@ impl VirtualDevice {
             gateway_ip,
             subnet_broadcast,
             host_at_gateway,
+            netinfo,
             local_nodes: Vec::new(),
             arp_addresses: Vec::new(),
             next_gratuitous_arp: Instant::now(),
@@ -632,6 +637,12 @@ impl VirtualDevice {
         eth.dst_addr().is_broadcast() || ip.dst_addr() == self.gateway_ip
     }
 
+    /// Whether the gateway answers RPC calls to this UDP port itself
+    fn is_rpc_port(&self, port: u16) -> bool {
+        port == portmap::PORT
+            || (self.netinfo && matches!(port, netinfo::BINDER_PORT | netinfo::DOMAIN_PORT))
+    }
+
     /// Check if a packet needs NAT (routed UDP or TCP SYN packet where destination IP != gateway IP)
     fn needs_nat(&self, packet: &[u8]) -> bool {
         use smoltcp::wire::{EthernetFrame, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
@@ -661,12 +672,21 @@ impl VirtualDevice {
 
         // Check if destination is NOT the gateway (i.e., it's being routed). DNS queries to
         // the gateway go to the host's DNS server, as routed UDP. With `host_at_gateway`, the
-        // rest of its TCP and UDP is routed too, to the host's 127.0.0.1.
+        // rest of its TCP and UDP is routed too, to the host's 127.0.0.1. Connections to its
+        // NetInfo server need a socket.
         let dst_ip = ipv4_packet.dst_addr();
         if dst_ip == self.gateway_ip && !self.host_at_gateway {
-            return ipv4_packet.next_header() == IpProtocol::Udp
-                && UdpPacket::new_checked(ipv4_packet.payload())
-                    .is_ok_and(|udp| udp.dst_port() == DNS_PORT);
+            return match ipv4_packet.next_header() {
+                IpProtocol::Udp => UdpPacket::new_checked(ipv4_packet.payload())
+                    .is_ok_and(|udp| udp.dst_port() == DNS_PORT),
+                IpProtocol::Tcp => {
+                    self.netinfo
+                        && TcpPacket::new_checked(ipv4_packet.payload()).is_ok_and(|tcp| {
+                            tcp.dst_port() == netinfo::DOMAIN_PORT && tcp.syn() && !tcp.ack()
+                        })
+                }
+                _ => false,
+            };
         }
 
         match ipv4_packet.next_header() {
@@ -782,10 +802,11 @@ impl Device for VirtualDevice {
             return None;
         }
 
-        // BOOTP and DHCP requests are for the gateway's own server, and so are calls to the
-        // portmapper on the emulated network
+        // BOOTP and DHCP requests are for the gateway's own server, and so are RPC calls on the
+        // emulated network
         if dhcp::is_request(&packet)
-            || (rpc::udp_port(&packet) == Some(portmap::PORT) && self.is_local(&packet))
+            || (rpc::udp_port(&packet).is_some_and(|port| self.is_rpc_port(port))
+                && self.is_local(&packet))
         {
             self.intercepted_packets.push(packet);
             return None;
@@ -994,10 +1015,19 @@ struct TcpHttpsStrippingEntry {
     local_fin_forwarded: bool,
 }
 
+/// A connection to the gateway's own NetInfo server
+struct NetinfoEntry {
+    /// Bytes from the emulator that don't make a whole call yet
+    received: Vec<u8>,
+    /// Time at which this entry expires
+    expires_at: Instant,
+}
+
 /// NAT connection tracking entry
 enum NatEntry {
     Udp(UdpEntry),
     Tcp(TcpEntry),
+    Netinfo(NetinfoEntry),
     #[cfg(feature = "https_stripping")]
     TcpHttpsStripping(TcpHttpsStrippingEntry),
 }
@@ -1007,6 +1037,7 @@ impl NatEntry {
         match self {
             Self::Udp(entry) => entry.expires_at,
             Self::Tcp(entry) => entry.expires_at,
+            Self::Netinfo(entry) => entry.expires_at,
             #[cfg(feature = "https_stripping")]
             Self::TcpHttpsStripping(entry) => entry.expires_at,
         }
@@ -1183,14 +1214,17 @@ impl NatNetwork {
     /// Starts a gateway at `gateway_ip`, on a network of `gateway_subnet` bits, with the
     /// Ethernet address `gateway_mac`. DNS queries to it go to `dns`, or with None to the host's
     /// DNS server. With `host_at_gateway`, its other TCP and UDP goes to the host's 127.0.0.1.
-    /// HTTPS stripping, for the adapters that have it, works with `stripping`. The queue of the
-    /// frames from the adapters holds `queue_size` frames.
+    /// With `netinfo`, it is the NetInfo parent of a NeXT. HTTPS stripping, for the adapters that
+    /// have it, works with `stripping`. The queue of the frames from the adapters holds
+    /// `queue_size` frames.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         gateway_mac: [u8; 6],
         gateway_ip: [u8; 4],
         gateway_subnet: u8,
         dns: Option<std::net::IpAddr>,
         host_at_gateway: bool,
+        netinfo: bool,
         #[cfg(feature = "https_stripping")] stripping: StrippingOptions,
         queue_size: usize,
     ) -> Self {
@@ -1204,6 +1238,7 @@ impl NatNetwork {
             gateway_subnet,
             dns,
             host_at_gateway,
+            netinfo,
             #[cfg(feature = "https_stripping")]
             stripping,
         );
@@ -1256,6 +1291,7 @@ impl NatEngine {
     /// * `dns` - The DNS server that DNS queries to the gateway go to; None: the host's
     /// * `host_at_gateway` - Whether the other TCP and UDP to the gateway goes to the host's
     ///   127.0.0.1
+    /// * `netinfo` - Whether the gateway is the NetInfo parent of a NeXT
     /// * `stripping` - What HTTPS stripping does where HTTPS can't serve
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1266,6 +1302,7 @@ impl NatEngine {
         gateway_subnet: u8,
         dns: Option<std::net::IpAddr>,
         host_at_gateway: bool,
+        netinfo: bool,
         #[cfg(feature = "https_stripping")] stripping: StrippingOptions,
     ) -> Self {
         let stats = Arc::new(NatEngineStats::default());
@@ -1285,6 +1322,7 @@ impl NatEngine {
             gateway_ipv4,
             subnet_broadcast,
             host_at_gateway,
+            netinfo,
         );
 
         let config = Config::new(gateway_mac_addr.into());
@@ -1386,6 +1424,7 @@ impl NatEngine {
             busy |= self.forward_tls_to_smoltcp()?;
             busy |= self.forward_smoltcp_to_tls()?;
         }
+        busy |= self.serve_netinfo();
 
         // Update active connections statistics
         self.stats.nat_active_tcp.store(
@@ -1420,8 +1459,9 @@ impl NatEngine {
         if !busy {
             // Nothing moved in this pass: wait for the emulator instead of spinning.
             // With NAT entries present the OS sockets still need to be polled, so keep
-            // the wait short.
-            let timeout = if self.nat_table.is_empty() {
+            // the wait short. NetInfo connections have none, and a NeXT keeps one open.
+            let has_os_socket = |e: &NatEntry| !matches!(e, NatEntry::Netinfo(_));
+            let timeout = if !self.nat_table.values().any(has_os_socket) {
                 IDLE_POLL_INTERVAL
             } else {
                 ACTIVE_POLL_INTERVAL
@@ -1482,8 +1522,10 @@ impl NatEngine {
                         self.handle_dhcp(&packet);
                         continue;
                     }
-                    if udp_packet.dst_port() == portmap::PORT && self.device.is_local(&packet) {
-                        self.handle_portmap(&packet);
+                    if self.device.is_rpc_port(udp_packet.dst_port())
+                        && self.device.is_local(&packet)
+                    {
+                        self.handle_rpc(&packet, udp_packet.dst_port());
                         continue;
                     }
                     if let Err(e) = self.handle_outbound_udp(&ipv4_packet, &udp_packet) {
@@ -1498,6 +1540,20 @@ impl NatEngine {
                             continue;
                         }
                     };
+
+                    if self.device.netinfo
+                        && ipv4_packet.dst_addr() == self.device.gateway_ip
+                        && tcp_packet.dst_port() == netinfo::DOMAIN_PORT
+                    {
+                        let from = IpEndpoint::new(
+                            IpAddress::Ipv4(ipv4_packet.src_addr()),
+                            tcp_packet.src_port(),
+                        );
+                        if let Err(e) = self.accept_netinfo(&packet, from) {
+                            log::error!("Failed to accept a NetInfo connection: {}", e);
+                        }
+                        continue;
+                    }
 
                     if let Err(e) =
                         self.handle_outbound_tcp(&packet[..], &eth_frame, &ipv4_packet, &tcp_packet)
@@ -1559,16 +1615,103 @@ impl NatEngine {
         Ok(())
     }
 
-    /// Answer a call to the portmapper on the emulated network
-    fn handle_portmap(&self, packet: &[u8]) {
+    /// Answer an RPC call over UDP on the emulated network, to one of the gateway's ports
+    fn handle_rpc(&self, packet: &[u8], port: u16) {
         let name = dhcp::host_name(EthernetAddress::from_bytes(&packet[6..12]));
         let (gateway_mac, gateway_ip) = (self.lease.gateway_mac, self.lease.gateway_ip);
         let answer = rpc::udp_payload(packet)
-            .and_then(|call| portmap::answer(call, &name, gateway_ip))
+            .and_then(|call| match port {
+                portmap::PORT => portmap::answer(call, &name, gateway_ip, self.device.netinfo),
+                _ => netinfo::answer(call, port, gateway_ip),
+            })
             .and_then(|reply| rpc::udp_answer(packet, gateway_mac, gateway_ip, &reply));
         if let Some(answer) = answer {
             self.send_to_emulator(answer);
         }
+    }
+
+    /// Open a connection to the gateway's NetInfo server, which its SYN packet asks for
+    fn accept_netinfo(&mut self, syn: &[u8], from: IpEndpoint) -> Result<()> {
+        use smoltcp::socket::tcp;
+
+        let existing = self.nat_table.iter().find_map(|(handle, entry)| {
+            (matches!(entry, NatEntry::Netinfo(_))
+                && self.sockets.get::<tcp::Socket>(*handle).remote_endpoint() == Some(from))
+            .then_some(*handle)
+        });
+        if let Some(handle) = existing {
+            if self.sockets.get::<tcp::Socket>(handle).state() == tcp::State::SynReceived {
+                // The SYN again: the answer is on its way
+                return Ok(());
+            }
+            // The emulated system restarted, and uses the same port again
+            self.nat_table.remove(&handle);
+            self.sockets.remove(handle);
+        }
+
+        let buffer = || tcp::SocketBuffer::new(vec![0; netinfo::MAX_CALL]);
+        let mut socket = tcp::Socket::new(buffer(), buffer());
+        socket.listen(IpEndpoint::new(self.gateway_ip, netinfo::DOMAIN_PORT))?;
+        let entry = NatEntry::Netinfo(NetinfoEntry {
+            received: Vec::new(),
+            expires_at: Instant::now() + NAT_TIMEOUT_TCP_OPEN,
+        });
+        self.nat_table.insert(self.sockets.add(socket), entry);
+        log::debug!("NetInfo: connection from {}", from);
+        // The SYN goes back to smoltcp, so it can complete the handshake
+        self.device.smoltcp_queue.push(syn.to_vec());
+        Ok(())
+    }
+
+    /// Answer the calls on the connections to the gateway's NetInfo server
+    ///
+    /// Returns whether any data came in.
+    fn serve_netinfo(&mut self) -> bool {
+        use smoltcp::socket::tcp;
+
+        let mut busy = false;
+        for (handle, entry) in &mut self.nat_table {
+            let NatEntry::Netinfo(entry) = entry else {
+                continue;
+            };
+            let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
+            while socket.can_recv()
+                && socket
+                    .recv(|buf| {
+                        entry.received.extend_from_slice(buf);
+                        (buf.len(), ())
+                    })
+                    .is_ok()
+            {
+                busy = true;
+                entry.expires_at = Instant::now() + NAT_TIMEOUT_TCP_OPEN;
+            }
+            // A reply goes out whole: with no room for the longest, the calls wait
+            while socket.send_capacity() - socket.send_queue() >= netinfo::MAX_REPLY {
+                match netinfo::take_call(&mut entry.received) {
+                    Ok(Some(call)) => {
+                        let reply =
+                            netinfo::answer(&call, netinfo::DOMAIN_PORT, self.lease.gateway_ip);
+                        if let Some(reply) = reply {
+                            let _ = socket.send_slice(&netinfo::to_fragment(&reply));
+                        }
+                    }
+                    Ok(None) => {
+                        if Self::local_fin_received(socket) {
+                            socket.close();
+                        }
+                        break;
+                    }
+                    Err(()) => {
+                        log::warn!("NetInfo: call too long, closing the connection");
+                        entry.received.clear();
+                        socket.abort();
+                        break;
+                    }
+                }
+            }
+        }
+        busy
     }
 
     /// Answer a BOOTP or DHCP request, with the address of the adapter that asks
@@ -2568,7 +2711,7 @@ impl NatEngine {
         let now = Instant::now();
 
         let is_tcp = |entry: &NatEntry| {
-            matches!(entry, NatEntry::Tcp(_)) || {
+            matches!(entry, NatEntry::Tcp(_) | NatEntry::Netinfo(_)) || {
                 #[cfg(feature = "https_stripping")]
                 {
                     matches!(entry, NatEntry::TcpHttpsStripping(_))
@@ -2729,6 +2872,7 @@ mod tests {
             Ipv4Address::new(10, 0, 0, 1),
             Ipv4Address::new(10, 255, 255, 255),
             host_at_gateway,
+            true,
         );
         (device, to_nat, from_nat, attachment)
     }
@@ -2906,6 +3050,7 @@ mod tests {
                 8,
                 Some("192.0.2.53".parse().unwrap()),
                 host_at_gateway,
+                true,
                 #[cfg(feature = "https_stripping")]
                 StrippingOptions {
                     plain_fallback: true,
@@ -2957,6 +3102,7 @@ mod tests {
             8,
             Some("192.0.2.53".parse().unwrap()),
             false,
+            true,
             #[cfg(feature = "https_stripping")]
             StrippingOptions {
                 plain_fallback: true,
@@ -2977,6 +3123,134 @@ mod tests {
         let ip = Ipv4Packet::new_checked(&answers[0][14..]).unwrap();
         assert_eq!(ip.src_addr(), Ipv4Address::new(192, 168, 1, 1));
         assert_eq!(ip.dst_addr(), Ipv4Address::new(192, 168, 1, 2));
+    }
+
+    /// A connection to the NetInfo server's port needs a socket of the gateway, unless the
+    /// gateway isn't a NetInfo server
+    #[test]
+    fn the_netinfo_server_is_an_option() {
+        for netinfo in [true, false] {
+            let (mut device, to_nat, _from_nat, _guest) = device();
+            device.netinfo = netinfo;
+            to_nat
+                .send(tcp_syn_frame([10, 0, 0, 1], netinfo::DOMAIN_PORT))
+                .unwrap();
+            let to_smoltcp = device.receive(smoltcp::time::Instant::now()).is_some();
+            assert_eq!(to_smoltcp, !netinfo);
+            assert_eq!(device.is_rpc_port(netinfo::BINDER_PORT), netinfo);
+        }
+    }
+
+    /// The network of a guest that runs smoltcp itself
+    struct GuestDevice(Receiver<Packet>, Sender<Packet>);
+
+    struct GuestRxToken(Packet);
+
+    struct GuestTxToken(Sender<Packet>);
+
+    impl Device for GuestDevice {
+        type RxToken<'a> = GuestRxToken;
+        type TxToken<'a> = GuestTxToken;
+
+        fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(GuestRxToken, GuestTxToken)> {
+            let packet = self.0.try_recv().ok()?;
+            Some((GuestRxToken(packet), GuestTxToken(self.1.clone())))
+        }
+
+        fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<GuestTxToken> {
+            Some(GuestTxToken(self.1.clone()))
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut capabilities = DeviceCapabilities::default();
+            capabilities.medium = Medium::Ethernet;
+            capabilities.max_transmission_unit = MTU;
+            capabilities
+        }
+    }
+
+    impl RxToken for GuestRxToken {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+
+    impl TxToken for GuestTxToken {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut packet = vec![0; len];
+            let result = f(&mut packet);
+            self.0.send(packet).unwrap();
+            result
+        }
+    }
+
+    /// A NeXT calls the NetInfo server over TCP; then it restarts without closing the
+    /// connection, and calls again from the same port
+    #[test]
+    fn the_netinfo_server_answers_again_after_a_restart() {
+        use smoltcp::socket::tcp;
+
+        let (to_nat, from_guest) = crossbeam_channel::unbounded();
+        let guests = GuestTx::default();
+        let (from_nat, _attachment) = attach(&guests, GUEST_MAC);
+        let mut engine = NatEngine::new(
+            from_guest,
+            guests,
+            GATEWAY_MAC,
+            [10, 0, 0, 1],
+            8,
+            Some("192.0.2.53".parse().unwrap()),
+            false,
+            true,
+            #[cfg(feature = "https_stripping")]
+            StrippingOptions {
+                plain_fallback: true,
+                skip_local: true,
+            },
+        );
+        let mut device = GuestDevice(from_nat, to_nat);
+        let call = netinfo::to_fragment(&netinfo::tests::domain_call(3, 1, &[], &[]));
+
+        for boot in 1..=2 {
+            let mut config = Config::new(EthernetAddress(GUEST_MAC).into());
+            config.random_seed = boot;
+            let now = smoltcp::time::Instant::now;
+            let mut iface = Interface::new(config, &mut device, now());
+            iface.update_ip_addrs(|a| {
+                a.push(IpCidr::new(Ipv4Address::from(GUEST_IP).into(), 8))
+                    .unwrap();
+            });
+            let buffer = || tcp::SocketBuffer::new(vec![0; 4096]);
+            let mut socket = tcp::Socket::new(buffer(), buffer());
+            let server = (Ipv4Address::new(10, 0, 0, 1), netinfo::DOMAIN_PORT);
+            socket.connect(iface.context(), server, 1023).unwrap();
+            let mut sockets = SocketSet::new(vec![]);
+            let handle = sockets.add(socket);
+
+            let mut sent = false;
+            let mut reply = vec![];
+            let end = Instant::now() + Duration::from_secs(5);
+            while reply.is_empty() && Instant::now() < end {
+                iface.poll(now(), &mut device, &mut sockets);
+                engine.process().unwrap();
+                let socket = sockets.get_mut::<tcp::Socket>(handle);
+                if !sent && socket.can_send() {
+                    assert_eq!(socket.send_slice(&call), Ok(call.len()));
+                    sent = true;
+                }
+                if socket.can_recv() {
+                    reply = socket.recv(|buf| (buf.len(), buf.to_vec())).unwrap();
+                }
+            }
+            // SELF of directory 1: NI_OK, then its ID
+            let message = netinfo::take_call(&mut reply).unwrap().expect("no reply");
+            assert_eq!(
+                rpc::tests::results(&message),
+                Ok(&[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1][..]),
+                "boot {boot}"
+            );
+            assert_eq!(engine.nat_table.len(), 1);
+        }
     }
 
     const OTHER_MAC: [u8; 6] = [0x08, 0x00, 0x07, 0xAB, 0xCD, 0xEF];

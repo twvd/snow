@@ -392,8 +392,8 @@ pub struct EthernetConfig {
     pub link: EthernetLinkType,
 }
 
-/// The network of the machine's NAT gateway, its DNS server, whether it stands for the host, and
-/// how its HTTPS stripping works
+/// The network of the machine's NAT gateway, its DNS server, whether it stands for the host,
+/// whether it is the NetInfo parent of a NeXT, and how its HTTPS stripping works
 ///
 /// The adapters on a NAT link get the addresses after the gateway's. The gateway passes the DNS
 /// queries sent to it on to the DNS server.
@@ -413,6 +413,10 @@ pub struct NatConfig {
     /// opens the host's services that listen there alone to the emulated system
     #[serde(default)]
     pub host_at_gateway: bool,
+    /// Whether the gateway answers a NeXT that looks for its NetInfo parent at boot, and waits
+    /// for it
+    #[serde(default = "bool_true")]
+    pub netinfo: bool,
     /// With HTTPS stripping: whether a request goes on as plain HTTP when the server's HTTPS
     /// fails, as at a server without HTTPS
     #[serde(default = "bool_true")]
@@ -430,13 +434,15 @@ fn bool_true() -> bool {
 
 impl Default for NatConfig {
     /// The gateway at 10.0.0.1, on 10.0.0.0/8, the host's DNS server, the host's 127.0.0.1 out
-    /// of reach, and HTTPS stripping that leaves local machines and servers without HTTPS alone
+    /// of reach, the NetInfo parent, and HTTPS stripping that leaves local machines and servers
+    /// without HTTPS alone
     fn default() -> Self {
         Self {
             gateway: [10, 0, 0, 1],
             prefix_len: 8,
             dns: None,
             host_at_gateway: false,
+            netinfo: true,
             strip_plain_fallback: true,
             strip_skip_local: true,
         }
