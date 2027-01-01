@@ -92,6 +92,10 @@ To achieve this, Snow patches a couple of global variables in the memory of the
 Mac. This makes this mode unsuited for certain games and non-original operating
 systems and ROMs.
 
+A NeXT has no such variables. Its absolute mode emulates a graphics tablet, which
+needs a driver in the emulated system: see
+[Absolute mouse: the tablet](next.md#absolute-mouse-the-tablet).
+
 ### Relative positioning / hardware mouse emulation
 
 This mode emulates the Macintosh mouse on the lowest level, but since hardware
