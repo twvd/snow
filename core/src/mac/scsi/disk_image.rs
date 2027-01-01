@@ -136,6 +136,13 @@ impl DiskImage for FileDiskImage {
             use std::fs::File;
             use std::io::Write;
 
+            // Creating the file would empty the image, which is still mapped
+            if let (Ok(new), Ok(old)) = (path.canonicalize(), self.path.canonicalize())
+                && new == old
+            {
+                bail!("The disk already uses {}", path.display());
+            }
+
             // Create a fresh disk file
             {
                 let mut f = File::create(path)?;
@@ -150,5 +157,27 @@ impl DiskImage for FileDiskImage {
             let _ = path;
             bail!("Requires 'mmap' feature");
         }
+    }
+}
+
+#[cfg(all(test, feature = "mmap"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branching_off_to_its_own_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("snow-branch-self-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.img");
+        let data = vec![0x11; 1024 * 1024];
+        std::fs::write(&path, &data).unwrap();
+
+        let mut image = FileDiskImage::open(&path, true).unwrap();
+        let refused = image.branch_media(&dir.join(".").join("a.img")).is_err();
+        drop(image);
+        assert!(std::fs::read(&path).unwrap() == data);
+        assert!(refused);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
