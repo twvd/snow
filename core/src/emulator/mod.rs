@@ -1565,6 +1565,17 @@ impl Tickable for Emulator {
 
                         self.mouse_update_abs(display, x, y);
                     }
+                    EmulatorCommand::MouseRightButton(down) => {
+                        if let Some(r) = self.record_input.as_mut() {
+                            r.push((cycles, cmd));
+                        }
+
+                        if let EmulatorConfig::NeXTstation(cpu) = &mut self.config
+                            && let MachineBus040::NeXTstation(bus) = &mut cpu.bus
+                        {
+                            bus.mouse_right_button(down);
+                        }
+                    }
                     EmulatorCommand::SetMouseMode(mode) => {
                         log::info!("Mouse mode: {:?}", mode);
                         self.config.set_mouse_mode(mode);

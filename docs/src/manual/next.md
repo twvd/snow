@@ -34,6 +34,21 @@ See [Ethernet](network/ethernet.md) for the link and the gateway's settings.
 The mouse of a NeXT is in relative mode unless you choose another mode. The absolute mode needs a
 [driver](#absolute-mouse-the-tablet) in the NeXT; until it runs, the pointer doesn't move.
 
+The NeXT mouse has two buttons, so in relative mode Snow passes the right button of your mouse to the NeXT. Where you
+would right-click in Snow with a Macintosh, hold Ctrl:
+
+| You do | What happens |
+|---|---|
+| Right-click | The NeXT gets the right button, while the mouse is [captured](input.md#capturing-the-mouse) |
+| Ctrl+right-click | Releases the mouse. In [fullscreen and Zen mode](fullscreen.md), also opens Snow's menu |
+| Ctrl+Alt+G (Ctrl+Option+G on a Mac) | Captures the mouse, or releases it |
+
+A message reminds you of this when a NeXT starts. To turn it off, click 'Do not show again' in the message, or use
+'Options -> Hide NeXT mouse toast'.
+
+In NeXTSTEP both buttons do the same at first. To open the menu of an application with the right button, start
+Preferences (double-click the clock in the dock), click the mouse icon, and choose 'Enabled' under 'Menu Button'.
+
 ### Absolute mouse: the tablet
 
 In absolute mode the NeXT's pointer follows the host's, and Snow doesn't capture the mouse. Snow does this with a
@@ -49,8 +64,11 @@ graphics tablet that NeXTSTEP has a driver for: a SummaSketch, on serial port B.
 NeXTSTEP doesn't load the driver again when it restarts. After each start, go back to relative mode and repeat the steps
 from step 2.
 
-While the tablet is attached, serial port B is taken. To use the port for something else, uncheck the tablet in the
-'Load ROM' dialog. Absolute mode is then not available.
+In absolute mode:
+
+* The NeXT doesn't get the right button: the driver only knows one button of this tablet.
+* Serial port B is taken. To use the port for something else, uncheck the tablet in the 'Load ROM' dialog. Absolute
+  mode is then not available.
 
 ## Limitations
 

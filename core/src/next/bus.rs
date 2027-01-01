@@ -1168,6 +1168,12 @@ impl NextStationBus {
         self.kms.mouse_event(relx.into(), rely.into(), button);
     }
 
+    /// The right button is always the mouse's: NeXTSTEP's driver ignores the other buttons of
+    /// the tablet, based on observed behaviour
+    pub fn mouse_right_button(&mut self, down: bool) {
+        self.kms.right_button(down);
+    }
+
     /// Absolute mouse mode: the tablet's position. Nothing moves until its driver runs.
     pub fn mouse_update_abs(&mut self, x: u16, y: u16, _raw: (u16, u16)) -> Option<AbsoluteMouse> {
         if let Some(tablet) = self.tablet_in_use() {
