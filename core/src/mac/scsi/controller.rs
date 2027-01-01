@@ -393,6 +393,32 @@ impl ScsiController {
         }
     }
 
+    /// Asserts RST. The target drops its command and leaves the bus. The chip
+    /// clears its registers, except ASSERT RST, and raises an interrupt that
+    /// can't be disabled (manual 6.2, 8.3, 9.3).
+    fn reset_bus(&mut self) {
+        self.bus.abort_pending();
+        self.bus.cmdbuf.clear();
+        self.bus.responsebuf.clear();
+        self.bus.dataout_len = 0;
+
+        self.reg_mr.0 = 0;
+        self.reg_icr = NcrRegIcr(0).with_assert_rst(true);
+        self.reg_tcr.0 = 0;
+        self.reg_cdr = 0;
+        self.reg_odr = 0;
+        self.reg_bsr.0 = 0;
+        self.reg_selen = 0;
+        self.dma_armed = false;
+        self.sel_atn = false;
+        self.set_phase(ScsiBusPhase::Free);
+
+        if self.scsi_trace_irq {
+            debug!("SCSI IRQ raised (bus reset)");
+        }
+        self.reg_bsr.set_irq(true);
+    }
+
     /// Runs the command in the buffer and moves the bus to the phase the
     /// target asked for.
     fn cmd_run(&mut self, outdata: Option<&[u8]>) -> Result<()> {
@@ -660,14 +686,12 @@ impl BusMember<Address> for ScsiController {
                 let set = NcrRegIcr(val & !self.reg_icr.0);
                 let clr = NcrRegIcr(!val & self.reg_icr.0);
 
-                self.reg_icr.0 = val;
-
-                // A bus reset takes the target off a command running in the
-                // background
-                if set.assert_rst() && self.bus.is_pending() {
-                    self.bus.abort_pending();
-                    self.set_phase(ScsiBusPhase::Free);
+                if set.assert_rst() {
+                    self.reset_bus();
+                    return Some(());
                 }
+
+                self.reg_icr.0 = val;
 
                 if set.assert_ack() {
                     self.assert_ack();
@@ -784,8 +808,10 @@ mod tests {
     const REG_ODR: Address = 0x00;
     const REG_ICR: Address = 0x10;
     const REG_MR: Address = 0x20;
+    const REG_TCR: Address = 0x30;
     const REG_CSR: Address = 0x40;
     const REG_BSR: Address = 0x50;
+    const REG_RESET: Address = 0x70;
 
     const ICR_ACK: u8 = 1 << 4;
     const ICR_ATN: u8 = 1 << 1;
@@ -935,6 +961,44 @@ mod tests {
         ncr.tick(1, &TestContext).unwrap();
         assert_eq!(ncr.busphase, ScsiBusPhase::Free);
         start_slow_read(&mut ncr, &state);
+    }
+
+    #[test]
+    fn bus_reset_ends_a_data_phase() {
+        let (mut ncr, state) = ncr_with_slow_target();
+        start_slow_read(&mut ncr, &state);
+        state.lock().unwrap().release = Some(vec![0x55; SLOW_BLOCKSIZE]);
+        ncr.tick(1, &TestContext).unwrap();
+        assert_eq!(ncr.busphase, ScsiBusPhase::DataIn);
+
+        ncr.write(REG_ICR, ICR_RST).unwrap();
+        assert_eq!(ncr.busphase, ScsiBusPhase::Free);
+        assert_eq!(ncr.read(REG_CSR).unwrap(), CSR_RST);
+        ncr.write(REG_ICR, 0).unwrap();
+        assert!(!req(&mut ncr));
+        assert_eq!(ncr.read(REG_CSR).unwrap(), 0);
+
+        // The next command runs
+        start_slow_read(&mut ncr, &state);
+    }
+
+    #[test]
+    fn bus_reset_clears_the_registers_and_interrupts() {
+        let mut ncr = ScsiController::new();
+        ncr.write(REG_MR, MR_TARGET).unwrap();
+        ncr.write(REG_TCR, 0x07).unwrap();
+        ncr.write(REG_ICR, ICR_RST | ICR_ATN).unwrap();
+        assert_eq!(ncr.read(REG_ICR).unwrap(), ICR_RST);
+        assert_eq!(ncr.read(REG_MR).unwrap(), 0);
+        assert_eq!(ncr.read(REG_TCR).unwrap(), 0);
+        assert!(ncr.get_irq());
+
+        // Only the start of the reset interrupts
+        ncr.read(REG_RESET).unwrap();
+        assert!(!ncr.get_irq());
+        ncr.write(REG_ICR, ICR_RST).unwrap();
+        ncr.write(REG_ICR, 0).unwrap();
+        assert!(!ncr.get_irq());
     }
 
     #[test]
