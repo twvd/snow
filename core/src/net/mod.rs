@@ -185,6 +185,7 @@ impl SharedNat {
                 config.prefix_len,
                 config.dns,
                 config.host_at_gateway,
+                config.netinfo,
                 #[cfg(feature = "ethernet_nat_https_stripping")]
                 snow_nat::StrippingOptions {
                     plain_fallback: config.strip_plain_fallback,
@@ -719,6 +720,7 @@ mod tests {
             prefix_len: 24,
             dns: None,
             host_at_gateway: false,
+            netinfo: true,
             strip_plain_fallback: true,
             strip_skip_local: true,
         });
@@ -736,6 +738,7 @@ mod tests {
             prefix_len,
             dns: None,
             host_at_gateway: false,
+            netinfo: true,
             strip_plain_fallback: true,
             strip_skip_local: true,
         };
