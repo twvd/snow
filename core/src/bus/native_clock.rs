@@ -305,13 +305,19 @@ impl<const C16M: bool> NativeClock<C16M> {
     /// When overclocking, the CPU waits until the native clock has caught
     /// up with it and a native tick starts; the access then lasts a native
     /// bus cycle: the CPU's bus cycle (`CpuBus::CYCLE`) in native ticks.
-    /// Without overclocking, the access goes ahead with no wait states.
+    /// Without overclocking, the access goes ahead with no wait states once
+    /// the bus has caught up with the CPU, so that the device sees the access
+    /// at its own time.
     ///
     /// Returns a DeviceCycle, which indicates whether to stall, or the wait
     /// states of the native bus cycle.
     pub fn device_sync<C: CpuBus>(&self, acc: &BusAccess<C>) -> DeviceCycle {
         if !self.is_overclocking() {
-            return DeviceCycle::Access(0);
+            return if acc.pending > 0 {
+                DeviceCycle::Stall(0)
+            } else {
+                DeviceCycle::Access(0)
+            };
         }
         Self::sync(acc, self.native_clockgen, 1, 0, C::CYCLE)
     }
@@ -494,9 +500,11 @@ mod tests {
     fn device_sync_native_speed() {
         let clock = NativeClock::<false>::new(1000);
         assert!(matches!(
-            clock.device_sync(&read(7)),
+            clock.device_sync(&read(0)),
             DeviceCycle::Access(0)
         ));
+        // The clock has to be brought up to date first
+        assert!(matches!(clock.device_sync(&read(7)), DeviceCycle::Stall(0)));
     }
 
     #[test]
@@ -685,7 +693,7 @@ mod tests {
     fn device16_sync_native_c16m() {
         let mut clock = NativeClock::<true>::new(C16M_FREQUENCY);
         assert!(matches!(
-            clock.device16_sync(&read(5)),
+            clock.device16_sync(&read(0)),
             DeviceCycle::Access(0)
         ));
         clock.set_cpu_frequency(4 * C16M_FREQUENCY);
