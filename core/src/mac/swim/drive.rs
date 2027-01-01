@@ -524,6 +524,13 @@ impl FloppyDrive {
             }
         }
 
+        // /STEP stays low for 72 us at most on the 800K drives (800K drive ERS
+        // 669-0452-A, 3.4.3.1). No SuperDrive specification is known; it is
+        // taken to do the same, as observed: the SWIM3 steps it every 80 us and
+        // watches /STEP in between (SWIM3 ERS, July 1996), and the floppy
+        // driver of the Quadra 800 gives up on a step after about 0.5 ms.
+        //
+        // On the 400K drive:
         // * The Mac ROM runs a 434 cycle wait loop with a limit of 80,
         //   meaning we have 34720 cycles, around 4.34ms (on Mac Plus).
         // * The timing diagram in the 400K drive datasheet 3.4.4 shows /STEP
@@ -536,7 +543,11 @@ impl FloppyDrive {
         // /READY.
         //
         // Mac II has issues if this is too long. 0.5ms should do..
-        self.stepping = self.cycles + (self.base_frequency / 10000 * 5);
+        let step_us = match self.drive_type {
+            DriveType::GCR400K => 500,
+            DriveType::GCR800K | DriveType::GCR800KPWM | DriveType::SuperDrive => 72,
+        };
+        self.stepping = self.cycles + self.base_frequency * step_us / 1_000_000;
 
         if self.get_track_rpm() != previous_rpm {
             // Changed speed group
