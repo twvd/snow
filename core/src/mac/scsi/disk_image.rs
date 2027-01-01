@@ -133,19 +133,28 @@ impl DiskImage for FileDiskImage {
     fn branch_media(&mut self, path: &Path) -> Result<()> {
         #[cfg(feature = "mmap")]
         {
-            use std::fs::File;
+            use fs2::FileExt;
+            use std::fs::OpenOptions;
             use std::io::Write;
 
-            // Creating the file would empty the image, which is still mapped
+            // Writing the file would empty the image, which is still mapped
             if let (Ok(new), Ok(old)) = (path.canonicalize(), self.path.canonicalize())
                 && new == old
             {
                 bail!("The disk already uses {}", path.display());
             }
 
-            // Create a fresh disk file
+            // Create a fresh disk file. One that exists is emptied only once it's locked: it may
+            // be the image of another disk.
             {
-                let mut f = File::create(path)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)?;
+                f.try_lock_exclusive()
+                    .with_context(|| format!("Failed to lock {}", path.display()))?;
+                f.set_len(0)?;
                 f.write_all(&self.disk)?;
             }
             self.disk = Self::mmap_file(path, true)?;
