@@ -4510,7 +4510,12 @@ where
             } else {
                 // Loop terminated
                 self.history_current.branch_taken = Some(false);
-                advance_cycles!(self, all: 4)?; // idle
+                if CPU_TYPE == M68000 {
+                    // A read whose data is dropped
+                    self.read_ticks_program::<Word>(self.regs.pc.wrapping_add(4) & ADDRESS_MASK)?;
+                } else {
+                    advance_cycles!(self, all: 4)?; // idle
+                }
                 account_040_time!(self, timing040::DBCC_NOT_TAKEN);
             }
         } else {
