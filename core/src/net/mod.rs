@@ -4,6 +4,7 @@
 //! (NAT, TAP, vmnet, raw bridge) and carries the packet capture. The frames from the network go to
 //! the adapter's sink (see [`rx`]).
 
+pub mod address_claim;
 #[cfg(snow_bridge)]
 mod bridge;
 mod pcap;
@@ -251,6 +252,24 @@ impl EthernetPort {
         self.mac
     }
 
+    /// Gives the port another address. The link starts again with it. The adapter's ROM shows
+    /// it from now on, but the guest takes it from there when it starts: until it restarts, it
+    /// keeps using the old one.
+    pub fn set_mac(&mut self, mac: [u8; 6]) -> Result<()> {
+        self.mac = mac;
+        let link = self.link.clone();
+        self.set_link(link)
+    }
+
+    /// Whether frames of another adapter with this port's address came in on its link
+    fn duplicate_address(&self) -> bool {
+        #[cfg(snow_bridge)]
+        if let Some((_, stats)) = &self.bridge_stats {
+            return stats.rx_dropped_twin.load(Ordering::Relaxed) > 0;
+        }
+        false
+    }
+
     /// Sends a frame to the network
     pub fn send(&mut self, packet: &[u8]) {
         if self.tx.is_none() && self.link != EthernetLinkType::Down {
@@ -487,6 +506,10 @@ impl EthernetPort {
                         stats.rx_dropped_echo.load(Ordering::Relaxed)
                     ),
                     dbgprop_udec!(
+                        "RX dropped: another adapter with this address",
+                        stats.rx_dropped_twin.load(Ordering::Relaxed)
+                    ),
+                    dbgprop_udec!(
                         "RX dropped: too large",
                         stats.rx_dropped_too_large.load(Ordering::Relaxed)
                     ),
@@ -565,11 +588,16 @@ impl EthernetFunction for EthernetPort {
             mac: self.mac,
             link: self.link(),
             capture: self.capture_status(),
+            duplicate_address: self.duplicate_address(),
         }
     }
 
     fn set_link(&mut self, link: EthernetLinkType) -> Result<()> {
         Self::set_link(self, link)
+    }
+
+    fn set_mac(&mut self, mac: [u8; 6]) -> Result<()> {
+        Self::set_mac(self, mac)
     }
 
     fn set_shared_nat(&mut self, nat: SharedNat) {

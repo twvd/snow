@@ -2025,6 +2025,25 @@ impl Tickable for Emulator {
                         }
                         self.status_update()?;
                     }
+                    EmulatorCommand::EthernetNewAddress(bus, slot) => {
+                        #[cfg(feature = "ethernet")]
+                        match self.renew_ethernet_address(&bus, &slot) {
+                            Ok(mac) => self.user_success(&format!(
+                                "{}: new Ethernet address {}. The Mac uses it once it restarts; \
+                                 save the workspace to keep it.",
+                                self.slot_label(&bus, &slot),
+                                devices::format_mac(mac)
+                            )),
+                            Err(e) => self.user_error(&format!(
+                                "{}: {:#}",
+                                self.slot_label(&bus, &slot),
+                                e
+                            )),
+                        }
+                        #[cfg(not(feature = "ethernet"))]
+                        let _ = (bus, slot);
+                        self.status_update()?;
+                    }
                     EmulatorCommand::EthernetStartCapture(bus, slot, filename) => {
                         match self.ethernet_in(&bus, &slot)?.start_capture(&filename) {
                             Ok(_) => {

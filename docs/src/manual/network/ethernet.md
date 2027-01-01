@@ -198,6 +198,19 @@ By using this mode, you lose encryption for part of the network route. Be aware 
 submit any sensitive information over the internet from within the emulated system.
 </div>
 
+### Ethernet addresses
+
+Each Ethernet adapter gets a random Ethernet (MAC) address with its maker's prefix when it is added, and the workspace
+keeps it. The address shows at the top of the adapter's menu. On a real network (tap or vmnet), no two machines may
+have the same address: a DHCP server gives both the same IP address, and they get each other's packets.
+
+- A copy of a workspace has the same address. When another Snow on the same computer already uses it, the adapter
+  gets a new random address when the machine starts, and the log says so. Save the workspace to keep it.
+- A machine elsewhere on the network (another computer's Snow or another emulator) can have the adapter's address too.
+  When its packets come in, the adapter's menu shows 'Another machine on the network uses this address'.
+- 'New address' in the adapter's menu gives it a new random address. The emulated Mac takes its address from the
+  adapter when it starts: restart it to use the new one, and save the workspace to keep it.
+
 ### Using tap interfaces (Linux and Windows)
 
 On Linux and Windows hosts, Snow can attach the virtual Ethernet adapter to a tap adapter, supporting all layer 2 and higher

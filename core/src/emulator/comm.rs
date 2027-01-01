@@ -88,6 +88,8 @@ pub enum EmulatorCommand {
     /// Gives the CD-ROM drive in a slot a folder of disc images
     CdromSetFolder(String, String, PathBuf),
     EthernetSetLink(String, String, EthernetLinkType),
+    /// Gives the Ethernet adapter in a slot a new random address
+    EthernetNewAddress(String, String),
     /// Gives the machine's NAT gateway another network. The adapters on a NAT link move to it,
     /// and their connections drop.
     SetNatConfig(NatConfig),

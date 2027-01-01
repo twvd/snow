@@ -8,8 +8,10 @@ use super::{EthRxPush, EthRxSink, EthernetPort, PACKET_QUEUE_SIZE};
 
 use anyhow::Result;
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How often the threads look at the stop signal, at least
@@ -18,12 +20,18 @@ pub(super) const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The largest frame the adapters take: 1500 bytes of data and the 14-byte header, no FCS
 const MAX_FRAME: usize = 1514;
 
+/// How many of the frames it sent last a link remembers, to tell its echoes from the frames of
+/// another adapter with the same address
+const SENT_REMEMBERED: usize = 64;
+
 /// Statistics of a link
 #[derive(Default)]
 pub(super) struct BridgeStats {
     pub(super) rx_total: AtomicUsize,
     pub(super) rx_total_bytes: AtomicUsize,
     pub(super) rx_dropped_echo: AtomicUsize,
+    /// Frames of another adapter on the network with this adapter's address
+    pub(super) rx_dropped_twin: AtomicUsize,
     pub(super) rx_dropped_too_large: AtomicUsize,
     pub(super) rx_dropped_invalid: AtomicUsize,
     pub(super) rx_dropped_full: AtomicUsize,
@@ -45,8 +53,39 @@ pub(super) trait LinkSender: Send + 'static {
     fn send(&mut self, frame: &[u8]) -> std::io::Result<()>;
 }
 
+/// The frames a link sent last, by their hashes
+#[derive(Default)]
+struct SentFrames(Mutex<VecDeque<u64>>);
+
+impl SentFrames {
+    fn hash(frame: &[u8]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        frame.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn note(&self, frame: &[u8]) {
+        let mut sent = self.0.lock().unwrap();
+        if sent.len() == SENT_REMEMBERED {
+            sent.pop_front();
+        }
+        sent.push_back(Self::hash(frame));
+    }
+
+    /// Whether the link sent `frame` lately: then it is an echo
+    fn sent(&self, frame: &[u8]) -> bool {
+        self.0.lock().unwrap().contains(&Self::hash(frame))
+    }
+}
+
 /// A frame from the network, to the adapter, as the statistics count it
-fn deliver(sink: &dyn EthRxSink, stats: &BridgeStats, mac: [u8; 6], frame: &[u8]) {
+fn deliver(
+    sink: &dyn EthRxSink,
+    stats: &BridgeStats,
+    sent: &SentFrames,
+    mac: [u8; 6],
+    frame: &[u8],
+) {
     stats.rx_total.fetch_add(1, Ordering::Relaxed);
     stats
         .rx_total_bytes
@@ -62,8 +101,18 @@ fn deliver(sink: &dyn EthRxSink, stats: &BridgeStats, mac: [u8; 6], frame: &[u8]
         return;
     }
     if frame[6..12] == mac {
-        // Echo of our own frame
-        stats.rx_dropped_echo.fetch_add(1, Ordering::Relaxed);
+        if sent.sent(frame) {
+            // Echo of our own frame
+            stats.rx_dropped_echo.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Another adapter on the network has this address
+            if stats.rx_dropped_twin.fetch_add(1, Ordering::Relaxed) == 0 {
+                log::warn!(
+                    "Another adapter on the network uses this adapter's Ethernet address {:02x?}",
+                    mac
+                );
+            }
+        }
         return;
     }
     match sink.push_packet(frame.to_vec()) {
@@ -96,6 +145,8 @@ impl EthernetPort {
         let tx_stop = self.bridge_stop.clone();
         let rx_stats = stats.clone();
         let tx_stats = stats;
+        let rx_sent = Arc::new(SentFrames::default());
+        let tx_sent = rx_sent.clone();
         let mac = self.mac;
 
         // Network -> emulator
@@ -107,7 +158,9 @@ impl EthernetPort {
                     return;
                 }
                 match receiver.recv(&mut buffer) {
-                    Ok(Some(size)) => deliver(sink.as_ref(), &rx_stats, mac, &buffer[..size]),
+                    Ok(Some(size)) => {
+                        deliver(sink.as_ref(), &rx_stats, &rx_sent, mac, &buffer[..size]);
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         log::info!("{name} link terminated (read error: {e})");
@@ -128,6 +181,7 @@ impl EthernetPort {
                         tx_stats
                             .tx_total_bytes
                             .fetch_add(packet.len(), Ordering::Relaxed);
+                        tx_sent.note(&packet);
                         if let Err(e) = sender.send(&packet) {
                             log::info!("{name} link terminated (write error: {e})");
                             return;
@@ -180,21 +234,28 @@ mod tests {
     fn deliver_drops_echoes_and_bad_frames() {
         let sink = Sink::default();
         let stats = BridgeStats::default();
+        let sent = SentFrames::default();
         let mac = [2, 0, 0, 0, 0, 1];
         let mut frame = vec![0xFF; 6];
         frame.extend([2, 0, 0, 0, 0, 2]);
         frame.extend([0x80, 0x9B]);
         frame.resize(60, 0);
-        deliver(&sink, &stats, mac, &frame);
+        deliver(&sink, &stats, &sent, mac, &frame);
         // Its own frame, a runt, a giant
         let mut echo = frame.clone();
         echo[6..12].copy_from_slice(&mac);
-        deliver(&sink, &stats, mac, &echo);
-        deliver(&sink, &stats, mac, &frame[..10]);
-        deliver(&sink, &stats, mac, &vec![0; 1515]);
+        sent.note(&echo);
+        deliver(&sink, &stats, &sent, mac, &echo);
+        deliver(&sink, &stats, &sent, mac, &frame[..10]);
+        deliver(&sink, &stats, &sent, mac, &vec![0; 1515]);
+        // A frame with its address that it didn't send: another adapter's
+        let mut twin = echo.clone();
+        twin[20] = 1;
+        deliver(&sink, &stats, &sent, mac, &twin);
         assert_eq!(*sink.0.lock().unwrap(), vec![frame]);
-        assert_eq!(stats.rx_total.load(Ordering::Relaxed), 4);
+        assert_eq!(stats.rx_total.load(Ordering::Relaxed), 5);
         assert_eq!(stats.rx_dropped_echo.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.rx_dropped_twin.load(Ordering::Relaxed), 1);
         assert_eq!(stats.rx_dropped_invalid.load(Ordering::Relaxed), 1);
         assert_eq!(stats.rx_dropped_too_large.load(Ordering::Relaxed), 1);
     }

@@ -1883,6 +1883,29 @@ impl SnowGui {
     ) {
         use snow_core::devices::EthernetLinkType;
 
+        let mac = target.mac;
+        ui.weak(format!(
+            "Address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        ));
+        if target.duplicate_address {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Another machine on the network uses this address",
+            );
+        }
+        if ui
+            .button("New address")
+            .on_hover_text(
+                "Gives the adapter a new random address. The Mac uses it once it restarts; \
+                 save the workspace to keep it.",
+            )
+            .clicked()
+        {
+            self.emu.new_eth_address(bus, slot);
+        }
+        ui.separator();
+
         ui.strong("Link type");
 
         let link_type = target.link.clone();

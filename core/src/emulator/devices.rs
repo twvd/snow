@@ -690,7 +690,8 @@ impl Emulator {
     }
 
     /// The Config to make a device from: an Ethernet adapter whose Config has no address gets a
-    /// random one with its maker's prefix, which no other adapter of the machine has
+    /// random one with its maker's prefix, which no other adapter of the machine has. So does
+    /// one whose address another Snow on this computer uses, as a copy of the workspace has it.
     fn with_ethernet_address(
         &mut self,
         config: &DeviceConfig,
@@ -699,21 +700,64 @@ impl Emulator {
         let mut config = config.clone();
         if let (FunctionConfig::Ethernet(ethernet), FunctionInfo::Ethernet(info)) =
             (&mut config.function, function)
-            && ethernet.mac.is_none()
         {
-            let mut taken = vec![];
-            for bus in self.buses() {
-                for slot in &bus.slots {
-                    if let Ok(FunctionMut::Ethernet(other)) =
-                        self.device_function(&bus.id, &slot.id)
-                    {
-                        taken.push(other.status().mac);
-                    }
+            match ethernet.mac {
+                None => ethernet.mac = Some(self.free_ethernet_address(info.oui)),
+                #[cfg(feature = "ethernet")]
+                Some(mac) if !crate::net::address_claim::claim(mac) => {
+                    let new = self.free_ethernet_address(info.oui);
+                    warn!(
+                        "Another Snow uses Ethernet address {}: the adapter has {} instead",
+                        format_mac(mac),
+                        format_mac(new)
+                    );
+                    ethernet.mac = Some(new);
                 }
+                Some(_) => {}
             }
-            ethernet.mac = Some(new_ethernet_address(info.oui, &taken));
         }
         config
+    }
+
+    /// A random address with the maker's prefix `oui`, which no other adapter of the machine
+    /// has, nor another Snow on this computer
+    fn free_ethernet_address(&mut self, oui: [u8; 3]) -> [u8; 6] {
+        let mut taken = vec![];
+        for bus in self.buses() {
+            for slot in &bus.slots {
+                if let Ok(FunctionMut::Ethernet(other)) = self.device_function(&bus.id, &slot.id) {
+                    taken.push(other.status().mac);
+                }
+            }
+        }
+        loop {
+            let mac = new_ethernet_address(oui, &taken);
+            #[cfg(feature = "ethernet")]
+            if !crate::net::address_claim::claim(mac) {
+                taken.push(mac);
+                continue;
+            }
+            return mac;
+        }
+    }
+
+    /// Gives the Ethernet adapter in a slot a new random address: the one it gets
+    #[cfg(feature = "ethernet")]
+    pub(super) fn renew_ethernet_address(&mut self, bus: &str, slot: &str) -> Result<[u8; 6]> {
+        let device = self
+            .bus_ops(bus)
+            .context("This machine has no such bus")?
+            .device(slot)
+            .context("There is no device in this slot")?;
+        let FunctionInfo::Ethernet(info) = device.info().function else {
+            bail!("The device in this slot is no Ethernet adapter");
+        };
+        let mac = self.free_ethernet_address(info.oui);
+        let ethernet = self.ethernet_in(bus, slot)?;
+        let old = ethernet.status().mac;
+        ethernet.set_mac(mac)?;
+        crate::net::address_claim::release(old);
+        Ok(mac)
     }
 
     /// Gives the device in a slot what a Config can change on a device that exists: the link
@@ -1965,6 +2009,59 @@ mod tests {
         assert!(emu.remove_device(bus_id::SCSI, "0").is_err());
     }
 
+    /// A copy of a workspace carries its adapter's address: when another Snow on the computer
+    /// uses it, the adapter gets another, and it can get a new one at any time
+    #[cfg(feature = "ethernet")]
+    #[test]
+    fn an_ethernet_address_another_snow_uses_is_replaced() {
+        let mut emu = plus();
+        let mac = [0x00, 0x80, 0x19, 0xfe, 0x00, std::process::id() as u8];
+        // The other Snow's lock
+        let lock_file = if cfg!(unix) {
+            std::path::PathBuf::from(format!(
+                "/tmp/snow-ethernet-{}.lock",
+                format_mac(mac).replace(':', "")
+            ))
+        } else {
+            std::env::temp_dir().join(format!(
+                "snow-ethernet-{}.lock",
+                format_mac(mac).replace(':', "")
+            ))
+        };
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_file)
+            .unwrap();
+        other.lock().unwrap();
+
+        emu.add_device(&scsi(
+            "4",
+            Some(DeviceModel::DaynaPortScsiLink),
+            FunctionConfig::Ethernet(EthernetConfig {
+                mac: Some(mac),
+                link: EthernetLinkType::Down,
+            }),
+        ))
+        .unwrap();
+        let FunctionStatus::Ethernet(ethernet) = status(&mut emu, "4") else {
+            panic!("An Ethernet adapter has the Ethernet function");
+        };
+        assert_ne!(ethernet.mac, mac);
+        assert_eq!(ethernet.mac[..3], mac[..3]);
+
+        let renewed = emu.renew_ethernet_address(bus_id::SCSI, "4").unwrap();
+        assert_ne!(renewed, ethernet.mac);
+        let FunctionStatus::Ethernet(ethernet) = status(&mut emu, "4") else {
+            panic!("An Ethernet adapter has the Ethernet function");
+        };
+        assert_eq!(ethernet.mac, renewed);
+
+        drop(other);
+        let _ = std::fs::remove_file(lock_file);
+    }
+
     #[cfg(feature = "ethernet")]
     #[test]
     fn an_ethernet_adapter_gets_its_address_and_its_link() {
@@ -3004,4 +3101,12 @@ mod tests {
         next.set_floppies(emu.take_floppies()).unwrap();
         assert_eq!(next.floppies.kept().len(), 1);
     }
+}
+
+/// An Ethernet address as people write it
+pub fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
 }

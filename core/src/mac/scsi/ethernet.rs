@@ -430,6 +430,7 @@ mod tests {
                 mac,
                 link: EthernetLinkType::Down,
                 capture: None,
+                duplicate_address: false,
             }
         );
     }

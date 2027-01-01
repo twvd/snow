@@ -122,6 +122,8 @@ pub trait EthernetFunction {
     fn status(&self) -> EthernetStatus;
     /// Connects the adapter to something else on the host. Called when the user picks a link.
     fn set_link(&mut self, link: EthernetLinkType) -> Result<()>;
+    /// Gives the adapter another address. The guest takes it when it starts again.
+    fn set_mac(&mut self, mac: [u8; 6]) -> Result<()>;
     /// Gives the adapter the machine's NAT gateway, which every adapter on a NAT link shares.
     /// Called when the machine is made or restored, and when the adapter is added.
     #[cfg(feature = "ethernet")]
@@ -472,6 +474,8 @@ pub struct EthernetStatus {
     pub link: EthernetLinkType,
     /// A capture of its packets to a file, if any
     pub capture: Option<EthernetCaptureStatus>,
+    /// Whether frames of another adapter with the same address came in on the link
+    pub duplicate_address: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
