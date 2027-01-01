@@ -557,8 +557,25 @@ pub enum EthernetLinkType {
     NATHttpsStripping,
     /// Raw sockets based bridge
     Bridge(u32),
-    /// Tap interface based bridge
+    /// Tap interface based bridge: the TAP device's name (Linux), or the TAP-Windows adapter's
+    /// connection name (Windows)
     TapBridge(String),
+    /// Apple's vmnet framework (macOS)
+    Vmnet(VmnetMode),
+    /// socket_vmnet, at the path of its socket (macOS)
+    SocketVmnet(String),
+}
+
+/// The network a vmnet link is on
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub enum VmnetMode {
+    /// macOS's NAT, with its DHCP: the host and the other virtual machines on it reach the
+    /// emulated system
+    Shared,
+    /// A network of the host and its virtual machines alone
+    HostOnly,
+    /// Bridged onto this host interface, on the host's own network
+    Bridged(String),
 }
 
 // Clippy is wrong, I don't think you can conditionally tag #[default] on an enum based on features

@@ -1,15 +1,23 @@
 //! Host side of the emulated Ethernet adapters
 //!
 //! An [`EthernetPort`] connects an adapter model to the host network
-//! (NAT, TAP, raw bridge) and carries the packet capture. The frames from the network go to
+//! (NAT, TAP, vmnet, raw bridge) and carries the packet capture. The frames from the network go to
 //! the adapter's sink (see [`rx`]).
 
+#[cfg(snow_bridge)]
+mod bridge;
 mod pcap;
 #[cfg(feature = "ethernet_raw")]
 mod raw;
 mod rx;
-#[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+#[cfg(snow_vmnet)]
+mod socket_vmnet;
+#[cfg(all(snow_tap, target_os = "linux"))]
 mod tap;
+#[cfg(all(snow_tap, windows))]
+mod tap_windows;
+#[cfg(snow_vmnet)]
+mod vmnet;
 
 use crate::debuggable::DebuggableProperties;
 use crate::devices::{
@@ -25,16 +33,21 @@ pub use snow_nat::host_dns_server;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(any(
-    feature = "ethernet_raw",
-    all(feature = "ethernet_tap", target_os = "linux")
-))]
+#[cfg(any(feature = "ethernet_raw", snow_bridge))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(snow_bridge)]
+use bridge::BridgeStats;
 use pcap::PcapCaptureState;
-#[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-use tap::BridgeStats;
+#[cfg(snow_vmnet)]
+pub use socket_vmnet::socket_vmnet_paths;
+#[cfg(all(snow_tap, target_os = "linux"))]
+pub use tap::tap_devices;
+#[cfg(all(snow_tap, windows))]
+pub use tap_windows::tap_devices;
+#[cfg(snow_vmnet)]
+pub use vmnet::vmnet_bridge_interfaces;
 
 pub use rx::{EthAdapterPort, EthRxPush, EthRxQueue, EthRxSink};
 
@@ -88,26 +101,26 @@ pub struct EthernetPort {
     #[serde(skip)]
     nat_stats: Option<Arc<NatEngineStats>>,
 
-    /// Tap bridge statistics
-    #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+    /// The statistics of a link on threads of its own (TAP, vmnet), with its name
+    #[cfg(snow_bridge)]
     #[serde(skip)]
-    tap_stats: Option<Arc<BridgeStats>>,
+    bridge_stats: Option<(&'static str, Arc<BridgeStats>)>,
 
     /// Raw bridge stop signal
     #[cfg(feature = "ethernet_raw")]
     #[serde(skip)]
     raw_stop: Arc<AtomicBool>,
 
-    /// TAP stop signal
-    #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+    /// The stop signal of a link on threads of its own
+    #[cfg(snow_bridge)]
     #[serde(skip)]
-    tap_stop: Arc<AtomicBool>,
+    bridge_stop: Arc<AtomicBool>,
 
-    /// The receive and transmit threads of the TAP bridge. They keep the TAP device open until
-    /// they exit.
-    #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+    /// The receive and transmit threads of such a link. They keep what it opened (a TAP device,
+    /// a vmnet interface) open until they exit.
+    #[cfg(snow_bridge)]
     #[serde(skip)]
-    tap_threads: Vec<std::thread::JoinHandle<()>>,
+    bridge_threads: Vec<std::thread::JoinHandle<()>>,
 
     /// Pcap capture state
     #[serde(skip)]
@@ -222,12 +235,12 @@ impl EthernetPort {
             nat_stats: None,
             #[cfg(feature = "ethernet_raw")]
             raw_stop: Arc::new(AtomicBool::new(false)),
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-            tap_stop: Arc::new(AtomicBool::new(false)),
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-            tap_threads: Vec::new(),
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-            tap_stats: None,
+            #[cfg(snow_bridge)]
+            bridge_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(snow_bridge)]
+            bridge_threads: Vec::new(),
+            #[cfg(snow_bridge)]
+            bridge_stats: None,
             pcap_capture: None,
             pcap_tx: None,
         }
@@ -292,8 +305,8 @@ impl EthernetPort {
         }
         #[cfg(feature = "ethernet_raw")]
         self.stop_bridge();
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-        self.stop_tap_bridge();
+        #[cfg(snow_bridge)]
+        self.stop_link_threads();
         // Stays down if the new link fails to start, so that send() does not retry it on every
         // frame
         self.link = EthernetLinkType::Down;
@@ -309,11 +322,23 @@ impl EthernetPort {
                 let sink = self.link_sink()?;
                 self.start_bridge(*i, sink)
             }
-            #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
+            #[cfg(snow_tap)]
             EthernetLinkType::TapBridge(name) => {
                 log::info!("Ethernet link TAP bridge: {}", name);
                 let sink = self.link_sink()?;
                 self.start_tap_bridge(name, sink)
+            }
+            #[cfg(snow_vmnet)]
+            EthernetLinkType::Vmnet(mode) => {
+                log::info!("Ethernet link vmnet: {:?}", mode);
+                let sink = self.link_sink()?;
+                self.start_vmnet(mode, sink)
+            }
+            #[cfg(snow_vmnet)]
+            EthernetLinkType::SocketVmnet(path) => {
+                log::info!("Ethernet link socket_vmnet: {}", path);
+                let sink = self.link_sink()?;
+                self.start_socket_vmnet(path, sink)
             }
             #[cfg(feature = "ethernet_nat")]
             EthernetLinkType::NAT => self.start_nat(false),
@@ -334,11 +359,7 @@ impl EthernetPort {
     }
 
     /// The adapter's sink, for a link that starts
-    #[cfg(any(
-        feature = "ethernet_nat",
-        feature = "ethernet_raw",
-        all(feature = "ethernet_tap", target_os = "linux")
-    ))]
+    #[cfg(any(feature = "ethernet_nat", feature = "ethernet_raw", snow_bridge))]
     fn link_sink(&self) -> Result<Arc<dyn EthRxSink>> {
         use anyhow::Context;
         self.sink
@@ -375,15 +396,9 @@ impl EthernetPort {
     }
 
     pub fn debug_properties(&self) -> DebuggableProperties {
-        #[cfg(any(
-            feature = "ethernet_nat",
-            all(feature = "ethernet_tap", target_os = "linux")
-        ))]
+        #[cfg(any(feature = "ethernet_nat", snow_bridge))]
         use crate::dbgprop_group;
-        #[cfg(any(
-            feature = "ethernet_nat",
-            all(feature = "ethernet_tap", target_os = "linux")
-        ))]
+        #[cfg(any(feature = "ethernet_nat", snow_bridge))]
         use crate::dbgprop_str;
         use crate::dbgprop_udec;
         use crate::debuggable::*;
@@ -457,10 +472,10 @@ impl EthernetPort {
             result.push(dbgprop_str!("NAT engine", "Inactive"));
         }
 
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-        if let Some(stats) = &self.tap_stats {
+        #[cfg(snow_bridge)]
+        if let Some((name, stats)) = &self.bridge_stats {
             result.push(dbgprop_group!(
-                "Tap bridge",
+                *name,
                 vec![
                     dbgprop_udec!("RX total (packets)", stats.rx_total.load(Ordering::Relaxed)),
                     dbgprop_udec!(
@@ -491,7 +506,7 @@ impl EthernetPort {
                 ]
             ));
         } else {
-            result.push(dbgprop_str!("Tap bridge", "Inactive"));
+            result.push(dbgprop_str!("Bridge", "Inactive"));
         }
         result
     }
@@ -507,13 +522,13 @@ impl EthernetPort {
 }
 
 /// Stops the link when the port goes away, as when Load ROM replaces the machine: the TAP device
-/// closes, so that the new machine can open it
+/// or vmnet interface closes, so that the new machine can open it
 impl Drop for EthernetPort {
     fn drop(&mut self) {
         #[cfg(feature = "ethernet_raw")]
         self.stop_bridge();
-        #[cfg(all(feature = "ethernet_tap", target_os = "linux"))]
-        self.stop_tap_bridge();
+        #[cfg(snow_bridge)]
+        self.stop_link_threads();
     }
 }
 

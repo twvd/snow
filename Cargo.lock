@@ -5038,6 +5038,7 @@ dependencies = [
  "binrw 0.15.1",
  "biquad",
  "built",
+ "cc",
  "chrono",
  "crc",
  "crossbeam",

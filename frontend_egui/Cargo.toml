@@ -9,14 +9,15 @@ name = "snowemu"
 path = "src/main.rs"
 
 [features]
-default = ["ethernet", "ethernet_nat", "ethernet_nat_https_stripping", "ethernet_nat_mactcp_helpers", "ethernet_tap", "printer", "afp_server"]
+default = ["ethernet", "ethernet_nat", "ethernet_nat_https_stripping", "ethernet_nat_mactcp_helpers", "ethernet_tap", "ethernet_vmnet", "printer", "afp_server"]
 afp_server = ["snow_core/afp_server"]
 ethernet = ["snow_core/ethernet"]
 ethernet_nat = ["ethernet", "snow_core/ethernet_nat"]
 ethernet_nat_https_stripping = ["ethernet_nat", "snow_core/ethernet_nat_https_stripping"]
 ethernet_nat_mactcp_helpers = ["ethernet_nat", "snow_core/ethernet_nat_mactcp_helpers"]
 ethernet_raw = ["ethernet", "snow_core/ethernet_raw", "dep:pnet"]
-ethernet_tap = ["ethernet", "snow_core/ethernet_tap", "dep:pnet"]
+ethernet_tap = ["ethernet", "snow_core/ethernet_tap"]
+ethernet_vmnet = ["ethernet", "snow_core/ethernet_vmnet"]
 printer = ["snow_core/printer"]
 audio_sdl2 = ["dep:sdl2"]
 sdl2-bundled = ["sdl2/bundled"]
