@@ -1304,6 +1304,29 @@ mod tests {
     }
 
     #[test]
+    fn step_keeps_the_angle_within_a_turn_between_tracks_of_several_turns() {
+        // 3 turns of 10000 intervals of 32 ticks, then 7 of 5000 of 16
+        let mut image = flux_moof(&[(TRACK, vec![32; 30_000]), (TRACK + 1, vec![16; 35_000])]);
+        image.set_flux_turns(0, TRACK, 3);
+        image.set_flux_turns(0, TRACK + 1, 7);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        stream.track = TRACK;
+        let tick_rate = stream.tick_rate as i64;
+        stream.track_position = 12499;
+        stream.flux_left = 0;
+
+        // A quarter into the second turn: 80000 + 20000 ticks into the other track
+        stream.step_to(TRACK + 1);
+        assert_eq!(stream.track_position, 6250);
+        assert_eq!(stream.flux_left, 16 * tick_rate);
+
+        stream.step_to(TRACK);
+        assert_eq!(stream.track_position, 12500);
+        assert_eq!(stream.flux_left, 32 * tick_rate);
+    }
+
+    #[test]
     fn a_head_left_for_many_turns_comes_back_where_the_disk_is() {
         // A turn of 10000 intervals of 32 flux ticks: 640000 ticks at 16 MHz
         let image = flux_moof(&[(TRACK, vec![32; 10_000])]);

@@ -51,6 +51,17 @@ struct WriteRun {
     cells: usize,
 }
 
+/// Where the disk is in its turn under a head (see `FloppyStream::turn_angle()`)
+#[derive(Clone, Copy)]
+struct Angle {
+    /// The turn of the track's turns it is in, on a flux track that holds several
+    turn: u128,
+    /// The time from the start of that turn
+    passed: u128,
+    /// The time of a turn, in the unit of `passed`
+    length: u128,
+}
+
 /// Where a head is on its track, while the other head reads
 #[derive(Serialize, Deserialize, Default, Clone, Copy)]
 struct HeadPlace {
@@ -371,7 +382,8 @@ impl FloppyStream {
 
     /// Moves the heads to `track`. The disk stays where it is in its turn: each head is put at
     /// the same fraction of the new track's turn, in time. A flux track's turn is the sum of
-    /// its intervals; a bitstream track's turn holds its bits at equal lengths.
+    /// its intervals, over the turns it holds; a bitstream track's turn holds its bits at equal
+    /// lengths.
     pub(super) fn step_to(&mut self, track: usize) {
         let head = self.selected_head;
         let mut place = HeadPlace {
@@ -401,9 +413,13 @@ impl FloppyStream {
         self.other_place = other;
     }
 
-    /// Where `place` is in the turn of the track under `head`: the time from the index, and the
-    /// time of the turn, in a common unit. None with no disk, or on a track with nothing on it.
-    fn turn_angle(&self, head: usize, place: &HeadPlace) -> Option<(u128, u128)> {
+    /// Where `place` is in the turn of the track under `head`. None with no disk, or on a track
+    /// with nothing on it.
+    ///
+    /// A flux track can hold several turns, one after another: each is taken as the time of
+    /// all of them over their count. They differ by the speed of the drive that captured them,
+    /// a fraction of a percent.
+    fn turn_angle(&self, head: usize, place: &HeadPlace) -> Option<Angle> {
         let Disk::Mac(Some(disk)) = &self.disk else {
             return None;
         };
@@ -415,39 +431,48 @@ impl FloppyStream {
                 } else {
                     bits
                 };
-                Some(((place.position % bits) as u128, bits as u128))
+                Some(Angle {
+                    turn: 0,
+                    passed: (place.position % bits) as u128,
+                    length: bits as u128,
+                })
             }
             TrackLength::Transitions(0) => None,
             TrackLength::Transitions(count) => {
                 // In the unit of flux_left: up to the transition ahead, less the time left to it
                 let tick_rate = self.tick_rate as u128;
                 let ahead = place.position % count;
-                let mut turn = 0;
+                let mut total = 0;
                 let mut passed = 0;
                 for n in 0..count {
-                    turn += disk.data.get_track_transition(head, self.track, n).max(0) as u128;
+                    total += disk.data.get_track_transition(head, self.track, n).max(0) as u128;
                     if n == ahead {
-                        passed = turn;
+                        passed = total;
                     }
                 }
                 let passed = (passed * tick_rate).saturating_sub(place.flux_left.max(0) as u128);
-                Some((passed, turn * tick_rate))
+                let turns = disk.data.get_flux_turns(head, self.track) as u128;
+                let length = (total * tick_rate / turns).max(1);
+                let turn = (passed / length).min(turns - 1);
+                Some(Angle {
+                    turn,
+                    passed: passed - turn * length,
+                    length,
+                })
             }
         }
     }
 
     /// Puts `place` at `angle` (see `turn_angle()`) in the turn of the track under `head`
-    fn put_at_angle(&self, head: usize, angle: (u128, u128), place: &mut HeadPlace) {
+    /// A flux track that holds several turns takes it to the turn of the same number, counted
+    /// round its turns.
+    fn put_at_angle(&self, head: usize, angle: Angle, place: &mut HeadPlace) {
         let Disk::Mac(Some(disk)) = &self.disk else {
             return;
         };
-        let (passed, turn) = angle;
-        if turn == 0 {
-            return;
-        }
         match disk.data.get_track_length(head, self.track) {
             TrackLength::Bits(bits) => {
-                place.position = (passed * bits as u128 / turn) as usize;
+                place.position = (angle.passed * bits as u128 / angle.length) as usize;
                 place.position_bits = bits;
             }
             TrackLength::Transitions(0) => (),
@@ -455,7 +480,9 @@ impl FloppyStream {
                 let tick_rate = self.tick_rate as u128;
                 let interval = |n| disk.data.get_track_transition(head, self.track, n);
                 let total: u128 = (0..count).map(|n| interval(n).max(0) as u128).sum();
-                let target = passed * total * tick_rate / turn;
+                let turns = disk.data.get_flux_turns(head, self.track) as u128;
+                let length = (total * tick_rate / turns).max(1);
+                let target = angle.turn % turns * length + angle.passed * length / angle.length;
                 let mut time = 0;
                 for n in 0..count {
                     time += interval(n).max(0) as u128 * tick_rate;

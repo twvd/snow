@@ -2,13 +2,13 @@
 //! Raw capture and solved flux format
 //! https://applesaucefdc.com/a2r/
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use super::turn::convert_turn;
-use crate::flux::{FluxTicks, NS_PER_TICK};
-use crate::{Floppy, FloppyBitData, FloppyType, OriginalTrackType, TrackLength};
+use super::turn::{Capture, convert_turns};
+use crate::flux::NS_PER_TICK;
+use crate::{FloppyBitData, FloppyType, OriginalTrackType};
 
 use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
@@ -99,14 +99,9 @@ impl A2RCapture {
     }
 }
 
-/// Gets the flux transitions of one turn of an A2R timing capture, which runs on past a turn
-/// (see `convert_turn()`). `ps_per_tick` is the length of its ticks in picoseconds and `turn` the
-/// ticks from its start to the index (0: unknown, the whole capture is taken).
-pub(super) fn read_capture_turn(
-    capture: &[u8],
-    ps_per_tick: u64,
-    turn: u64,
-) -> Result<Vec<FluxTicks>> {
+/// Reads the times between the flux transitions of an A2R timing capture, in its ticks: a byte
+/// of 255 adds to the next one
+pub(super) fn read_capture_intervals(capture: &[u8]) -> Vec<u64> {
     let mut intervals = vec![];
     let mut pulse = 0;
     for &b in capture {
@@ -116,7 +111,25 @@ pub(super) fn read_capture_turn(
             pulse = 0;
         }
     }
-    convert_turn(&intervals, turn, ps_per_tick, NS_PER_TICK as u64 * 1000)
+    intervals
+}
+
+/// Puts the captures of each track on its track, as flux: all their whole turns (see
+/// `convert_turns()`). `ps_per_tick` is the length of their ticks in picoseconds.
+pub(super) fn put_captures(
+    img: &mut FloppyBitData,
+    tracks: &BTreeMap<(usize, usize), Vec<Capture>>,
+    ps_per_tick: u64,
+) -> Result<()> {
+    for (&(side, track), captures) in tracks {
+        img.origtracktype[side][track] = OriginalTrackType::RawFlux;
+        let (transitions, turns) = convert_turns(captures, ps_per_tick, NS_PER_TICK as u64 * 1000)?;
+        for transition in transitions {
+            img.push_flux(side, track, transition);
+        }
+        img.set_flux_turns(side, track, turns);
+    }
+    Ok(())
 }
 
 /// Applesauce A2R v2.x image file loader
@@ -156,7 +169,7 @@ impl FloppyImageLoader for A2Rv2 {
                     while let A2RCaptureEntry::Capture(capture) =
                         A2RCaptureEntry::read(&mut cursor)?
                     {
-                        if capture.capture_type != A2RCaptureType::Timing {
+                        if capture.capture_type == A2RCaptureType::Bits {
                             continue;
                         }
 
@@ -204,22 +217,19 @@ impl FloppyImageLoader for A2Rv2 {
             img.set_metadata(k, v);
         }
 
+        // The timing captures of each track, in the order of the file. The loop point is the
+        // index, in ticks of 125 ns (A2R 2 reference, STRM chunk).
+        let mut tracks: BTreeMap<_, Vec<Capture>> = BTreeMap::new();
         for capture in captures {
-            let side = capture.get_side();
-            let track = capture.get_track();
-            if let TrackLength::Transitions(t) = img.get_track_length(side, track)
-                && t > 0
-            {
-                // Multiple captures encountered, we just use the first and hope it's good.
-                continue;
-            }
-            img.origtracktype[side][track] = OriginalTrackType::RawFlux;
-            // The loop point is in ticks of 125 ns (A2R 2 reference, STRM chunk)
-            let turn = read_capture_turn(&capture.capture, 125_000, u64::from(capture.loop_point))?;
-            for transition in turn {
-                img.push_flux(side, track, transition);
-            }
+            tracks
+                .entry((capture.get_side(), capture.get_track()))
+                .or_default()
+                .push(Capture {
+                    intervals: read_capture_intervals(&capture.capture),
+                    turn: u64::from(capture.loop_point),
+                });
         }
+        put_captures(&mut img, &tracks, 125_000)?;
 
         Ok(img)
     }
@@ -228,62 +238,36 @@ impl FloppyImageLoader for A2Rv2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flux::FluxTicks;
 
-    /// A turn of `count` pseudo-random intervals of 16 to 47 ticks
-    fn make_turn(count: usize) -> Vec<u8> {
+    #[test]
+    fn long_intervals_carry_over_bytes_of_255() {
+        assert_eq!(
+            read_capture_intervals(&[20, 255, 10, 255, 255, 0, 30]),
+            [20, 265, 510, 30]
+        );
+    }
+
+    #[test]
+    fn captures_at_another_resolution() {
+        // 62.5 ns ticks: half as many flux ticks, rounded over the turn and not interval by interval
         let mut seed = 1u32;
-        (0..count)
+        let once: Vec<u64> = (0..6000)
             .map(|_| {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-                16 + (seed >> 16) as u8 % 32
+                16 + u64::from(seed >> 16) % 32
             })
-            .collect()
-    }
-
-    /// A capture of a turn and a half, as bytes
-    fn make_capture(turn: &[u8]) -> Vec<u8> {
-        turn.iter()
-            .chain(&turn[..turn.len() / 2])
-            .copied()
-            .collect()
-    }
-
-    fn sum_ticks(turn: &[u8]) -> u64 {
-        turn.iter().map(|&t| u64::from(t)).sum()
-    }
-
-    #[test]
-    fn capture_turn_ends_where_the_capture_repeats() {
-        let turn = make_turn(6000);
-        let capture = make_capture(&turn);
-        let ticks = sum_ticks(&turn);
-        // An index a few cells off either way
-        for index in [ticks - 70, ticks, ticks + 70] {
-            let got = read_capture_turn(&capture, 125_000, index).unwrap();
-            let expected: Vec<FluxTicks> = turn[1..]
-                .iter()
-                .chain(&turn[..1])
-                .map(|&t| FluxTicks::from(t))
-                .collect();
-            assert_eq!(got, expected);
-        }
-    }
-
-    #[test]
-    fn capture_turn_at_another_resolution() {
-        // 62.5 ns ticks: half as many flux ticks, rounded over the turn and not interval by interval
-        let turn = make_turn(6000);
-        let ticks = sum_ticks(&turn);
-        let got = read_capture_turn(&make_capture(&turn), 62_500, ticks).unwrap();
-        assert_eq!(got.len(), turn.len());
+            .collect();
+        let intervals = once.repeat(2);
+        let turn: u64 = once.iter().sum();
+        let mut tracks = BTreeMap::new();
+        tracks.insert((0, 0), vec![Capture { intervals, turn }]);
+        let mut img = FloppyBitData::new_empty(FloppyType::Mac400K, "");
+        put_captures(&mut img, &tracks, 62_500).unwrap();
+        let got: Vec<FluxTicks> = (0..6000)
+            .map(|i| img.get_track_transition(0, 0, i))
+            .collect();
         let total: FluxTicks = got.iter().sum();
-        assert!(u64::try_from(total).unwrap().abs_diff(ticks / 2) <= 1);
-    }
-
-    #[test]
-    fn capture_without_index_is_taken_whole() {
-        let turn = make_turn(1000);
-        let got = read_capture_turn(&make_capture(&turn), 125_000, 0).unwrap();
-        assert_eq!(got.len(), 1500);
+        assert!(u64::try_from(total).unwrap().abs_diff(turn / 2) <= 1);
     }
 }

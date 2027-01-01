@@ -2,12 +2,13 @@
 //! Raw capture and solved flux format
 //! https://applesaucefdc.com/a2r/
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use super::a2r2::read_capture_turn;
-use crate::{FloppyBitData, FloppyType, OriginalTrackType};
+use super::a2r2::{put_captures, read_capture_intervals};
+use super::turn::Capture;
+use crate::{FloppyBitData, FloppyType};
 
 use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
@@ -169,7 +170,7 @@ impl FloppyImageLoader for A2Rv3 {
                     while let A2RCaptureEntry::Capture(capture) =
                         A2RCaptureEntry::read(&mut cursor)?
                     {
-                        if capture.capture_type != A2RCaptureType::Timing {
+                        if capture.capture_type == A2RCaptureType::Bits {
                             continue;
                         }
 
@@ -217,22 +218,24 @@ impl FloppyImageLoader for A2Rv3 {
             img.set_metadata(k, v);
         }
 
+        // The timing captures of each track, in the order of the file. The turn ends at the index
+        // signal after the hard sectors (A2R 3 reference, RWCP chunk).
+        let mut tracks: BTreeMap<_, Vec<Capture>> = BTreeMap::new();
         for capture in captures {
-            let side = capture.get_side();
-            let track = capture.get_track();
-            img.origtracktype[side][track] = OriginalTrackType::RawFlux;
-            // The turn ends at the index signal after the hard sectors (A2R 3 reference, RWCP chunk)
             let index = capture
                 .indices
                 .get(usize::from(info.hard_sectors))
                 .copied()
                 .unwrap_or(0);
-            let turn =
-                read_capture_turn(&capture.capture, u64::from(resolution), u64::from(index))?;
-            for transition in turn {
-                img.push_flux(side, track, transition);
-            }
+            tracks
+                .entry((capture.get_side(), capture.get_track()))
+                .or_default()
+                .push(Capture {
+                    intervals: read_capture_intervals(&capture.capture),
+                    turn: u64::from(index),
+                });
         }
+        put_captures(&mut img, &tracks, u64::from(resolution))?;
 
         Ok(img)
     }
