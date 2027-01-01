@@ -662,7 +662,11 @@ impl MacIIBus {
             }
             11 => {
                 let hold = self.swim.hold(&self.native_clock);
-                let w = self.native_clock.scale_dev_waits(w, 1 + hold);
+                if hold > 0 {
+                    return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
+                }
+                self.swim.record_access(&self.native_clock);
+                let w = self.native_clock.scale_dev_waits(w, 1);
                 bus_access_byte(acc, w, self, Self::swim_read, Self::swim_write)
             }
             // Expansion area

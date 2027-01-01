@@ -812,7 +812,14 @@ impl Quadra800Bus {
                 self.scc_ready = now + hold + SCC_RECOVERY;
                 hold
             }
-            Recovery::Swim => self.swim_hold(now),
+            Recovery::Swim => {
+                let hold = self.swim_hold(now);
+                if hold > 0 {
+                    return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
+                }
+                self.record_swim_access(now);
+                0
+            }
         };
         let w = self
             .native_clock
@@ -820,17 +827,20 @@ impl Quadra800Bus {
         bus_access_long(acc, w, self, Self::io_read, Self::io_write)
     }
 
-    /// Native ticks a SWIM access starting at `now` is held for: IOSB's own
-    /// recovery, the ISM's (Swim::ism_recovery(), with FCLK taken as C16M), or
-    /// when overclocking what Swim::hold() needs
-    fn swim_hold(&mut self, now: Ticks) -> Ticks {
-        let ism = (self.swim.ism_recovery() * BUS_FREQUENCY).div_ceil(C16M_FREQUENCY);
-        let hold = self
-            .swim_ready
+    /// Native ticks a SWIM access presented at `now` has to be held back for:
+    /// IOSB's own recovery, the ISM's (Swim::ism_recovery(), with FCLK taken
+    /// as C16M), or when overclocking what Swim::hold() needs
+    fn swim_hold(&self, now: Ticks) -> Ticks {
+        self.swim_ready
             .saturating_sub(now)
-            .max(self.swim.hold(&self.native_clock));
-        self.swim_ready = now + hold + SWIM_RECOVERY.max(ism);
-        hold
+            .max(self.swim.hold(&self.native_clock))
+    }
+
+    /// Records a SWIM access that goes ahead at `now`, for swim_hold()
+    fn record_swim_access(&mut self, now: Ticks) {
+        let ism = (self.swim.ism_recovery() * BUS_FREQUENCY).div_ceil(C16M_FREQUENCY);
+        self.swim_ready = now + SWIM_RECOVERY.max(ism);
+        self.swim.record_access(&self.native_clock);
     }
 
     /// A pseudo-DMA access to the 53C96. IOSB holds the cycle off until DREQ,

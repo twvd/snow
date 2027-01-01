@@ -761,23 +761,31 @@ impl Lc475Bus {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
         };
-        let hold = if swim { self.swim_hold() } else { 0 };
-        let w = self
-            .native_clock
-            .scale_dev16_waits(w, IO_BUS_WAITS + waits + hold);
+        if swim {
+            let now = self.native_clock.c16m_ticks();
+            let hold = self.swim_hold(now);
+            if hold > 0 {
+                return BusResponse::Stall(self.native_clock.scale_dev16_waits(0, hold));
+            }
+            self.record_swim_access(now);
+        }
+        let w = self.native_clock.scale_dev16_waits(w, IO_BUS_WAITS + waits);
         bus_access_long(acc, w, self, Self::io_read, Self::io_write)
     }
 
-    /// C16M ticks a SWIM access is held for, called after device16_sync(). FCLK
-    /// is taken as C16M.
-    fn swim_hold(&mut self) -> Ticks {
-        let now = self.native_clock.c16m_ticks();
-        let hold = self
-            .swim_ready
+    /// C16M ticks a SWIM access presented at `now` has to be held back for,
+    /// called after device16_sync(): the ISM's recovery (Swim::ism_recovery(),
+    /// with FCLK taken as C16M), or when overclocking what Swim::hold16() needs
+    fn swim_hold(&self, now: Ticks) -> Ticks {
+        self.swim_ready
             .saturating_sub(now)
-            .max(self.swim.hold16(&self.native_clock));
-        self.swim_ready = now + hold + self.swim.ism_recovery();
-        hold
+            .max(self.swim.hold16(&self.native_clock))
+    }
+
+    /// Records a SWIM access that goes ahead at `now`, for swim_hold()
+    fn record_swim_access(&mut self, now: Ticks) {
+        self.swim_ready = now + self.swim.ism_recovery();
+        self.swim.record_access16(&self.native_clock);
     }
 
     /// An access to the expansion slot, on the I/O bus: the slot isn't

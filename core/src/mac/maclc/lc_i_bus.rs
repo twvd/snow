@@ -708,14 +708,18 @@ impl LcIBus {
             .swim_ready
             .saturating_sub(now)
             .max(self.swim.hold(&self.native_clock));
+        if hold > 0 {
+            return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
+        }
+        self.swim.record_access(&self.native_clock);
         // FCLK is C16M
         let recovery = (self.swim.ism_recovery() * self.bus_frequency()).div_ceil(C16M_FREQUENCY);
         if recovery > 0 {
-            self.swim_ready = now + hold + recovery.max(v8::SWIM_INTERVAL);
+            self.swim_ready = now + recovery.max(v8::SWIM_INTERVAL);
         }
         let w = self
             .native_clock
-            .scale_dev_waits(w, self.io_waits(offset, acc.write) + hold);
+            .scale_dev_waits(w, self.io_waits(offset, acc.write));
         bus_access_byte(
             acc,
             w,

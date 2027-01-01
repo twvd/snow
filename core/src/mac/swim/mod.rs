@@ -425,12 +425,13 @@ impl Swim {
         *self = fresh;
     }
 
-    /// Native ticks an access is held for, called after device_sync(). When
-    /// overclocking, the CPU runs the code between two accesses faster than
-    /// the real hardware: the accesses are held to be at least
-    /// OVERCLOCK_ACCESS_INTERVAL_NS apart. Without overclocking, nothing is
-    /// held.
-    pub fn hold<const C16M: bool>(&mut self, clock: &NativeClock<C16M>) -> Ticks {
+    /// Native ticks an access has to be held back for, called after
+    /// device_sync(). When overclocking, the CPU runs the code between two
+    /// accesses faster than the real hardware: the accesses are held to be at
+    /// least OVERCLOCK_ACCESS_INTERVAL_NS apart. Without overclocking, nothing
+    /// is held. The bus stalls the access for this time, then calls
+    /// record_access() when it goes ahead.
+    pub fn hold<const C16M: bool>(&self, clock: &NativeClock<C16M>) -> Ticks {
         if !clock.is_overclocking() {
             return 0;
         }
@@ -439,8 +440,8 @@ impl Swim {
     }
 
     /// The same as hold(), for a SWIM clocked by C16M: C16M ticks an access
-    /// is held for, called after device16_sync()
-    pub fn hold16(&mut self, clock: &NativeClock) -> Ticks {
+    /// has to be held back for, called after device16_sync()
+    pub fn hold16(&self, clock: &NativeClock) -> Ticks {
         if !clock.is_overclocking() {
             return 0;
         }
@@ -448,11 +449,23 @@ impl Swim {
         self.hold_at(clock.c16m_ticks(), C16M_FREQUENCY)
     }
 
-    fn hold_at(&mut self, now: Ticks, frequency: Ticks) -> Ticks {
+    fn hold_at(&self, now: Ticks, frequency: Ticks) -> Ticks {
         let interval = (frequency * OVERCLOCK_ACCESS_INTERVAL_NS).div_ceil(1_000_000_000);
-        let hold = (self.last_access + interval).saturating_sub(now);
-        self.last_access = now + hold;
-        hold
+        (self.last_access + interval).saturating_sub(now)
+    }
+
+    /// Records an access that goes ahead now, for hold()
+    pub fn record_access<const C16M: bool>(&mut self, clock: &NativeClock<C16M>) {
+        if clock.is_overclocking() {
+            self.last_access = clock.native_ticks();
+        }
+    }
+
+    /// Records an access that goes ahead now, for hold16()
+    pub fn record_access16(&mut self, clock: &NativeClock) {
+        if clock.is_overclocking() {
+            self.last_access = clock.c16m_ticks();
+        }
     }
 
     fn get_selected_drive_idx(&self) -> usize {

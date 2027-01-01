@@ -743,7 +743,10 @@ impl CompactMacBus {
             // On the lower byte lane, at odd addresses
             Region::Iwm => {
                 let hold = self.swim.hold(&self.native_clock);
-                let w = self.native_clock.scale_dev_waits(w, hold);
+                if hold > 0 {
+                    return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
+                }
+                self.swim.record_access(&self.native_clock);
                 bus_access_byte_lane::<2, 1, _, _>(acc, w, self, Self::iwm_read, Self::iwm_write)
             }
             _ => unreachable!(),

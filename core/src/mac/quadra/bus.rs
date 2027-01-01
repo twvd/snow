@@ -575,14 +575,14 @@ impl Quadra700Bus {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
         };
-        let hold = if swim {
-            self.swim.hold16(&self.native_clock)
-        } else {
-            0
-        };
-        let w = self
-            .native_clock
-            .scale_dev16_waits(w, IO_BUS_WAITS + waits + hold);
+        if swim {
+            let hold = self.swim.hold16(&self.native_clock);
+            if hold > 0 {
+                return BusResponse::Stall(self.native_clock.scale_dev16_waits(0, hold));
+            }
+            self.swim.record_access16(&self.native_clock);
+        }
+        let w = self.native_clock.scale_dev16_waits(w, IO_BUS_WAITS + waits);
         bus_access_long(acc, w, self, Self::io_read, Self::io_write)
     }
 
