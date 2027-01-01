@@ -210,6 +210,12 @@ have the same address: a DHCP server gives both the same IP address, and they ge
   When its packets come in, the adapter's menu shows 'Another machine on the network uses this address'.
 - 'New address' in the adapter's menu gives it a new random address. The emulated Mac takes its address from the
   adapter when it starts: restart it to use the new one, and save the workspace to keep it.
+- 'Set address' in the adapter's menu gives it an address of your choice, typed as six hexadecimal numbers
+  (`08:00:07:12:34:56`). Use it to keep an address your DHCP server reserves an IP address for, so that the emulated
+  Mac gets the same IP address every time, or to move a machine to another computer with its address. Snow refuses an
+  address that another adapter of the machine or another Snow on the computer has, and warns when the first three
+  numbers aren't the prefix of the adapter's maker: the Mac's network driver may refuse the address. Restart the
+  emulated Mac to use it, and save the workspace to keep it.
 
 ### Using tap interfaces (Linux and Windows)
 

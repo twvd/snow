@@ -90,6 +90,8 @@ pub enum EmulatorCommand {
     EthernetSetLink(String, String, EthernetLinkType),
     /// Gives the Ethernet adapter in a slot a new random address
     EthernetNewAddress(String, String),
+    /// Gives the Ethernet adapter in a slot this address
+    EthernetSetAddress(String, String, [u8; 6]),
     /// Gives the machine's NAT gateway another network. The adapters on a NAT link move to it,
     /// and their connections drop.
     SetNatConfig(NatConfig),

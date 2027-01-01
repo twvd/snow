@@ -319,6 +319,9 @@ pub struct SnowGui {
     /// The host interfaces vmnet can bridge onto, and when they were looked up
     #[cfg(all(feature = "ethernet_vmnet", target_os = "macos"))]
     vmnet_interfaces: (Option<std::time::Instant>, Vec<String>),
+    /// The address typed in an Ethernet adapter's menu, for 'Set address'
+    #[cfg(feature = "ethernet")]
+    eth_address_input: String,
     record_dialog: SnowFileDialog,
     model_dialog: ModelSelectionDialog,
     model_dialog_prefill_pending: bool,
@@ -590,6 +593,8 @@ impl SnowGui {
             host_dns: (None, None),
             #[cfg(all(feature = "ethernet_vmnet", target_os = "macos"))]
             vmnet_interfaces: (None, Vec::new()),
+            #[cfg(feature = "ethernet")]
+            eth_address_input: String::new(),
             model_dialog: Default::default(),
             model_dialog_prefill_pending: false,
             about_dialog: AboutDialog::new(&cc.egui_ctx),
@@ -1903,6 +1908,34 @@ impl SnowGui {
             .clicked()
         {
             self.emu.new_eth_address(bus, slot);
+        }
+        ui.horizontal(|ui| {
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.eth_address_input)
+                    .hint_text("08:00:07:12:34:56")
+                    .desired_width(130.0),
+            );
+            let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let parsed = snow_core::devices::parse_ethernet_address(&self.eth_address_input);
+            let set = ui
+                .add_enabled(parsed.is_ok(), egui::Button::new("Set address"))
+                .on_hover_text(
+                    "Gives the adapter this address, for example the one your DHCP server \
+                     keeps an IP address for. The Mac uses it once it restarts; save the \
+                     workspace to keep it.",
+                )
+                .clicked();
+            if let Ok(mac) = parsed
+                && (set || entered)
+            {
+                self.emu.set_eth_address(bus, slot, mac);
+                self.eth_address_input.clear();
+            }
+        });
+        if !self.eth_address_input.trim().is_empty()
+            && let Err(e) = snow_core::devices::parse_ethernet_address(&self.eth_address_input)
+        {
+            ui.weak(e.to_string());
         }
         ui.separator();
 

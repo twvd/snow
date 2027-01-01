@@ -16,6 +16,8 @@ use crate::debuggable::{DebuggableProperties, DebuggableProperty};
 #[cfg(feature = "printer")]
 use crate::devices::PrinterConfig;
 use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
+#[cfg(feature = "ethernet")]
+use crate::devices::format_mac;
 use crate::devices::{
     Bus, BusKind, BusOps, CdromConfig, Device, DeviceConfig, DeviceModel, DisplayHandle,
     EthernetFunction, FloppyFunction, FloppyInfo, FunctionConfig, FunctionInfo, FunctionMut,
@@ -753,11 +755,71 @@ impl Emulator {
             bail!("The device in this slot is no Ethernet adapter");
         };
         let mac = self.free_ethernet_address(info.oui);
+        self.give_ethernet_address(bus, slot, mac)?;
+        Ok(mac)
+    }
+
+    /// Gives the Ethernet adapter in a slot the address `mac`, which no other adapter of the
+    /// machine may have, nor another Snow on this computer. Ok with a warning when the prefix
+    /// isn't its maker's: the Mac's driver may refuse it.
+    #[cfg(feature = "ethernet")]
+    pub(super) fn set_ethernet_address(
+        &mut self,
+        bus: &str,
+        slot: &str,
+        mac: [u8; 6],
+    ) -> Result<Option<String>> {
+        let device = self
+            .bus_ops(bus)
+            .context("This machine has no such bus")?
+            .device(slot)
+            .context("There is no device in this slot")?;
+        let FunctionInfo::Ethernet(info) = device.info().function else {
+            bail!("The device in this slot is no Ethernet adapter");
+        };
+        if self.ethernet_in(bus, slot)?.status().mac == mac {
+            return Ok(None);
+        }
+        for other_bus in self.buses() {
+            for other_slot in &other_bus.slots {
+                if let Ok(FunctionMut::Ethernet(other)) =
+                    self.device_function(&other_bus.id, &other_slot.id)
+                    && other.status().mac == mac
+                {
+                    bail!(
+                        "Another adapter of this machine has the address {}",
+                        format_mac(mac)
+                    );
+                }
+            }
+        }
+        if !crate::net::address_claim::claim(mac) {
+            bail!(
+                "Another Snow on this computer uses the address {}",
+                format_mac(mac)
+            );
+        }
+        self.give_ethernet_address(bus, slot, mac)?;
+        Ok((mac[..3] != info.oui).then(|| {
+            format!(
+                "{} isn't the prefix of this adapter's maker ({:02x}:{:02x}:{:02x}): the Mac's \
+                 driver may refuse the address",
+                &format_mac(mac)[..8],
+                info.oui[0],
+                info.oui[1],
+                info.oui[2]
+            )
+        }))
+    }
+
+    /// Gives the Ethernet adapter in a slot an address this Snow holds
+    #[cfg(feature = "ethernet")]
+    fn give_ethernet_address(&mut self, bus: &str, slot: &str, mac: [u8; 6]) -> Result<()> {
         let ethernet = self.ethernet_in(bus, slot)?;
         let old = ethernet.status().mac;
         ethernet.set_mac(mac)?;
         crate::net::address_claim::release(old);
-        Ok(mac)
+        Ok(())
     }
 
     /// Gives the device in a slot what a Config can change on a device that exists: the link
@@ -2058,6 +2120,31 @@ mod tests {
         };
         assert_eq!(ethernet.mac, renewed);
 
+        // An address of one's own: not one another Snow uses, with a warning for a prefix
+        // that isn't the maker's
+        assert!(emu.set_ethernet_address(bus_id::SCSI, "4", mac).is_err());
+        let chosen = [0x00, 0x80, 0x19, 0xfd, 0x00, std::process::id() as u8];
+        assert_eq!(
+            emu.set_ethernet_address(bus_id::SCSI, "4", chosen).unwrap(),
+            None
+        );
+        let FunctionStatus::Ethernet(ethernet) = status(&mut emu, "4") else {
+            panic!("An Ethernet adapter has the Ethernet function");
+        };
+        assert_eq!(ethernet.mac, chosen);
+        let apple = [0x08, 0x00, 0x07, 0xfd, 0x00, std::process::id() as u8];
+        assert!(
+            emu.set_ethernet_address(bus_id::SCSI, "4", apple)
+                .unwrap()
+                .is_some()
+        );
+        for own in [renewed, chosen, apple] {
+            let _ = std::fs::remove_file(lock_file.with_file_name(format!(
+                "snow-ethernet-{}.lock",
+                format_mac(own).replace(':', "")
+            )));
+        }
+
         drop(other);
         let _ = std::fs::remove_file(lock_file);
     }
@@ -3101,12 +3188,4 @@ mod tests {
         next.set_floppies(emu.take_floppies()).unwrap();
         assert_eq!(next.floppies.kept().len(), 1);
     }
-}
-
-/// An Ethernet address as people write it
-pub fn format_mac(mac: [u8; 6]) -> String {
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    )
 }

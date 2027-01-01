@@ -99,9 +99,67 @@ pub fn new_ethernet_address(oui: [u8; 3], taken: &[[u8; 6]]) -> [u8; 6] {
     }
 }
 
+/// An Ethernet address as people write it
+pub fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// An Ethernet address as people write it: six hexadecimal numbers, with ':' or '-' between
+/// them. A multicast address is no adapter's.
+pub fn parse_ethernet_address(text: &str) -> anyhow::Result<[u8; 6]> {
+    use anyhow::{Context, bail};
+
+    let parts: Vec<&str> = text.trim().split([':', '-']).collect();
+    if parts.len() != 6 {
+        bail!("An Ethernet address has six numbers, as in 08:00:07:12:34:56");
+    }
+    let mut mac = [0; 6];
+    for (byte, part) in mac.iter_mut().zip(parts) {
+        if part.is_empty() || part.len() > 2 {
+            bail!("'{part}' is no number of an Ethernet address: 00 to ff");
+        }
+        *byte = u8::from_str_radix(part, 16)
+            .with_context(|| format!("'{part}' is no number of an Ethernet address: 00 to ff"))?;
+    }
+    if mac[0] & 1 != 0 {
+        bail!("This is a multicast address, which no adapter can have");
+    }
+    if mac == [0; 6] {
+        bail!("No adapter can have the address 00:00:00:00:00:00");
+    }
+    Ok(mac)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ethernet_addresses_as_people_write_them() {
+        assert_eq!(
+            parse_ethernet_address(" 08:00:07:a1:B2:3c ").unwrap(),
+            [0x08, 0x00, 0x07, 0xa1, 0xb2, 0x3c]
+        );
+        assert_eq!(
+            parse_ethernet_address("0-5-2-0-0-1").unwrap(),
+            [0x00, 0x05, 0x02, 0, 0, 1]
+        );
+        for wrong in [
+            "",
+            "08:00:07:12:34",
+            "08:00:07:12:34:56:78",
+            "08:00:07:12:34:5g",
+            "08:00:07:12:34:567",
+            "08::07:12:34:56",
+            "09:00:07:12:34:56",
+            "00:00:00:00:00:00",
+        ] {
+            assert!(parse_ethernet_address(wrong).is_err(), "{wrong}");
+        }
+    }
     use crate::devices::{CdromConfig, HardDiskConfig};
 
     #[test]

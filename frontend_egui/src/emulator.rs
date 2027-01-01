@@ -1807,6 +1807,22 @@ impl EmulatorState {
             .unwrap();
     }
 
+    /// Gives the Ethernet adapter in a slot this address
+    #[cfg(feature = "ethernet")]
+    pub fn set_eth_address(&self, bus: &str, slot: &str, mac: [u8; 6]) {
+        let Some(ref sender) = self.cmdsender else {
+            return;
+        };
+
+        sender
+            .send(EmulatorCommand::EthernetSetAddress(
+                bus.to_string(),
+                slot.to_string(),
+                mac,
+            ))
+            .unwrap();
+    }
+
     #[cfg(feature = "ethernet")]
     pub fn start_ethernet_capture<P: AsRef<std::path::Path>>(
         &self,
