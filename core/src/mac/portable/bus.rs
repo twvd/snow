@@ -773,7 +773,7 @@ impl Bus<Address, Byte> for MacPortableBus {
         self.asc.reset();
         self.mouse_ready = false;
         self.normandy.reset();
-        Ok(false)
+        Ok(true)
     }
 
     fn localtalk_poll_needed(&self) -> bool {
