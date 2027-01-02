@@ -237,6 +237,10 @@ impl Normandy {
     pub(crate) fn berr_cancel(&mut self) {
         self.berr_at = None;
     }
+
+    pub(crate) fn clock_stopped(&self) -> bool {
+        self.ram_config.stop_clock()
+    }
 }
 
 impl BusMember<Address> for Normandy {

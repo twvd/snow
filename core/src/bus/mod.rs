@@ -45,6 +45,11 @@ pub trait Bus<TA: PrimInt + WrappingAdd, TD: PrimInt>: Tickable {
     fn localtalk_poll_needed(&self) -> bool {
         false
     }
+
+    /// When the CPU clock is stopped
+    fn cpu_clock_stopped(&self) -> bool {
+        false
+    }
 }
 
 /// Inspectable provides an interface to debugging/memory views.

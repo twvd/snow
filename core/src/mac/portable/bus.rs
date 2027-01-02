@@ -780,6 +780,10 @@ impl Bus<Address, Byte> for MacPortableBus {
         self.scc.localtalk_poll_needed(SccCh::B)
     }
 
+    fn cpu_clock_stopped(&self) -> bool {
+        self.normandy.clock_stopped()
+    }
+
     fn cpu_tick(&mut self, ticks: Ticks) -> Result<()> {
         // This is called from the CPU per bus access (fine-grained).
         // The power manager needs accuracy beyond instruction granularity.
