@@ -4,7 +4,6 @@
 //! SLIM card system.
 
 use crate::bus::{Address, BusMember};
-use crate::dbgprop_udec;
 use crate::debuggable::{Debuggable, DebuggableProperties};
 use crate::tickable::{Tickable, Ticks};
 use anyhow::Result;
@@ -15,8 +14,11 @@ use serde::{Deserialize, Serialize};
 const IDLE_WAITS: Ticks = 64;
 /// Wait states of a slot access until its DTACK delay is loaded
 const SLOT_UNLOADED_WAITS: Ticks = 17;
+/// Clocks per tick of the bus error timer
 const BERR_PERIOD: Ticks = 16;
+/// Timer ticks until a bus error
 const BERR_PERIODS: Ticks = 240;
+/// Clocks from the last timer tick to the end of the cycle
 const BERR_END: Ticks = 6;
 /// Clocks from a tick of the VIA clock to the end of a VIA access
 pub const VIA_END: Ticks = 13;
@@ -108,7 +110,10 @@ pub struct Normandy {
     berr_at: Option<Ticks>,
 }
 
+/// Wait states of a cycle that starts at `now`, takes at least `min` clocks
+/// and ends `end` clocks into a period of `period` clocks
 const fn waits_until(now: Ticks, min: Ticks, period: Ticks, end: Ticks) -> Ticks {
+    // A bus cycle without wait states takes 4 clocks
     min - 4 + (period + end - (now + min) % period) % period
 }
 
@@ -203,6 +208,7 @@ impl Normandy {
             0xF9_0000..=0xF9_FFFF => Some(2),
             // Video
             0xFA_0000..=0xFA_FFFF => {
+                // 8 to 17 clocks
                 Some(waits_until(now, 8, 16, 0).min(waits_until(now, 8, 16, 6)))
             }
             // ASC
@@ -213,6 +219,7 @@ impl Normandy {
             0xFD_0000..=0xFD_FFFF => Some(4),
             // Normandy registers
             0xFE_0000..=0xFE_FFFF => Some(1),
+            // Autovector range, ends with E clock
             0xFF_0000..=0xFF_FFFF => Some(waits_until(now, 9, 10, 0)),
             _ => None,
         }
@@ -224,6 +231,7 @@ impl Normandy {
         5 - timing as Ticks
     }
 
+    /// Clocks left until the bus error fires
     pub(crate) fn berr_wait(&mut self, now: Ticks) -> Option<Ticks> {
         let end = now - now % BERR_PERIOD + BERR_PERIODS * BERR_PERIOD + BERR_END;
         let left = self.berr_at.get_or_insert(end).saturating_sub(now);
@@ -234,6 +242,7 @@ impl Normandy {
         Some(left)
     }
 
+    /// Cancel the bus error time-out for a cycle that was acknowledged
     pub(crate) fn berr_cancel(&mut self) {
         self.berr_at = None;
     }
@@ -343,12 +352,16 @@ impl Tickable for Normandy {
 impl Debuggable for Normandy {
     fn get_debug_properties(&self) -> DebuggableProperties {
         use crate::dbgprop_bool;
+        use crate::dbgprop_byte_bin;
+        use crate::dbgprop_udec;
         use crate::debuggable::*;
 
         vec![
+            dbgprop_bool!("Overlay", self.overlay),
             dbgprop_bool!("Idle", self.idle_speed),
             dbgprop_udec!("Slot 1 Wait States", self.slim1_wait),
             dbgprop_udec!("Slot 2 Wait States", self.slim2_wait),
+            dbgprop_byte_bin!("RAM config", self.ram_config.0),
         ]
     }
 }
