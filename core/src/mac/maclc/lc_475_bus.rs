@@ -636,7 +636,7 @@ impl Lc475Bus {
             // PrimeTime registers
             0x0001_8000..=0x0001_9FFF => Some(self.primetime_regs[Self::primetime_reg(addr)]),
             // SWIM
-            0x0001_E000..=0x0001_FFFF => Some(Self::dev_read(addr, self.swim.read(addr))),
+            0x0001_E000..=0x0001_FFFF => Some(self.swim.read_on_bus(addr, Self::OPENBUS)),
             _ => None,
         }
     }

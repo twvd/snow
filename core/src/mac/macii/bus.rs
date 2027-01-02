@@ -620,7 +620,7 @@ impl MacIIBus {
     }
 
     fn swim_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
-        Some(Self::dev_read(addr, self.swim.read(addr)).into())
+        Some(self.swim.read_on_bus(addr, Self::OPENBUS).into())
     }
 
     fn swim_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {

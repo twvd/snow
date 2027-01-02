@@ -195,12 +195,17 @@ impl Swim {
         }
     }
 
-    /// Read on the bus
-    pub(super) fn iwm_read(&mut self, addr: Address) -> Option<u8> {
-        // Only the lower 8-bits of the databus are connected to IWM.
-        // Assume the upper 8 bits are undefined.
+    /// A read on a bus that gives no timing: the register that the state selects, with A0 (A9
+    /// here) low. With A0 high, the IWM leaves the bus undriven, and writes the register with
+    /// `bus` when L6 and L7 are set (see `Swim::read_in_cycle()`).
+    pub(super) fn iwm_read(&mut self, addr: Address, bus: u8) -> Option<u8> {
         self.iwm_access(addr);
-        Some(self.iwm_read_register(false))
+        if addr & (1 << 9) == 0 {
+            Some(self.iwm_read_register(false))
+        } else {
+            self.iwm_write_register(bus);
+            None
+        }
     }
 
     /// The register that the state selects, as read on the bus. `timed`: the controller
@@ -264,10 +269,14 @@ impl Swim {
         self.chip.datareg
     }
 
+    /// A write on a bus that gives no timing. With A0 (A9 here) low, it writes no register:
+    /// the IWM drives the one the state selects onto the bus.
     pub(super) fn iwm_write(&mut self, addr: Address, value: Byte) {
         // UDS/LDS are not connected to IWM, so ignore the lower address bit here.
         self.iwm_access(addr);
-        self.iwm_write_register(value);
+        if addr & (1 << 9) != 0 {
+            self.iwm_write_register(value);
+        }
     }
 
     /// Writes the register that the state selects
@@ -703,6 +712,22 @@ mod tests {
     }
 
     #[test]
+    fn a0_decides_whether_an_access_reads_or_writes() {
+        const Q6H: Address = 13 << 9;
+        const Q7L: Address = 14 << 9;
+        const Q7H: Address = 15 << 9;
+        const CA0L: Address = 0;
+
+        let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
+        // A read with A0 high that sets L7 with L6 set writes the mode with the bus value
+        swim.read(Q6H);
+        assert_eq!(swim.read_on_bus(Q7H, 0x1F), 0x1F);
+        // A write with A0 low writes nothing, with L6 and L7 still set
+        swim.write(CA0L, 0x17);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x1F, 0x1F);
+    }
+
+    #[test]
     fn motor_on_held_by_timer() {
         const Q6H: Address = 13 << 9;
         const Q7L: Address = 14 << 9;
@@ -714,18 +739,22 @@ mod tests {
         swim.read(ENABLE);
         swim.read(DISABLE);
         swim.read(Q7L);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x20);
+        swim.read(Q6H);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x20, 0x20);
         swim.tick((1 << 23) + 1, ()).unwrap();
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x00);
+        swim.read(Q6H);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x20, 0x00);
 
         // With LATCH set, the timer runs for half a millisecond
         swim.write(MODE, 0x01);
         swim.read(Q7L);
         swim.read(ENABLE);
         swim.read(DISABLE);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x20);
+        swim.read(Q6H);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x20, 0x20);
         swim.tick(16_000_000 / 2000 + 1, ()).unwrap();
-        assert_eq!(swim.read(Q6H).unwrap() & 0x20, 0x00);
+        swim.read(Q6H);
+        assert_eq!(swim.read(Q7L).unwrap() & 0x20, 0x00);
     }
 
     #[test]

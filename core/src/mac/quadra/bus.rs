@@ -489,7 +489,7 @@ impl Quadra700Bus {
             // ASC (sound)
             0x0001_4000..=0x0001_5FFF => Some(Self::dev_read(addr, self.asc.read(addr & 0xFFF))),
             // SWIM
-            0x0001_E000..=0x0001_FFFF => Some(Self::dev_read(addr, self.swim.read(addr))),
+            0x0001_E000..=0x0001_FFFF => Some(self.swim.read_on_bus(addr, Self::OPENBUS)),
             // Expansion area - unmapped
             _ => None,
         }

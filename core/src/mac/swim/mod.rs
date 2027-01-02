@@ -730,19 +730,18 @@ impl BusOps for Swim {
 }
 
 impl BusMember<Address> for Swim {
+    /// A read with $FF on the undriven bus (see `read_on_bus()`)
     fn read(&mut self, addr: Address) -> Option<u8> {
-        let result = match self.mode {
-            SwimMode::Iwm => self.iwm_read(addr),
-            SwimMode::Ism => self.ism_read(addr),
-        };
-        self.update_lines();
-        result
+        Some(self.read_on_bus(addr, 0xFF))
     }
 
+    /// A write on a bus that gives no timing. The SWIM has no R/W input: in IWM mode, A0 (A9
+    /// here) high writes a register; in ISM mode, A3 (A12 here) low writes a register, and a
+    /// write with A3 high reads one (SWIM Chip User's Reference, 1988).
     fn write(&mut self, addr: Address, val: u8) -> Option<()> {
         match self.mode {
             SwimMode::Iwm => self.iwm_write(addr, val),
-            SwimMode::Ism => self.ism_write(addr, val),
+            SwimMode::Ism => self.ism_write_access(addr, val),
         }
         self.update_lines();
         Some(())
@@ -825,6 +824,41 @@ impl Swim {
         self.ahead += ticks;
     }
 
+    /// A read on a bus that gives no timing, where `bus` is the value on the data bus when the
+    /// controller doesn't drive it. The SWIM has no R/W input: in IWM mode, A0 (A9 here) low
+    /// reads a register, and A0 high writes one, with `bus`, when L6 and L7 are set (IWM
+    /// specification, rev 19, p. 7); in ISM mode, "registers are read when A3=1 and written
+    /// when A3=0" (SWIM Chip User's Reference, 1988), A3 being A12 here.
+    pub fn read_on_bus(&mut self, addr: Address, bus: u8) -> u8 {
+        let result = match self.mode {
+            SwimMode::Iwm => self.iwm_read(addr, bus),
+            SwimMode::Ism => self.ism_read_access(addr, bus),
+        };
+        self.update_lines();
+        result.unwrap_or(bus)
+    }
+
+    /// A read in ISM mode: with A3 (A12) low, it writes the register with `bus`, and leaves
+    /// the bus undriven
+    fn ism_read_access(&mut self, addr: Address, bus: u8) -> Option<u8> {
+        if addr & (1 << 12) != 0 {
+            self.ism_read(addr)
+        } else {
+            self.ism_write(addr, bus);
+            None
+        }
+    }
+
+    /// A write in ISM mode: with A3 (A12) high, it reads the register, and the value written
+    /// goes nowhere
+    fn ism_write_access(&mut self, addr: Address, val: u8) {
+        if addr & (1 << 12) != 0 {
+            self.ism_read(addr);
+        } else {
+            self.ism_write(addr, val);
+        }
+    }
+
     /// A read by a bus cycle that starts now and has no wait states. The
     /// controller acts on the address when its select line falls, `select`
     /// ticks into the cycle, and the CPU takes the data `data` ticks into it.
@@ -861,7 +895,7 @@ impl Swim {
             }
             SwimMode::Ism => {
                 self.run_ahead(data - select);
-                self.ism_read(addr)
+                self.ism_read_access(addr, bus)
             }
         };
         self.update_lines();
@@ -884,7 +918,7 @@ impl Swim {
             }
             SwimMode::Ism => {
                 self.run_ahead(data - select);
-                self.ism_write(addr, val);
+                self.ism_write_access(addr, val);
             }
         }
         self.update_lines();
@@ -1044,11 +1078,13 @@ mod tests {
     const ISM_DATA: Address = 0;
     const ISM_MARK: Address = 1 << 9;
     const ISM_CRC: Address = 2 << 9;
-    const ISM_ERROR: Address = 2 << 9;
+    /// Registers read with A3 set (SWIM Chip User's Reference, 1988)
+    const ISM_READ: Address = 8 << 9;
+    const ISM_ERROR: Address = ISM_READ | 2 << 9;
     const ISM_SETUP: Address = 5 << 9;
     const ISM_MODE_ZERO: Address = 6 << 9;
     const ISM_MODE_ONE: Address = 7 << 9;
-    const ISM_HANDSHAKE: Address = 7 << 9;
+    const ISM_HANDSHAKE: Address = ISM_READ | 7 << 9;
 
     const MODE_CLEAR_FIFO: u8 = 0x01;
     const MODE_DRIVE1: u8 = 0x02;
@@ -1651,14 +1687,13 @@ mod tests {
         swim.write(Q7H, 0xAA);
         swim.tick(10_000, ()).unwrap();
         // The handshake register: the write buffer still holds the byte
-        swim.read(Q6L);
-        assert_eq!(swim.read(Q7H).unwrap() & 0x80, 0);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0);
 
         // Once the disk spins, the byte goes to it
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
         swim.tick(10_000, ()).unwrap();
-        assert_eq!(swim.read(Q7H).unwrap() & 0x80, 0x80);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0x80);
     }
 
     #[test]
@@ -1729,7 +1764,7 @@ mod tests {
                 } else {
                     ISM_DATA
                 };
-                let byte = swim.read(reg).unwrap();
+                let byte = swim.read(ISM_READ | reg).unwrap();
                 count += 1;
                 sum = mix(mix(mix(sum, time), handshake.into()), byte.into());
             }
@@ -1952,6 +1987,12 @@ mod tests {
         assert!(loaded.selected() == Place::Chain(0));
     }
 
+    /// Reads the status register: L6 set, then a read with A0 low
+    fn read_status(swim: &mut Swim) -> u8 {
+        swim.read(Q6H);
+        swim.read(Q7L).unwrap()
+    }
+
     #[test]
     fn devices_get_the_lines_the_strobe_and_the_time() {
         let mut swim = Swim::new(false, 16_000_000);
@@ -1971,9 +2012,9 @@ mod tests {
         swim.tick(5, ()).unwrap();
         swim.read(LSTRBH);
         // The status register has the sense line of the selected device in bit 7
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
+        assert_eq!(read_status(&mut swim) & 0x80, 0x80);
         swim.read(CA0H);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x00);
+        assert_eq!(read_status(&mut swim) & 0x80, 0x00);
         // The other device is selected, and learns the lines
         swim.read(EXTDRIVEH);
 
@@ -2042,7 +2083,7 @@ mod tests {
             assert_eq!(swim.read(lines).unwrap() & 0x80, 0x80);
         }
         swim.sel = true;
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
+        assert_eq!(read_status(&mut swim) & 0x80, 0x80);
         // A strobe goes nowhere
         swim.read(LSTRBH);
         swim.tick(1000, ()).unwrap();

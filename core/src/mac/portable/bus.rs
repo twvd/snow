@@ -292,7 +292,7 @@ impl MacPortableBus {
     }
 
     fn swim_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
-        self.swim.read(addr).map(u32::from)
+        Some(self.swim.read_on_bus(addr, Self::OPENBUS).into())
     }
 
     fn swim_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {

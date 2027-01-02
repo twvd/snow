@@ -438,7 +438,7 @@ impl LcIIIBus {
             // Sound
             0x1_4000..=0x1_5FFF => Some(Self::dev_read(addr, self.sound.read(addr & 0xFFF))),
             // SWIM
-            0x1_6000..=0x1_7FFF => Some(Self::dev_read(addr, self.swim.read(addr))),
+            0x1_6000..=0x1_7FFF => Some(self.swim.read_on_bus(addr, Self::OPENBUS)),
             // RAMDAC
             0x2_4000..=0x2_5FFF => Some(self.video.read_ramdac(addr)),
             // Sonora registers
