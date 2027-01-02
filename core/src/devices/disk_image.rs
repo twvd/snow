@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "mmap")]
 use memmap2::MmapMut;
+#[cfg(feature = "mmap")]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub trait DiskImage: Send {
@@ -23,6 +25,12 @@ pub(crate) struct FileDiskImage {
 
     #[cfg(not(feature = "mmap"))]
     disk: Vec<u8>,
+
+    /// The image file, which holds the lock. Some systems drop the lock when the file is
+    /// closed, even if it's still mapped. Fields are dropped in order: this one must come after
+    /// `disk`, for the file to be closed only once it's no longer mapped.
+    #[cfg(feature = "mmap")]
+    _file: File,
 
     /// Path where the original image resides
     path: PathBuf,
@@ -55,7 +63,7 @@ impl FileDiskImage {
         }
 
         #[cfg(feature = "mmap")]
-        let disk = Self::mmap_file(filename, writable)?;
+        let (disk, file) = Self::mmap_file(filename, writable)?;
 
         #[cfg(not(feature = "mmap"))]
         let disk = {
@@ -69,15 +77,17 @@ impl FileDiskImage {
 
         Ok(Self {
             disk,
+            #[cfg(feature = "mmap")]
+            _file: file,
             path: filename.to_path_buf(),
         })
     }
 
+    /// Opens, locks and maps an image file. The lock lasts until the file is closed.
     #[cfg(feature = "mmap")]
-    fn mmap_file(filename: &Path, writable: bool) -> Result<MmapMut> {
+    fn mmap_file(filename: &Path, writable: bool) -> Result<(MmapMut, File)> {
         use fs2::FileExt;
         use std::fs::OpenOptions;
-        use std::io::{Seek, SeekFrom};
 
         if !filename.exists() {
             bail!("File not found: {}", filename.display());
@@ -87,10 +97,19 @@ impl FileDiskImage {
             .write(writable)
             .open(filename)
             .with_context(|| format!("Failed to open {}", filename.display()))?;
-        let file_size = f.seek(SeekFrom::End(0))? as usize;
-        f.seek(SeekFrom::Start(0))?;
         f.try_lock_exclusive()
             .with_context(|| format!("Failed to lock {}", filename.display()))?;
+        let disk = Self::mmap_locked(&mut f, filename, writable)?;
+        Ok((disk, f))
+    }
+
+    /// Maps an open image file, which the caller has locked
+    #[cfg(feature = "mmap")]
+    fn mmap_locked(f: &mut File, filename: &Path, writable: bool) -> Result<MmapMut> {
+        use std::io::{Seek, SeekFrom};
+
+        let file_size = f.seek(SeekFrom::End(0))? as usize;
+        f.seek(SeekFrom::Start(0))?;
         let mmapped = unsafe {
             use memmap2::MmapOptions;
 
@@ -98,10 +117,10 @@ impl FileDiskImage {
             let mmap = mmap.len(file_size);
 
             if writable {
-                mmap.map_mut(&f)
+                mmap.map_mut(&*f)
             } else {
                 // Using map_copy lets us keep the file read-only while still returning an MmapMut.
-                mmap.map_copy(&f)
+                mmap.map_copy(&*f)
             }
             .with_context(|| format!("Failed to mmap file {}", filename.display()))?
         };
@@ -146,18 +165,19 @@ impl DiskImage for FileDiskImage {
 
             // Create a fresh disk file. One that exists is emptied only once it's locked: it may
             // be the image of another disk.
-            {
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path)?;
-                f.try_lock_exclusive()
-                    .with_context(|| format!("Failed to lock {}", path.display()))?;
-                f.set_len(0)?;
-                f.write_all(&self.disk)?;
-            }
-            self.disk = Self::mmap_file(path, true)?;
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            f.try_lock_exclusive()
+                .with_context(|| format!("Failed to lock {}", path.display()))?;
+            f.set_len(0)?;
+            f.write_all(&self.disk)?;
+            // The old file is closed once it's no longer mapped
+            self.disk = Self::mmap_locked(&mut f, path, true)?;
+            self._file = f;
             self.path = path.to_path_buf();
             Ok(())
         }
