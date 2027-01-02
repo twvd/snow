@@ -10,7 +10,7 @@ use crate::devices::floppy_manager::FloppyDisk;
 use crate::tickable::Ticks;
 
 /// Flux ticks per second
-const FLUX_TICK_RATE: i64 = 1_000_000_000 / NS_PER_TICK as i64;
+pub(super) const FLUX_TICK_RATE: i64 = 1_000_000_000 / NS_PER_TICK as i64;
 
 /// The disk of a stream
 // A Mac disk image is much the larger of the two. It stays in line: a Box would add a pointer
@@ -36,6 +36,10 @@ const MFM_TRACK_CELLS: usize = 90_000;
 /// on, it picks up noise (see `FloppyStream::read_cell()`). Valid data has at most 2 in GCR and 3
 /// in MFM.
 const MAX_EMPTY_CELLS: usize = 4;
+
+/// The length of the pulse a drive puts out on RD at each flux transition, in ns: 400 to 800 ns
+/// (400K drive spec 699-0285-A, 3.4.6, T4). A real Macintosh SE's drive gives about 400 ns.
+const RD_PULSE_NS: Ticks = 400;
 
 /// A write that goes on cell after cell
 struct WriteRun {
@@ -144,10 +148,18 @@ pub struct FloppyStream {
     /// Ticks of the controller per second
     pub(super) tick_rate: Ticks,
 
-    head_bit: [bool; 2],
+    /// How far the cell under the heads has turned, in the unit of the controller's disk phase
+    /// (ticks times the cell rate), as the controller last ran (bitstream tracks)
+    #[serde(default)]
+    pub(super) cell_phase: Ticks,
 
     /// Cells in a row without a flux transition, as they came off the disk
     empty_cells: usize,
+
+    /// The noise drawn ahead for the cell turning under the head, on a bitstream track: RD
+    /// shows it before the controller reads it
+    #[serde(default)]
+    next_noise: Option<bool>,
 
     /// Noise source for garbage read while the drive is not ready, and for weak bits
     weak_bit_rng: WeakBitRng,
@@ -186,8 +198,9 @@ impl FloppyStream {
             flux_ticks: 0,
             flux_left: 0,
             tick_rate: FLUX_TICK_RATE as Ticks,
-            head_bit: [false; 2],
+            cell_phase: 0,
             empty_cells: 0,
+            next_noise: None,
             weak_bit_rng: WeakBitRng::default(),
         }
     }
@@ -556,7 +569,40 @@ impl FloppyStream {
                 // has the other side selected or we just changed tracks.
                 floppy.get_track_bit(head, self.track, self.track_position % tracklen)
             }
-            TrackType::Flux => self.head_bit[head],
+            // No cells: a flux track has no bit under the head
+            TrackType::Flux => false,
+        }
+    }
+
+    /// Whether the drive puts out a read data pulse on RD: for RD_PULSE_NS from each
+    /// transition. On a bitstream track, a 1 has its transition in the middle of its cell.
+    pub(crate) fn rd_pulse(&self, head: usize) -> bool {
+        let Some(floppy) = self.floppy() else {
+            return self.head_bit(head);
+        };
+        match floppy.get_track_length(head, self.track) {
+            TrackLength::Bits(tracklen) => {
+                // The cell turning under the head follows the last one read. Past the cells a
+                // drive reads as they are, it puts out noise there, which the controller reads
+                // too (see `read_cell()`).
+                let rate = self.cell_rate(head);
+                let middle = self.minute_ticks / 2;
+                let pulse = rate * self.tick_rate * RD_PULSE_NS / 1_000_000_000;
+                (middle..middle + pulse).contains(&self.cell_phase)
+                    && (self.next_noise == Some(true)
+                        || floppy.get_track_bit(
+                            head,
+                            self.track,
+                            (self.track_position + 1) % tracklen,
+                        ))
+            }
+            TrackLength::Transitions(0) => false,
+            TrackLength::Transitions(_) => {
+                // The time since the last transition, in the unit of flux_left
+                let tick_rate = self.tick_rate as i64;
+                let since = i64::from(self.flux_ticks) * tick_rate - self.flux_left;
+                since < tick_rate * FLUX_TICK_RATE * RD_PULSE_NS as i64 / 1_000_000_000
+            }
         }
     }
 
@@ -589,7 +635,18 @@ impl FloppyStream {
         } else {
             self.head_bit(head)
         };
-        self.read_cell(bit)
+        let bit = self.read_cell(bit);
+
+        // Draws the noise of the next cell now if it has no transition either, for RD
+        let next = (self.track_position + 1) % tracklen;
+        if self.empty_cells >= MAX_EMPTY_CELLS
+            && self
+                .floppy()
+                .is_some_and(|floppy| !floppy.get_track_bit(head, self.track, next))
+        {
+            self.next_noise = Some(self.weak_bit());
+        }
+        bit
     }
 
     /// Passes a cell that comes off a Mac disk through the read amplifier of the drive. Returns
@@ -606,7 +663,8 @@ impl FloppyStream {
             return true;
         }
         self.empty_cells += 1;
-        self.empty_cells > MAX_EMPTY_CELLS && self.weak_bit()
+        let noise = self.next_noise.take();
+        self.empty_cells > MAX_EMPTY_CELLS && noise.unwrap_or_else(|| self.weak_bit())
     }
 
     /// Gets the bits of the bitstream track under `head`
@@ -773,15 +831,8 @@ impl FloppyStream {
 
     /// Advances towards the next flux transition. Returns true when it passes under the head.
     #[inline]
-    pub fn advance_flux(&mut self, head: usize, ticks: Ticks) -> bool {
+    pub fn advance_flux(&mut self, ticks: Ticks) -> bool {
         self.flux_left -= ticks as i64 * FLUX_TICK_RATE;
-
-        // Not sure how long this should be?
-        let tick_rate = self.tick_rate as i64;
-        if self.flux_left < (i64::from(self.flux_ticks) - 20) * tick_rate {
-            self.head_bit[head] = false;
-        }
-
         self.flux_left <= 0
     }
 
@@ -806,12 +857,6 @@ impl FloppyStream {
     /// transition that passed in that tick, in the unit of `flux_left`
     pub fn measure_since(&self, ticks: Ticks) -> i64 {
         ticks as i64 * FLUX_TICK_RATE + self.flux_left
-    }
-
-    /// Marks the current flux transition as read by a head
-    #[inline]
-    pub fn transition_read(&mut self, head: usize) {
-        self.head_bit[head] = true;
     }
 
     /// Advances to the next flux transition on the track (flux tracks)

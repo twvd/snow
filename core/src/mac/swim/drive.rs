@@ -795,11 +795,15 @@ impl FloppyDrive {
         if !self.has_disk() {
             return true;
         }
+        // A disk that doesn't turn gives no transition
+        if !self.is_running() {
+            return false;
+        }
         // Garbage if drive is not yet ready
         if self.not_ready > self.cycles {
             return self.stream.weak_bit();
         }
-        self.stream.head_bit(head)
+        self.stream.rd_pulse(head)
     }
 }
 
@@ -2356,6 +2360,32 @@ mod tests {
             .set_actual_track_length(0, track, 76000);
         write_cells(&mut drv, 80000);
         assert_eq!(track_length(&drv), 76000);
+    }
+
+    #[test]
+    fn rd_shows_the_noise_of_a_blank_track_and_nothing_with_the_motor_off() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        blank_of(&mut drv, FloppyType::Mac800K).unwrap();
+        drv.stream.seed_weak_bits(Some(1));
+        drv.motor = true;
+        drv.not_ready = 0;
+        drv.update_ticks_per_bit();
+        drv.stream.cell_phase = drv.stream.minute_ticks / 2;
+
+        // Past the first cells, each pulse on RD is a bit the controller reads
+        for _ in 0..8 {
+            drv.stream.next_bit(0);
+        }
+        let mut pulses = 0;
+        for _ in 0..1000 {
+            let pulse = drv.get_head_bit(0);
+            assert_eq!(pulse, drv.stream.next_bit(0));
+            pulses += usize::from(pulse);
+        }
+        assert!((300..700).contains(&pulses));
+
+        drv.motor = false;
+        assert!(!drv.get_head_bit(0));
     }
 
     #[test]

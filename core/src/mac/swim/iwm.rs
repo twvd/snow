@@ -347,7 +347,7 @@ impl SwimChip {
         while left > 0 {
             let step = left.min(stream.ticks_to_transition());
             left -= step;
-            if !stream.advance_flux(head, step) {
+            if !stream.advance_flux(step) {
                 continue;
             }
             if reading {
@@ -403,7 +403,6 @@ impl SwimChip {
                     self.iwm_shift_bit(stream.read_cell(false));
                 }
                 self.iwm_shift_bit(stream.read_cell(true));
-                stream.transition_read(head);
             } else {
                 // A steady level: after 8 zeros the shift register holds nothing
                 for _ in 0..=time.get_zeroes().min(8) {
@@ -468,6 +467,7 @@ impl SwimChip {
             let cell_end = now - self.disk_phase / rate;
             self.iwm_tick_bit(stream, head, reading, cell_end)?;
         }
+        stream.cell_phase = self.disk_phase;
         Ok(())
     }
 

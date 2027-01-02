@@ -498,6 +498,7 @@ impl SwimChip {
             self.disk_phase -= cell;
             self.ism_tick_bit(stream, head)?;
         }
+        stream.cell_phase = self.disk_phase;
         Ok(())
     }
 

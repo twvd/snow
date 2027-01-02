@@ -1172,6 +1172,40 @@ mod tests {
     }
 
     #[test]
+    fn rddata_pulses_400_ns_at_each_transition() {
+        // All ones: each cell has a transition in its middle
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
+        let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
+            unreachable!()
+        };
+        for pos in 0..len {
+            image.set_track_bit(0, TRACK, pos, true);
+        }
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        let rate = stream.cell_rate(0);
+        let middle = stream.minute_ticks / 2;
+        let after = |ns: Ticks| middle + ns * rate * stream.tick_rate / 1_000_000_000;
+        let (early, late) = (after(390), after(410));
+        stream.cell_phase = middle - 1;
+        assert!(!stream.rd_pulse(0));
+        stream.cell_phase = early;
+        assert!(stream.rd_pulse(0));
+        stream.cell_phase = late;
+        assert!(!stream.rd_pulse(0));
+
+        // Transitions 2 us apart: flux_left counts down to the next one
+        let mut swim = swim_with(DriveType::GCR800K, flux_moof(&[(TRACK, vec![16; 40_000])]));
+        let stream = &mut swim.drive(0).stream;
+        stream.flux_ticks = 16;
+        let per_ns = stream.tick_rate as i64 * stream::FLUX_TICK_RATE / 1_000_000_000;
+        stream.flux_left = (2000 - 390) * per_ns;
+        assert!(stream.rd_pulse(0));
+        stream.flux_left = (2000 - 410) * per_ns;
+        assert!(!stream.rd_pulse(0));
+    }
+
+    #[test]
     fn iwm_write_of_a_turn_makes_the_track() {
         let mut swim = swim_with(
             DriveType::GCR800K,
