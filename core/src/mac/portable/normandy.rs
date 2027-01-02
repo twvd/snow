@@ -241,6 +241,10 @@ impl Normandy {
     pub(crate) fn clock_stopped(&self) -> bool {
         self.ram_config.stop_clock()
     }
+
+    pub(crate) fn outputs_off(&self) -> bool {
+        self.ram_config.outputs_off()
+    }
 }
 
 impl BusMember<Address> for Normandy {

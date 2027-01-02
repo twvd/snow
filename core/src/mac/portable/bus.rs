@@ -780,6 +780,11 @@ impl Bus<Address, Byte> for MacPortableBus {
         self.scc.localtalk_poll_needed(SccCh::B)
     }
 
+    fn take_reset_request(&mut self) -> bool {
+        // Double fault condition, TODO more accurate double fault handling
+        self.normandy.outputs_off() && !self.normandy.clock_stopped()
+    }
+
     fn cpu_clock_stopped(&self) -> bool {
         self.normandy.clock_stopped()
     }
