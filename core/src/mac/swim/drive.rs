@@ -568,6 +568,12 @@ impl FloppyDrive {
         }
     }
 
+    /// Stops the motor
+    fn stop_motor(&mut self) {
+        self.motor = false;
+        self.motor_stopped = true;
+    }
+
     /// Writes to the currently selected drive register
     pub(super) fn write_drive_reg(&mut self, regraw: u8) {
         let reg = DriveWriteReg::from_u8(regraw).unwrap_or(DriveWriteReg::UNKNOWN);
@@ -580,10 +586,7 @@ impl FloppyDrive {
                 // 400K drive datasheet 2.3.3 'Motor start time' is 400ms.
                 self.not_ready = self.cycles + (self.base_frequency / 1000 * 400);
             }
-            DriveWriteReg::MOTOROFF => {
-                self.motor = false;
-                self.motor_stopped = true;
-            }
+            DriveWriteReg::MOTOROFF => self.stop_motor(),
             DriveWriteReg::EJECT => {
                 // "At the rising edge of the LSTRB, EJECT is set to high and
                 // the ejection operation starts", and "The eject operation
@@ -924,6 +927,15 @@ impl DeviceOps for FloppyDrive {
 
 #[typetag::serde]
 impl SwimBusDevice for FloppyDrive {
+    /// "When the drive is disabled (/ENBL high), /MOTORON is set to a one" (400K drive spec
+    /// 699-0285-A, 3.2.7; 800K drive ERS 669-0452-A, 3.2.4.3): the motor stops, and stays off
+    /// until the next motor-on command
+    fn disable(&mut self) {
+        if self.motor {
+            self.stop_motor();
+        }
+    }
+
     fn connected(&mut self, connector: usize, tick_rate: Ticks) {
         self.idx = connector;
         self.base_frequency = tick_rate;

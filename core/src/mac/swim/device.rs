@@ -41,6 +41,10 @@ pub(crate) trait SwimBusDevice: DeviceOps + Send {
     /// the screen. Nothing by default.
     fn set_pwm(&mut self, _pulse: u8) {}
 
+    /// The controller stopped enabling the device: its /ENBL line went high, after the
+    /// motor-on bit went off or another device was selected. Nothing by default.
+    fn disable(&mut self) {}
+
     /// Time passing, in ticks of the controller. Called by the controller on every device,
     /// whether selected or not, before it calls another method of a device: a device has the
     /// time of the controller whenever it is called.

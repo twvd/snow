@@ -207,6 +207,10 @@ pub struct Swim {
     /// control lines were last looked at
     chain_enabled: bool,
 
+    /// The device the controller enabled when the control lines were last looked at
+    #[serde(default)]
+    enabled: Option<Place>,
+
     /// The ticks since the byte in the write shifter started on its way to a device that
     /// exchanges bytes
     write_ticks: Ticks,
@@ -305,6 +309,7 @@ impl Swim {
             pending_ticks: 0,
             chain: Chain::new(base_frequency),
             chain_enabled: false,
+            enabled: None,
             write_ticks: 0,
             lines_sent: (Place::Connector(0), 0),
             machine_lines: (false, false),
@@ -386,6 +391,13 @@ impl Swim {
     /// power-on mode with all drive control lines low. The drives keep their
     /// disks, and the chained devices stay. Each device is told of the reset.
     pub fn reset(&mut self) {
+        // The reset clears the motor-on bit: the device enabled is no longer
+        if let Some(place) = self.enabled.take() {
+            self.sync_devices();
+            if let Some(device) = device_in(&mut self.drives, &mut self.chain, place) {
+                device.disable();
+            }
+        }
         let base_frequency = self.base_frequency;
         let mut fresh = if self.iwm_available {
             Self::new(self.ism_available, base_frequency)
@@ -473,6 +485,31 @@ impl Swim {
             (true, false) => 4,
             (true, true) => 8,
         }
+    }
+
+    /// Whether the controller enables a device: its motor-on bit is set, or its motor timer
+    /// still runs
+    fn drive_enabled(&self) -> bool {
+        match self.mode {
+            SwimMode::Iwm => self.iwm_drive_enabled(),
+            SwimMode::Ism => self.ism_drive_enabled(),
+        }
+    }
+
+    /// Tells the device that the controller no longer enables it
+    fn update_enabled(&mut self) {
+        let enabled = self.drive_enabled().then(|| self.selected());
+        if enabled == self.enabled {
+            return;
+        }
+        if let Some(place) = self.enabled {
+            self.sync_devices();
+            if let Some(device) = device_in(&mut self.drives, &mut self.chain, place) {
+                device.disable();
+            }
+            self.spinning = None;
+        }
+        self.enabled = enabled;
     }
 
     /// Gives the devices the time that passed since they last got it. Called before any
@@ -599,6 +636,7 @@ impl Swim {
     /// another device is selected
     fn update_lines(&mut self) {
         self.machine_lines = (self.sel, self.intdrive);
+        self.update_enabled();
         self.chain_enabled = self.chain_is_enabled();
         if !self.chain_enabled {
             self.chain.rewind();
@@ -709,6 +747,7 @@ impl Swim {
         self.pending_ticks += ticks;
         if (self.sel, self.intdrive) != self.machine_lines
             || (self.chain_enabled && !self.chain_is_enabled())
+            || (self.enabled.is_some() && !self.drive_enabled())
         {
             // The machine changed a line, or the motor timer ended the enable of the external
             // connector, with no access
@@ -1184,6 +1223,43 @@ mod tests {
             }
         }
         !crc
+    }
+
+    #[test]
+    fn disabling_a_drive_stops_its_motor() {
+        let mut swim =
+            Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K, DriveType::GCR800K]);
+        for connector in 0..2 {
+            swim.drive(connector).disk_insert(FloppyDisk::bits(
+                FloppyBitData::new(FloppyType::Mac800K, ""),
+                None,
+                false,
+            ));
+        }
+
+        // The motor timer keeps the drive enabled after the motor-on bit goes off
+        swim.read(ENABLE);
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.read(DISABLE);
+        swim.tick(MOTOR_TIMER - 100, ()).unwrap();
+        assert!(swim.drive(0).is_running());
+        swim.tick(200, ()).unwrap();
+        assert!(!swim.drive(0).is_running());
+
+        // Selecting the other drive disables the first one
+        swim.read(ENABLE);
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.tick(100, ()).unwrap();
+        swim.read(EXTDRIVEH);
+        assert!(!swim.drive(0).is_running());
+
+        // A reset disables the drive too
+        swim.read(EXTDRIVEL);
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.tick(100, ()).unwrap();
+        assert!(swim.drive(0).is_running());
+        swim.reset();
+        assert!(!swim.drive(0).is_running());
     }
 
     /// An 800K disk whose track under the head is a flux track, as a MOOF file has it
