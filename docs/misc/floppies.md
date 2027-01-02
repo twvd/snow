@@ -272,6 +272,79 @@ the controller finds no address mark: the guest formats the disk track by track.
 disk's `dirty` and `written`; a writeback is due a second after the last write, or when the disk
 leaves the drive. The guest ejects the disk.
 
+## Known limits
+
+What the floppy emulation leaves out for now, because no document describes it, no known
+software depends on it, or it is work of its own.
+
+### Reads at the edge of a window
+
+The IWM counts clocks (CLK) between two transitions and puts the interval in a bit cell window
+(IWM specification, rev 19, p. 4). On a real drive, noise and changes in the motor's speed
+sometimes push an interval close to the edge of a window into the next window. On a Macintosh
+SE, an interval 2 CLK inside the start of the "001" window read as "01" 0.8% of the time, and
+one at the last count of "001" read as "0001" 0.2% of the time. Snow has no noise. Flux tracks
+go through the windows with their recorded intervals. Bitstream tracks, made of bits of one
+length, go into the shift register one bit a cell, without windows.
+
+### Where the noise of a run of zeros starts
+
+After several cells with no transition, a drive picks up noise on RD, and gives transitions at
+random times. Snow reads up to 4 cells with no transition as they are, and gives a random bit
+for each cell from the 5th on. A Macintosh SE reading a real floppy read a run of 4 zeros clean
+44% of the time, and a run of 5 zeros 10% of the time.
+
+### Reading again after L6
+
+Nothing is read while L6 is high (IWM specification, rev 19, p. 3). On a Macintosh SE, the IWM
+also seems to miss transitions for about 10 CLK after L6 goes low again. On dense tracks read
+right after a status read, 8 to 21% of reads show a 0 where two 1s were written. No document
+gives this time, and Snow starts reading again at once.
+
+### Tracks written by the guest
+
+A track the guest writes is stored as bits, one per cell the IWM wrote. The cell length of the
+write is not kept: a track written with the 7 MHz clock descriptor and read with the 8 MHz one
+reads as written, where a real drive returns intervals that can fall near a window edge.
+
+### Other drive registers on RD
+
+The drive puts the register the controller selects on RD (800K drive ERS 669-0452-A, 3.2.4).
+The IWM reads bits only with the read data there, RDDATA0 or RDDATA1. Snow takes any other
+register as a steady level: the 60 pulses a turn of /TACH, which a real IWM would read as
+transitions, are left out.
+
+### Noise on RD from flux tracks
+
+After a run of cells with no transition, a drive puts out noise on RD, which the IWM reads as
+bits. On a bitstream track, RD read as a status bit shows that noise too. On a flux track, the
+noise is made only when the next transition comes, and RD read as a status bit doesn't show it.
+
+### Flux tracks in the SWIM's MFM mode
+
+The SWIM reads flux tracks only in IWM mode. In its MFM mode (the ISM), a flux track reads as
+nothing, and the head stays where the IWM left it on the track.
+
+### When the SWIM sees an access
+
+On the Macs other than the compact ones, the SWIM sees an access at the start of its bus
+cycle, before the wait states. The real I/O controllers strobe it later in the cycle, at a time
+no document gives.
+
+### Undriven reads on the Macs other than the compact ones
+
+A read that the IWM or SWIM doesn't answer, with A0 high in IWM mode or A3 low in its MFM mode,
+leaves the data bus undriven. On a Macintosh SE, such a read gives the last value on the byte
+lane: the low byte of the word the CPU fetched last. Snow does the same on the compact Macs. On
+the other Macs, nobody has measured it: Snow returns the machine's open-bus value, $FF on the
+LC and LC III, 0 on the others.
+
+### The Apple IIe Card's 5.25" drives
+
+Their disks can be read but not written: the IWM's synchronous mode has no write path, and
+5.25" tracks are not decoded back into sectors. What a status read does in synchronous mode is
+not modelled either.
+
 ## The frontend
 
 The frontend asks the emulator to load an image into a drive, insert a blank disk, eject a disk,
