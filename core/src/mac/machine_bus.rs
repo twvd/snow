@@ -86,6 +86,13 @@ macro_rules! machine_bus {
             }
 
             #[inline(always)]
+            fn cpu_clock_stopped(&self) -> bool {
+                match self {
+                    $(Self::$variant(bus) => bus.cpu_clock_stopped(),)+
+                }
+            }
+
+            #[inline(always)]
             fn cpu_tick(&mut self, ticks: Ticks) -> Result<()> {
                 match self {
                     $(Self::$variant(bus) => bus.cpu_tick(ticks),)+

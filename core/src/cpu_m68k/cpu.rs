@@ -1023,6 +1023,10 @@ where
             self.sync_bus()?;
         }
 
+        if self.bus.cpu_clock_stopped() {
+            return self.advance_cycles(16);
+        }
+
         // Flag exceptions before executing the instruction to act on them later
         let mut trace_exception = self.regs.sr.trace() && !self.trace_mask;
         let irq_exception = self.bus.get_irq();
