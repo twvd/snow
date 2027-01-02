@@ -1,4 +1,4 @@
-//! SCSI disk image abstraction
+//! The image of a hard disk or CD-ROM, whatever the bus of its drive
 
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "mmap")]
@@ -33,7 +33,7 @@ impl FileDiskImage {
         Self::open_file(filename, writable)
     }
 
-    pub(super) fn open_block_sized(
+    pub(crate) fn open_block_sized(
         filename: &Path,
         writable: bool,
         block_size: usize,

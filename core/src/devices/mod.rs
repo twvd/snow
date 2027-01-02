@@ -3,6 +3,7 @@
 //! See docs/misc/device-model.md.
 
 mod config;
+pub mod disk_image;
 pub mod floppy_manager;
 mod function;
 

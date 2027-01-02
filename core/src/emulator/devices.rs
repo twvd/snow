@@ -15,13 +15,13 @@ use super::{Emulator, EmulatorConfig};
 use crate::debuggable::{DebuggableProperties, DebuggableProperty};
 #[cfg(feature = "printer")]
 use crate::devices::PrinterConfig;
+use crate::devices::disk_image::DiskImage;
 use crate::devices::floppy_manager::{FloppyAccessMode, FloppyManager};
 use crate::devices::{
     Bus, BusKind, BusOps, CdromConfig, Device, DeviceConfig, DeviceModel, DisplayHandle,
     EthernetFunction, FloppyFunction, FloppyInfo, FunctionConfig, FunctionInfo, FunctionMut,
     FunctionStatus, HardDiskConfig, Slot, bus_id, device_configs, models_for, new_ethernet_address,
 };
-use crate::mac::scsi::disk_image::DiskImage;
 
 /// What the debugger shows of the status of a device: one line per field
 fn status_properties(status: &FunctionStatus) -> DebuggableProperties {

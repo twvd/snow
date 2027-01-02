@@ -1083,11 +1083,11 @@ impl Esp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::disk_image::DiskImage;
     use crate::devices::{
         BusOps, DeviceConfig, DeviceModel, FunctionConfig, FunctionMut, HardDiskConfig, MadeDevice,
         bus_id,
     };
-    use crate::mac::scsi::disk_image::DiskImage;
     use crate::mac::scsi::test_target::{SLOW_BLOCKSIZE, SlowState, SlowTarget, TestContext};
     use std::path::Path;
     use std::sync::{Arc, Mutex};

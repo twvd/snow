@@ -13,10 +13,10 @@ use snow_floppy::FloppyType;
 
 use super::floppy_manager::{AnyFloppyDisk, FloppyActivity, FloppyDiskMut, FloppyForm};
 
+use crate::devices::disk_image::DiskImage;
 use crate::emulator::comm::EthernetCaptureStatus;
 use crate::mac::MacMonitor;
 use crate::mac::maclc::pds_iie::{GamePort, IieCardSettings};
-use crate::mac::scsi::disk_image::DiskImage;
 use crate::renderer::{AudioProvider, FrameReceiver};
 
 pub trait FloppyFunction {

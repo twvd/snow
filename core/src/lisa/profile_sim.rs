@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::devices::disk_image::{DiskImage, FileDiskImage};
 use crate::devices::{
     BusKind, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo, FunctionMut,
     HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
 };
 use crate::mac::MacModel;
-use crate::mac::scsi::disk_image::{DiskImage, FileDiskImage};
 use crate::tickable::Ticks;
 
 /// What the parallel port of a Lisa sees of the device plugged in it: the lines of the port
