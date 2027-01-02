@@ -195,6 +195,16 @@ enum DriveReg {
     UNKNOWN,
 }
 
+/// Whether the drive register `lines` (CA2, CA1, CA0, SEL) puts the read data on RD. RD is the
+/// drive's only output; the other registers put a status level on it (800K drive ERS 669-0452-A,
+/// 3.1.1 and 3.2.4).
+pub(super) fn selects_read_data(lines: u8) -> bool {
+    matches!(
+        DriveReg::from_u8(lines),
+        Some(DriveReg::RDDATA0 | DriveReg::RDDATA1)
+    )
+}
+
 /// Drive write registers
 /// Value bits: CA2 CA1 CA0 SEL
 #[allow(clippy::upper_case_acronyms)]

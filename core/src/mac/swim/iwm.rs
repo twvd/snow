@@ -369,7 +369,8 @@ impl SwimChip {
         Ok(())
     }
 
-    /// Handles a flux transition passing under the head at `cycles`
+    /// Handles a flux transition passing under the head at `cycles`. With a status register on
+    /// RD, the IWM sees no transition: the interval reads as zeros.
     fn iwm_flux_transition(&mut self, stream: &mut FloppyStream, head: usize, cycles: Ticks) {
         // The time since the last transition, or since the bit cell timer started again, in the
         // unit of flux_left. The transition passed flux_left after the last tick.
@@ -397,11 +398,18 @@ impl SwimChip {
         {
             // Transition occured within the window, shift bits into the
             // IWM shift register.
-            for _ in 0..(time.get_zeroes()) {
-                self.iwm_shift_bit(stream.read_cell(false));
+            if self.rd_data {
+                for _ in 0..(time.get_zeroes()) {
+                    self.iwm_shift_bit(stream.read_cell(false));
+                }
+                self.iwm_shift_bit(stream.read_cell(true));
+                stream.transition_read(head);
+            } else {
+                // A steady level: after 8 zeros the shift register holds nothing
+                for _ in 0..=time.get_zeroes().min(8) {
+                    self.iwm_shift_bit(false);
+                }
             }
-            self.iwm_shift_bit(stream.read_cell(true));
-            stream.transition_read(head);
         }
 
         // Advance image to the next transition
@@ -529,8 +537,9 @@ impl SwimChip {
         reading: bool,
         cell_end: Ticks,
     ) -> Result<()> {
-        // Progress the head over the track
-        let bit = stream.next_bit(head);
+        // Progress the head over the track. With a status register on RD, the IWM sees a steady
+        // level: no transition.
+        let bit = stream.next_bit(head) && self.rd_data;
         if self.iwm_bit_reaches_shifter(stream, bit, reading, cell_end) {
             self.iwm_shift_bit(bit);
         }

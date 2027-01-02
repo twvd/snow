@@ -262,6 +262,10 @@ struct SwimChip {
     /// unit of `FloppyStream::count_clk_edges()`
     #[serde(default)]
     clk_phase: i64,
+    /// The drive shows the read data on RD: RDDATA0 or RDDATA1 is selected. Any other register
+    /// is taken as a steady level: the pulses of /TACH, 60 a turn, are left out.
+    #[serde(skip)]
+    rd_data: bool,
     write_shift: u8,
     write_pos: usize,
     write_buffer: Option<u8>,
@@ -346,6 +350,7 @@ impl Swim {
                 datareg_clear: None,
                 read_entered: None,
                 clk_phase: 0,
+                rd_data: true,
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
@@ -774,6 +779,7 @@ impl Swim {
         if self.spinning != Some(false) {
             self.sync_devices();
             let selected = self.selected();
+            self.chip.rd_data = drive::selects_read_data(self.get_selected_drive_reg_u8());
             let device = device_in(&mut self.drives, &mut self.chain, selected);
             let Some(stream) = device.map(|device| device.stream()) else {
                 // No device: nothing to read or write
@@ -1003,7 +1009,9 @@ mod tests {
     use crate::devices::{DeviceOps, FunctionConfig, FunctionMut, ModelInfo};
 
     const CA0H: Address = 1 << 9;
+    const CA1L: Address = 2 << 9;
     const CA1H: Address = 3 << 9;
+    const CA2L: Address = 4 << 9;
     const CA2H: Address = 5 << 9;
     const LSTRBL: Address = 6 << 9;
     const LSTRBH: Address = 7 << 9;
@@ -1071,6 +1079,8 @@ mod tests {
             .disk_insert(FloppyDisk::bits(image, None, false));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
+        // RDDATA0: the drive shows the read data of head 0 on RD
+        swim.read(CA2H);
         swim
     }
 
@@ -1135,6 +1145,30 @@ mod tests {
             iwm_read(&mut swim, turn + turn / 4),
             (11674, 9_382_163_810_659_338_651)
         );
+    }
+
+    #[test]
+    fn iwm_reads_nothing_with_a_status_register_on_rd() {
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
+        let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
+            unreachable!()
+        };
+        for pos in 0..len {
+            let bit = gcr_byte(pos / 8) & (0x80 >> (pos % 8)) != 0;
+            image.set_track_bit(0, TRACK, pos, bit);
+        }
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        swim.read(ENABLE);
+
+        // /MOTORON (CA2 CA1 CA0 SEL = 0 1 0 0): no byte
+        swim.read(CA2L);
+        swim.read(CA1H);
+        assert_eq!(iwm_read(&mut swim, 100_000).0, 0);
+
+        // RDDATA0 again
+        swim.read(CA2H);
+        swim.read(CA1L);
+        assert!(iwm_read(&mut swim, 100_000).0 > 300);
     }
 
     #[test]
