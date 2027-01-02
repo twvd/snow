@@ -2,11 +2,13 @@
 //! Raw capture and solved flux format
 //! https://applesaucefdc.com/a2r/
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 
 use super::FloppyImageLoader;
-use crate::{FloppyBitData, FloppyType, OriginalTrackType};
+use super::a2r2::{put_captures, read_capture_intervals};
+use super::turn::Capture;
+use crate::{FloppyBitData, FloppyType};
 
 use anyhow::{Context, Result, bail};
 use binrw::io::Cursor;
@@ -154,7 +156,7 @@ impl FloppyImageLoader for A2Rv3 {
         let mut info = None;
         let mut meta = String::new();
         let mut captures = vec![];
-        let mut resolution = None;
+        let mut resolution = 125_000;
 
         // Parse chunks from file
         while let Ok(chunk) = A2RChunkHeader::read(&mut cursor) {
@@ -164,14 +166,11 @@ impl FloppyImageLoader for A2Rv3 {
                 b"INFO" => info = Some(A2RChunkInfo::read(&mut cursor)?),
                 b"RWCP" => {
                     let rwcp = A2RChunkRwcp::read(&mut cursor)?;
-                    if rwcp.resolution != 125000 {
-                        debug!("Converting resolution: {} -> 125000", rwcp.resolution);
-                        resolution = Some(rwcp.resolution);
-                    }
+                    resolution = rwcp.resolution;
                     while let A2RCaptureEntry::Capture(capture) =
                         A2RCaptureEntry::read(&mut cursor)?
                     {
-                        if capture.capture_type != A2RCaptureType::Timing {
+                        if capture.capture_type == A2RCaptureType::Bits {
                             continue;
                         }
 
@@ -219,28 +218,24 @@ impl FloppyImageLoader for A2Rv3 {
             img.set_metadata(k, v);
         }
 
+        // The timing captures of each track, in the order of the file. The turn ends at the index
+        // signal after the hard sectors (A2R 3 reference, RWCP chunk).
+        let mut tracks: BTreeMap<_, Vec<Capture>> = BTreeMap::new();
         for capture in captures {
-            let side = capture.get_side();
-            let track = capture.get_track();
-            img.origtracktype[side][track] = OriginalTrackType::RawFlux;
-            let mut last = 0;
-            for &b in &capture.capture {
-                last += b as i16;
-                if b == 255 {
-                    continue;
-                }
-                if let Some(res) = resolution {
-                    // Perform conversion
-                    let converted = last as u64 * res as u64 / 125000u64;
-                    last = converted.try_into()?;
-                }
-                img.push_flux(side, track, last);
-                last = 0;
-            }
-            if last > 0 {
-                img.push_flux(side, track, last);
-            }
+            let index = capture
+                .indices
+                .get(usize::from(info.hard_sectors))
+                .copied()
+                .unwrap_or(0);
+            tracks
+                .entry((capture.get_side(), capture.get_track()))
+                .or_default()
+                .push(Capture {
+                    intervals: read_capture_intervals(&capture.capture),
+                    turn: u64::from(index),
+                });
         }
+        put_captures(&mut img, &tracks, u64::from(resolution))?;
 
         Ok(img)
     }

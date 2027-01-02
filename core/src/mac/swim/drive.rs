@@ -8,7 +8,7 @@ use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 use strum::Display;
 
 use super::device::SwimBusDevice;
-use super::stream::FloppyStream;
+use super::stream::{FLUX_TICK_RATE, FloppyStream};
 use crate::debuggable::DebuggableProperties;
 use crate::devices::floppy_manager::{
     AnyFloppyDisk, FloppyActivity, FloppyDisk, FloppyDiskMut, FloppyForm,
@@ -193,6 +193,16 @@ enum DriveReg {
 
     /// For unknown values
     UNKNOWN,
+}
+
+/// Whether the drive register `lines` (CA2, CA1, CA0, SEL) puts the read data on RD. RD is the
+/// drive's only output; the other registers put a status level on it (800K drive ERS 669-0452-A,
+/// 3.1.1 and 3.2.4).
+pub(super) fn selects_read_data(lines: u8) -> bool {
+    matches!(
+        DriveReg::from_u8(lines),
+        Some(DriveReg::RDDATA0 | DriveReg::RDDATA1)
+    )
 }
 
 /// Drive write registers
@@ -510,7 +520,7 @@ impl FloppyDrive {
                 if (self.stream.track + 1) >= Self::DISK_TRACKS {
                     error!("Drive {}: head moving further than track 79!", self.idx);
                 } else {
-                    self.stream.track += 1;
+                    self.stream.step_to(self.stream.track + 1);
                 }
             }
             HeadStepDirection::Down => {
@@ -519,14 +529,18 @@ impl FloppyDrive {
                     // without looking at the track 0 signal
                     trace!("Drive {}: head moving lower than track 0", self.idx);
                 } else {
-                    self.stream.track -= 1;
+                    self.stream.step_to(self.stream.track - 1);
                 }
             }
         }
 
-        self.stream.flux_ticks = 0;
-        self.stream.flux_ticks_left = 0;
-
+        // /STEP stays low for 72 us at most on the 800K drives (800K drive ERS
+        // 669-0452-A, 3.4.3.1). No SuperDrive specification is known; it is
+        // taken to do the same, as observed: the SWIM3 steps it every 80 us and
+        // watches /STEP in between (SWIM3 ERS, July 1996), and the floppy
+        // driver of the Quadra 800 gives up on a step after about 0.5 ms.
+        //
+        // On the 400K drive:
         // * The Mac ROM runs a 434 cycle wait loop with a limit of 80,
         //   meaning we have 34720 cycles, around 4.34ms (on Mac Plus).
         // * The timing diagram in the 400K drive datasheet 3.4.4 shows /STEP
@@ -539,7 +553,11 @@ impl FloppyDrive {
         // /READY.
         //
         // Mac II has issues if this is too long. 0.5ms should do..
-        self.stepping = self.cycles + (self.base_frequency / 10000 * 5);
+        let step_us = match self.drive_type {
+            DriveType::GCR400K => 500,
+            DriveType::GCR800K | DriveType::GCR800KPWM | DriveType::SuperDrive => 72,
+        };
+        self.stepping = self.cycles + self.base_frequency * step_us / 1_000_000;
 
         if self.get_track_rpm() != previous_rpm {
             // Changed speed group
@@ -560,22 +578,25 @@ impl FloppyDrive {
         }
     }
 
+    /// Stops the motor
+    fn stop_motor(&mut self) {
+        self.motor = false;
+        self.motor_stopped = true;
+    }
+
     /// Writes to the currently selected drive register
     pub(super) fn write_drive_reg(&mut self, regraw: u8) {
         let reg = DriveWriteReg::from_u8(regraw).unwrap_or(DriveWriteReg::UNKNOWN);
 
         match reg {
             DriveWriteReg::MOTORON => {
-                self.stream.track_position = 0;
+                self.stream.rewind();
                 self.motor = true;
 
                 // 400K drive datasheet 2.3.3 'Motor start time' is 400ms.
                 self.not_ready = self.cycles + (self.base_frequency / 1000 * 400);
             }
-            DriveWriteReg::MOTOROFF => {
-                self.motor = false;
-                self.motor_stopped = true;
-            }
+            DriveWriteReg::MOTOROFF => self.stop_motor(),
             DriveWriteReg::EJECT => {
                 // "At the rising edge of the LSTRB, EJECT is set to high and
                 // the ejection operation starts", and "The eject operation
@@ -631,7 +652,7 @@ impl FloppyDrive {
         // The stream records nothing on a disk whose write_protected is set.
         self.stream.set_disk(Some(disk));
         self.switched = true;
-        self.stream.track_position = 0;
+        self.stream.rewind();
         // The turn of a track depends on the disk (see `turn_cells()`)
         self.update_ticks_per_bit();
         if self.motor {
@@ -691,16 +712,28 @@ impl FloppyDrive {
         } else {
             // Macintosh CLV
             // Automatic spindle motor speed control
-            //
-            // Apple 3.5" single-sided drive specifications, appendix B, speed 1.
-            match self.stream.track {
-                0..=15 => 394,
-                16..=31 => 429,
-                32..=47 => 472,
-                48..=63 => 525,
-                64..=79 => 590,
-                _ => unreachable!(),
-            }
+            self.get_zone_rpm()
+        }
+    }
+
+    /// Gets the speed of the current track's zone, the speed a disk turns at on a drive that
+    /// sets it itself (Apple 3.5" single-sided drive specifications, appendix B, speed 1)
+    fn get_zone_rpm(&self) -> Ticks {
+        match self.stream.track {
+            0..=15 => 394,
+            16..=31 => 429,
+            32..=47 => 472,
+            48..=63 => 525,
+            64..=79 => 590,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Gets the ticks of a turn of the disk at the current track's speed
+    pub fn get_turn_ticks(&self) -> Ticks {
+        match self.get_track_rpm() {
+            0 => Ticks::MAX,
+            rpm => self.base_frequency * 60 / rpm,
         }
     }
 
@@ -718,6 +751,15 @@ impl FloppyDrive {
         } else {
             0
         };
+        self.stream.minute_ticks = self.base_frequency * 60;
+        self.stream.rpm = if self.stream.floppy().is_some() {
+            self.get_track_rpm()
+        } else {
+            0
+        };
+        // A flux track holds the intervals of a disk that turned at the zone's speed
+        self.stream.flux_step =
+            FLUX_TICK_RATE * self.get_track_rpm() as i64 / self.get_zone_rpm() as i64;
         self.stream.ticks_per_bit = if self.stream.floppy().is_none() || self.get_track_rpm() == 0 {
             Ticks::MAX
         } else {
@@ -729,6 +771,20 @@ impl FloppyDrive {
     pub fn get_tacho(&self) -> bool {
         if !self.is_running() || self.get_track_rpm() == 0 {
             return false;
+        }
+
+        // 60 pulses a turn (800K drive ERS 669-0452-A, 3.2.4.11): on a bitstream
+        // track, from where the disk is in its turn under the head that counts it
+        let bits = self.stream.position_bits;
+        if bits != 0
+            && self
+                .stream
+                .track_bits(self.stream.selected_head())
+                .is_some()
+        {
+            let position = (self.stream.track_position % bits) as Ticks;
+            let edge = position * Self::TACHO_SPEED * 2 / bits as Ticks;
+            return !edge.is_multiple_of(2);
         }
 
         // The disk spins at 390-605rpm
@@ -746,11 +802,15 @@ impl FloppyDrive {
         if !self.has_disk() {
             return true;
         }
+        // A disk that doesn't turn gives no transition
+        if !self.is_running() {
+            return false;
+        }
         // Garbage if drive is not yet ready
         if self.not_ready > self.cycles {
             return self.stream.weak_bit();
         }
-        self.stream.head_bit(head)
+        self.stream.rd_pulse(head)
     }
 }
 
@@ -875,8 +935,12 @@ impl DeviceOps for FloppyDrive {
             dbgprop_bool!("Index signal", self.mfm && self.at_index()),
             dbgprop_udec!("Track RPM", self.get_track_rpm()),
             dbgprop_udec!("Ticks per bit", self.get_ticks_per_bit()),
+            dbgprop_udec!("Ticks per turn", self.get_turn_ticks()),
             dbgprop_sdec!("Flux transition len", self.stream.flux_ticks.into()),
-            dbgprop_sdec!("Flux transition left", self.stream.flux_ticks_left.into()),
+            dbgprop_sdec!(
+                "Flux transition left",
+                self.stream.flux_left / self.stream.tick_rate as i64
+            ),
             dbgprop_udec!("PWM dutycycle", self.pwm_dutycycle),
         ]
     }
@@ -884,9 +948,19 @@ impl DeviceOps for FloppyDrive {
 
 #[typetag::serde]
 impl SwimBusDevice for FloppyDrive {
+    /// "When the drive is disabled (/ENBL high), /MOTORON is set to a one" (400K drive spec
+    /// 699-0285-A, 3.2.7; 800K drive ERS 669-0452-A, 3.2.4.3): the motor stops, and stays off
+    /// until the next motor-on command
+    fn disable(&mut self) {
+        if self.motor {
+            self.stop_motor();
+        }
+    }
+
     fn connected(&mut self, connector: usize, tick_rate: Ticks) {
         self.idx = connector;
         self.base_frequency = tick_rate;
+        self.stream.tick_rate = tick_rate;
     }
 
     fn set_lines(&mut self, _lines: u8) {}
@@ -945,12 +1019,6 @@ mod tests {
     use snow_floppy::loaders::{Autodetect, FloppyImageLoader, FloppyImageSaver, Moof};
     use std::path::{Path, PathBuf};
 
-    /// Disk revolutions/minute at outer track (0)
-    const DISK_RPM_OUTER: Ticks = 394;
-
-    /// Disk revolutions/minute at inner track (79)
-    const DISK_RPM_INNER: Ticks = 590;
-
     const BASE_FREQUENCY: Ticks = 8_000_000;
 
     /// A drive on a connector of a controller
@@ -960,47 +1028,54 @@ mod tests {
         drv
     }
 
-    #[test]
-    fn disk_double_tacho_outer() {
+    /// The /TACH edges in a turn of the disk on a track
+    fn tacho_edges_in_a_turn(track: usize) -> usize {
         let mut drv = drive(0, DriveType::GCR800K);
         drv.stream.set_disk(Some(blank("", false)));
         drv.motor = true;
-        drv.stream.track = 0;
+        drv.stream.track = track;
+        let Some(bits) = drv.stream.track_bits(0) else {
+            unreachable!()
+        };
+        drv.stream.position_bits = bits;
 
-        let mut last = false;
-        let mut result = 0;
-
-        for _ in 0..(BASE_FREQUENCY * 60) {
-            drv.cycles += 1;
+        let mut last = drv.get_tacho();
+        let mut edges = 0;
+        for position in 0..bits {
+            drv.stream.track_position = position;
             if drv.get_tacho() != last {
-                result += 1;
+                edges += 1;
                 last = drv.get_tacho();
             }
         }
+        edges
+    }
 
-        assert_eq!(result / 10, DISK_RPM_OUTER * 120 / 10);
+    #[test]
+    fn disk_keeps_its_angle_on_another_track() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        drv.stream.set_disk(Some(blank("", false)));
+        drv.motor = true;
+        drv.stream.track = 15;
+        let outer = drv.stream.track_bits(0).unwrap();
+        drv.stream.position_bits = outer;
+        drv.stream.track_position = outer / 2;
+
+        drv.stream.track = 16;
+        let inner = drv.stream.track_bits(0).unwrap();
+        assert_ne!(inner, outer);
+        drv.stream.next_bit(0);
+        assert_eq!(drv.stream.track_position, inner / 2 + 1);
+    }
+
+    #[test]
+    fn disk_double_tacho_outer() {
+        assert_eq!(tacho_edges_in_a_turn(0), 119);
     }
 
     #[test]
     fn disk_double_tacho_inner() {
-        let mut drv = drive(0, DriveType::GCR800K);
-        drv.stream.set_disk(Some(blank("", false)));
-        drv.motor = true;
-        drv.stream.track = 79;
-
-        let mut last = false;
-        let mut result = 0;
-
-        for _ in 0..(BASE_FREQUENCY * 60) {
-            drv.cycles += 1;
-            if drv.get_tacho() != last {
-                result += 1;
-                last = drv.get_tacho();
-            }
-        }
-
-        // Roughly is good enough..
-        assert_eq!(result / 10, DISK_RPM_INNER * 120 / 10);
+        assert_eq!(tacho_edges_in_a_turn(79), 119);
     }
 
     /// A blank 800K disk with no file
@@ -2292,6 +2367,48 @@ mod tests {
             .set_actual_track_length(0, track, 76000);
         write_cells(&mut drv, 80000);
         assert_eq!(track_length(&drv), 76000);
+    }
+
+    #[test]
+    fn rd_shows_the_noise_of_a_blank_track_and_nothing_with_the_motor_off() {
+        let mut drv = drive(0, DriveType::GCR800K);
+        blank_of(&mut drv, FloppyType::Mac800K).unwrap();
+        drv.stream.seed_weak_bits(Some(1));
+        drv.motor = true;
+        drv.not_ready = 0;
+        drv.update_ticks_per_bit();
+        drv.stream.cell_phase = drv.stream.minute_ticks / 2;
+
+        // Past the first cells, each pulse on RD is a bit the controller reads
+        for _ in 0..8 {
+            drv.stream.next_bit(0);
+        }
+        let mut pulses = 0;
+        for _ in 0..1000 {
+            let pulse = drv.get_head_bit(0);
+            assert_eq!(pulse, drv.stream.next_bit(0));
+            pulses += usize::from(pulse);
+        }
+        assert!((300..700).contains(&pulses));
+
+        drv.motor = false;
+        assert!(!drv.get_head_bit(0));
+    }
+
+    #[test]
+    fn a_reformat_keeps_the_head_on_the_cell_it_writes() {
+        let mut drv = drive(0, DriveType::SuperDrive);
+        blank_of(&mut drv, FloppyType::Mac800K).unwrap();
+        drv.write_drive_reg(MFMMODE);
+        for _ in 0..30000 {
+            drv.stream.next_bit(0);
+        }
+        let start = drv.stream.track_position;
+
+        // Back at its start, the write goes on in the cells the track grows by
+        write_cells(&mut drv, 74641);
+        assert_eq!(track_length(&drv), 100000);
+        assert_eq!(drv.stream.track_position, start + 1);
     }
 
     #[test]

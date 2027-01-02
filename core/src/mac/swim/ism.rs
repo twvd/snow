@@ -488,11 +488,17 @@ impl SwimChip {
         head: usize,
         ticks: Ticks,
     ) -> Result<()> {
-        self.bit_cycles += ticks;
-        while self.bit_cycles >= stream.ticks_per_bit() {
-            self.bit_cycles -= stream.ticks_per_bit();
+        let rate = stream.cell_rate(head);
+        if rate == 0 {
+            return Ok(());
+        }
+        let cell = stream.minute_ticks;
+        self.disk_phase += ticks * rate;
+        while self.disk_phase >= cell {
+            self.disk_phase -= cell;
             self.ism_tick_bit(stream, head)?;
         }
+        stream.cell_phase = self.disk_phase;
         Ok(())
     }
 
@@ -716,8 +722,14 @@ mod tests {
     /// CA0, CA1 and CA2 high, LSTRB low then high: eject with SEL low
     const PHASES_EJECT: [u8; 2] = [0xF7, 0xFF];
 
+    /// The address of a register, as written
     fn reg(reg: Address) -> Address {
         reg << 9
+    }
+
+    /// The address of a register, as read: with A3 set (SWIM Chip User's Reference, 1988)
+    fn rreg(reg: Address) -> Address {
+        (reg | 8) << 9
     }
 
     /// SWIM in ISM mode, a disk spinning in the first drive
@@ -743,12 +755,43 @@ mod tests {
         swim
     }
 
+    #[test]
+    fn a3_decides_whether_an_access_reads_or_writes() {
+        let mut swim = swim(0x44);
+        // A read with A3 low writes the register with the value on the bus
+        swim.read_on_bus(reg(REG_SETUP), 0x40);
+        assert_eq!(swim.read(rreg(REG_SETUP)), Some(0x40));
+        // A write with A3 high reads the register: reading the error register clears it
+        swim.chip.ism_error.set_overrun(true);
+        swim.write(rreg(REG_ERROR), 0);
+        assert_eq!(swim.read(rreg(REG_ERROR)), Some(0x00));
+    }
+
+    #[test]
+    fn switch_to_ism_looks_at_bit_6_only() {
+        for (writes, ism) in [
+            (&[0x57, 0x17, 0x57, 0x57][..], true),
+            // As the Classic's factory test does
+            (&[0x5F, 0x1F, 0x5F, 0x5F], true),
+            // The sequence starts at the second write
+            (&[0x57, 0x57, 0x17, 0x57, 0x57], true),
+            (&[0x57, 0x17, 0x17, 0x57], false),
+        ] {
+            let mut swim = Swim::new(true, 16_000_000);
+            swim.write(reg(13), 0);
+            for &val in writes {
+                swim.write(reg(15), val);
+            }
+            assert_eq!(swim.mode == SwimMode::Ism, ism, "{writes:02X?}");
+        }
+    }
+
     fn start(swim: &mut Swim, mode: u8) {
         swim.write(reg(REG_MODE_ZERO), MODE_WRITE | MODE_ACTION);
         swim.write(reg(REG_MODE_ONE), mode);
         swim.write(reg(REG_MODE_ONE), MODE_CLEAR_FIFO);
         swim.write(reg(REG_MODE_ZERO), MODE_CLEAR_FIFO);
-        swim.read(reg(REG_ERROR));
+        swim.read(rreg(REG_ERROR));
     }
 
     fn tick_bit(swim: &mut Swim) {
@@ -768,7 +811,7 @@ mod tests {
         swim.write(reg(REG_DATA), *data.next().unwrap());
         swim.write(reg(REG_MODE_ONE), MODE_ACTION);
         while swim.chip.ism_mode.action() {
-            if swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x80 != 0
+            if swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x80 != 0
                 && let Some(val) = data.next()
             {
                 swim.write(reg(REG_DATA), *val);
@@ -776,7 +819,7 @@ mod tests {
             tick_bit(&mut swim);
         }
         // The write ends when the FIFO runs empty
-        assert_eq!(swim.read(reg(REG_ERROR)), Some(0x01));
+        assert_eq!(swim.read(rreg(REG_ERROR)), Some(0x01));
         assert_eq!(
             swim.drive(0).stream.track_position,
             position + DATA.len() * 8 + 1
@@ -788,12 +831,12 @@ mod tests {
         let mut read = vec![];
         while read.len() < DATA.len() {
             tick_bit(&mut swim);
-            if swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x80 != 0 {
-                read.push(swim.read(reg(REG_DATA)).unwrap());
+            if swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x80 != 0 {
+                read.push(swim.read(rreg(REG_DATA)).unwrap());
             }
         }
         assert_eq!(read, DATA);
-        assert_eq!(swim.read(reg(REG_ERROR)), Some(0x00));
+        assert_eq!(swim.read(rreg(REG_ERROR)), Some(0x00));
     }
 
     #[test]
@@ -805,8 +848,8 @@ mod tests {
         for _ in 0..100 {
             tick_bit(&mut swim);
         }
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0xE0, 0xE0);
-        assert_eq!(swim.read(reg(REG_ERROR)), Some(0x01));
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0xE0, 0xE0);
+        assert_eq!(swim.read(rreg(REG_ERROR)), Some(0x01));
     }
 
     fn params(swim: &mut Swim, vals: &[u8], count: usize) -> Vec<u8> {
@@ -815,7 +858,7 @@ mod tests {
             swim.write(reg(REG_PARAM), val);
         }
         (0..count)
-            .map(|_| swim.read(reg(REG_PARAM)).unwrap())
+            .map(|_| swim.read(rreg(REG_PARAM)).unwrap())
             .collect()
     }
 
@@ -851,18 +894,18 @@ mod tests {
     #[test]
     fn swim2_stays_ism() {
         let mut swim = Swim::new_swim2(16_000_000).with_drives(&[DriveType::SuperDrive]);
-        assert_eq!(swim.read(reg(REG_STATUS)), Some(0x40));
+        assert_eq!(swim.read(rreg(REG_STATUS)), Some(0x40));
         swim.write(reg(REG_MODE_ONE), 0x17);
-        assert_eq!(swim.read(reg(REG_STATUS)), Some(0x57));
+        assert_eq!(swim.read(rreg(REG_STATUS)), Some(0x57));
         swim.write(reg(REG_MODE_ZERO), 0xF8);
         assert_eq!(swim.mode, SwimMode::Ism);
-        assert_eq!(swim.read(reg(REG_STATUS)), Some(0x47));
+        assert_eq!(swim.read(rreg(REG_STATUS)), Some(0x47));
 
         // The phase register still answers, which is how the ROM tells
         // the SWIM2 from the SWIM
         for val in [0xF5, 0xF6, 0xF7] {
             swim.write(reg(REG_PHASES), val);
-            assert_eq!(swim.read(reg(REG_PHASES)), Some(val));
+            assert_eq!(swim.read(rreg(REG_PHASES)), Some(val));
         }
     }
 
@@ -876,24 +919,24 @@ mod tests {
         swim.write(reg(REG_DATA), 0);
         swim.write(reg(REG_DATA), 0);
         swim.write(reg(REG_MODE_ONE), MODE_ACTION);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0xC0, 0x00);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0xC0, 0x00);
 
         // Each byte makes room in the FIFO after its time
         for _ in 0..20 {
             swim.tick(BYTE_TICKS - 1, ()).unwrap();
-            assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0xC0, 0x00);
+            assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0xC0, 0x00);
             swim.tick(1, ()).unwrap();
-            assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0xC0, 0x80);
+            assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0xC0, 0x80);
             swim.write(reg(REG_DATA), 0);
         }
 
         // Then the FIFO runs empty, which ends the write
         swim.tick(2 * BYTE_TICKS, ()).unwrap();
         assert!(swim.chip.ism_mode.action());
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0xE0, 0xC0);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0xE0, 0xC0);
         swim.tick(BYTE_TICKS, ()).unwrap();
         assert!(!swim.chip.ism_mode.action());
-        assert_eq!(swim.read(reg(REG_ERROR)), Some(0x01));
+        assert_eq!(swim.read(rreg(REG_ERROR)), Some(0x01));
     }
 
     #[test]
@@ -920,15 +963,15 @@ mod tests {
         let mut swim = swim(0x20);
         swim.write(reg(REG_MODE_ONE), MODE_MOTOR | MODE_DRIVE1);
         swim.write(reg(REG_PHASES), PHASES_MOTOR_ON);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x08, 0x00);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x08, 0x00);
 
         // The drive enable bit without MotorOn does not enable the drive
         swim.write(reg(REG_MODE_ZERO), MODE_MOTOR);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x08, 0x08);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x08, 0x08);
 
         swim.write(reg(REG_MODE_ONE), MODE_MOTOR);
         swim.write(reg(REG_MODE_ZERO), MODE_DRIVE1);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x08, 0x08);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x08, 0x08);
     }
 
     #[test]
@@ -939,23 +982,23 @@ mod tests {
         swim.write(reg(REG_MODE_ONE), MODE_MOTOR | MODE_DRIVE1);
         swim.write(reg(REG_PHASES), PHASES_MOTOR_ON);
         swim.write(reg(REG_MODE_ZERO), MODE_MOTOR);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x08, 0x00);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x08, 0x00);
         swim.tick((1 << 23) + 1, ()).unwrap();
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x08, 0x08);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x08, 0x08);
     }
 
     #[test]
     fn handshake_motoron_follows_the_chip() {
         // The motor of the drive is on, but not the MotorOn of the chip
         let mut swim = swim(0xA0);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x10, 0x00);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x10, 0x00);
         swim.write(reg(REG_MODE_ONE), MODE_MOTOR);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x10, 0x10);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x10, 0x10);
         // The MotorOn timer holds it for about half a second
         swim.write(reg(REG_MODE_ZERO), MODE_MOTOR);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x10, 0x10);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x10, 0x10);
         swim.tick((1 << 23) + 1, ()).unwrap();
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x10, 0x00);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x10, 0x00);
     }
 
     #[test]
@@ -969,7 +1012,7 @@ mod tests {
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.write(reg(REG_MODE_ONE), MODE_DRIVE1);
         swim.write(reg(REG_PHASES), PHASES_MOTOR_ON);
-        assert_eq!(swim.read(reg(REG_HANDSHAKE)).unwrap() & 0x08, 0x00);
+        assert_eq!(swim.read(rreg(REG_HANDSHAKE)).unwrap() & 0x08, 0x00);
     }
 
     #[test]

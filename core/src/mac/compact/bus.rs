@@ -140,6 +140,9 @@ pub struct CompactMacBus {
     /// Tracks the last values of the (16-bit) data bus to produce accurate
     /// echoes for open bus reads.
     openbus: [Byte; 2],
+
+    /// Native tick at which the last SCC access ended
+    scc_end: Ticks,
 }
 
 impl CompactMacBus {
@@ -218,6 +221,7 @@ impl CompactMacBus {
             plusmouse_rel_x: 0,
             plusmouse_rel_y: 0,
             openbus: Default::default(),
+            scc_end: 0,
         };
 
         bus.disable_memtest();
@@ -473,11 +477,28 @@ impl CompactMacBus {
     }
 
     fn iwm_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
-        self.swim.read(addr).map(u32::from)
+        let (select, data) = if self.native_clock.is_overclocking() {
+            (0, 0)
+        } else {
+            iwm_cycle_points(self.model)
+        };
+        // An undriven data bus keeps the last value on its lane
+        let undriven = self.openbus[1];
+        let value = self
+            .swim
+            .read_in_cycle(addr, select, data, undriven)
+            .unwrap_or(undriven);
+        Some(value.into())
     }
 
     fn iwm_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
-        self.swim.write(addr, val as Byte)
+        let (select, data) = if self.native_clock.is_overclocking() {
+            (0, 0)
+        } else {
+            iwm_cycle_points(self.model)
+        };
+        self.swim.write_in_cycle(addr, val as Byte, select, data);
+        Some(())
     }
 
     fn via_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
@@ -612,16 +633,66 @@ impl CompactMacBus {
             .set_cpu_frequency(bus_frequency.unwrap_or_else(|| self.bus_frequency()));
     }
 
-    /// Stall of a RAM cycle while the memory controller gives the RAM to the
-    /// video, polled every 2 cycles with the bus ticked in between, or None
-    /// once it can go on. The check is against the bus as last ticked.
-    /// https://www.bigmessowires.com/2011/08/25/68000-interleaved-memory-controller-design/
-    fn stall(&self, acc: &BusAccess<Bus68000>) -> Option<Ticks> {
-        let ram = (0x0000_0000..=0x003F_FFFF).contains(&acc.addr);
-        let interleave = self
-            .model
-            .ram_interleave_cpu(self.native_clock.native_ticks());
-        (ram && !self.video.in_blanking_period() && !interleave).then_some(2)
+    /// Wait states of a RAM access on the Macintosh SE and Classic. Their
+    /// memory controller, the BBU, runs RAM cycles on a fixed grid, two in
+    /// every 8 clocks, and the video and the sound take some of them. An
+    /// access gets the first RAM cycle from its start that they don't take,
+    /// and ends with it: the BBU asserts /DTACK in its S4 (Designing Cards and
+    /// Drivers for the Macintosh II and Macintosh SE, 1987, chapter 13,
+    /// "Accessing the Macintosh SE electronics").
+    ///
+    /// The Macintosh 128K, 512K and Plus have the same RAM access points, and
+    /// the video takes every other one during the visible part of a line
+    /// (Guide to the Macintosh Family Hardware, 1990, chapter 5, "RAM access
+    /// rate in the Macintosh Plus computer"). Their CPU accesses also wait
+    /// for an access point in the blanking, as measured on a real Plus.
+    ///
+    /// When overclocking, the RAM cycles are not modelled.
+    fn ram_waits(&self, acc: &BusAccess<Bus68000>) -> Ticks {
+        if self.native_clock.is_overclocking() {
+            return 0;
+        }
+        let now = self.native_clock.native_ticks();
+        self.native_clock.native_waits(acc, |start| {
+            now + if self.model >= MacModel::SE {
+                self.video.se_ram_cycle_end(start - now)
+            } else {
+                self.video.plus_ram_cycle_end(start - now)
+            }
+        })
+    }
+
+    /// Wait states of an SCC access on the Macintosh SE and Classic, and the
+    /// time at which it ends. The BBU holds /DTACK off for the SCC, to
+    /// separate two successive accesses (Designing Cards and Drivers for the
+    /// Macintosh II and Macintosh SE, 1987, table 13-2). An access ends 4 CPU
+    /// clocks later than one to the other devices, and starts at least 16
+    /// clocks after the previous one ended. These delays were obtained by
+    /// measurements on a real SE.
+    fn scc_waits(&self, acc: &BusAccess<Bus68000>) -> (Ticks, Ticks) {
+        let mut end = 0;
+        let waits = self.native_clock.native_waits(acc, |start| {
+            end = start.max(self.scc_end + 16) + 8;
+            end
+        });
+        (waits, end)
+    }
+
+    /// Wait states of an SCC access on the Macintosh 128K, 512K and Plus. The
+    /// timing PAL asserts /DTACK for it at one point of its 8-clock cycle:
+    /// the end of the RAM cycle that is the CPU's during the visible part of
+    /// a line. The access waits for it, with at least one wait state.
+    ///
+    /// No public manual gives this. The Guide to the Macintosh Family
+    /// Hardware, 1990, says only that a word access to the SCC shifts the
+    /// phase of the processor clock on these models. A timing program
+    /// measures it on a real Plus, and the equations of the timing PAL, the
+    /// same on the 128K, 512K and Plus, give the same.
+    fn plus_scc_waits(&self, acc: &BusAccess<Bus68000>) -> Ticks {
+        let now = self.native_clock.native_ticks();
+        self.native_clock.native_waits(acc, |start| {
+            now + self.video.plus_scc_cycle_end(start - now)
+        })
     }
 
     /// A VPA cycle is synchronous with the E clock. Once the CPU has seen
@@ -646,19 +717,37 @@ impl CompactMacBus {
     }
 
     /// An access to the other devices takes native time: it starts on a
-    /// native tick
+    /// native tick. The devices are ticked up to its start first, so that
+    /// they see it when it happens.
     fn io_access(&mut self, acc: BusAccess<Bus68000>, region: Region) -> BusResponse {
+        if acc.pending > 0 {
+            return BusResponse::Stall(0);
+        }
         let w = match self.native_clock.device_sync(&acc) {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
         };
         match region {
             Region::Scsi => self.scsi_cycle(acc, w),
-            Region::Scc => self.scc_cycle(acc, w),
+            Region::Scc if self.model >= MacModel::SE => {
+                let (w, end) = self.scc_waits(&acc);
+                let response = self.scc_cycle(acc, w);
+                if !matches!(response, BusResponse::BusError) {
+                    self.scc_end = end;
+                }
+                response
+            }
+            Region::Scc => {
+                let w = self.plus_scc_waits(&acc);
+                self.scc_cycle(acc, w)
+            }
             // On the lower byte lane, at odd addresses
             Region::Iwm => {
                 let hold = self.swim.hold(&self.native_clock);
-                let w = self.native_clock.scale_dev_waits(w, hold);
+                if hold > 0 {
+                    return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
+                }
+                self.swim.record_access(&self.native_clock);
                 bus_access_byte_lane::<2, 1, _, _>(acc, w, self, Self::iwm_read, Self::iwm_write)
             }
             _ => unreachable!(),
@@ -782,10 +871,6 @@ impl Bus<Address, Byte> for CompactMacBus {
 
     #[inline(always)]
     fn access(&mut self, acc: BusAccess<Bus68000>) -> Result<BusResponse> {
-        if let Some(stall) = self.stall(&acc) {
-            return Ok(BusResponse::Stall(stall));
-        }
-
         self.end_overlay(acc.addr, acc.write);
         let region = self.map[usize::from(self.overlay)][(acc.addr >> MAP_BLOCK_SHIFT) as usize];
         // /VPA is asserted for $E00000-$FFFFFF
@@ -793,9 +878,13 @@ impl Bus<Address, Byte> for CompactMacBus {
             self.vpa_cycle(acc, region)
         } else {
             match region {
-                Region::Ram => bus_access_word(acc, 0, self, Self::ram_read, Self::ram_write),
+                Region::Ram => {
+                    let w = self.ram_waits(&acc);
+                    bus_access_word(acc, w, self, Self::ram_read, Self::ram_write)
+                }
                 Region::RamOverlay => {
-                    bus_access_word(acc, 0, self, Self::ram_read, Self::ram_write_overlay)
+                    let w = self.ram_waits(&acc);
+                    bus_access_word(acc, w, self, Self::ram_read, Self::ram_write_overlay)
                 }
                 Region::Rom => bus_access_word(acc, 0, self, Self::rom_read, Self::no_write),
                 Region::OpenBus => {
@@ -1082,6 +1171,21 @@ fn region(model: MacModel, overlay: bool, addr: Address) -> Region {
     } else {
         region_plus(model, overlay, addr)
     }
+}
+
+/// When the IWM or SWIM sees an access, in its ticks into the bus cycle. Its
+/// select line falls with /AS, which the 68000 asserts in S2, one clock into
+/// the cycle. The CPU takes the read data and negates /AS on the falling edge
+/// of the clock entering S7, 3.5 clocks into it: the data is that of the last
+/// tick of the controller before then (MC68000 User's Manual, section 5.1.1,
+/// "Read Cycle"). The controller latches the address on the falling edge of
+/// its /DEV and the write data on the rising edge (IWM specification, rev 19,
+/// "Signal and Bus operation Description"). /DEV is the select line of the
+/// IWM on the Plus (BMU1 PAL, schematic 050-0159-A) and on the SE (BBU,
+/// BOMARC SE schematic), decoded from the address and /AS.
+fn iwm_cycle_points(model: MacModel) -> (Ticks, Ticks) {
+    let per_clock = swim_ticks_per_tick(model);
+    (per_clock, 7 * per_clock / 2)
 }
 
 /// IWM or SWIM ticks per C8M tick: its FCLK is C8M on the Plus (schematic

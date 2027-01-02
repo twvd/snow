@@ -2,12 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 use snow_floppy::bits525::CELLS;
-use snow_floppy::flux::FluxTicks;
+use snow_floppy::flux::{FluxTicks, NS_PER_TICK};
 use snow_floppy::{Floppy, Floppy525BitData, FloppyBitData, TrackLength, TrackType};
 
 use super::WeakBitRng;
 use crate::devices::floppy_manager::FloppyDisk;
 use crate::tickable::Ticks;
+
+/// Flux ticks per second
+pub(super) const FLUX_TICK_RATE: i64 = 1_000_000_000 / NS_PER_TICK as i64;
+
+fn flux_tick_rate() -> i64 {
+    FLUX_TICK_RATE
+}
 
 /// The disk of a stream
 // A Mac disk image is much the larger of the two. It stays in line: a Box would add a pointer
@@ -34,6 +41,10 @@ const MFM_TRACK_CELLS: usize = 90_000;
 /// in MFM.
 const MAX_EMPTY_CELLS: usize = 4;
 
+/// The length of the pulse a drive puts out on RD at each flux transition, in ns: 400 to 800 ns
+/// (400K drive spec 699-0285-A, 3.4.6, T4). A real Macintosh SE's drive gives about 400 ns.
+const RD_PULSE_NS: Ticks = 400;
+
 /// A write that goes on cell after cell
 struct WriteRun {
     head: usize,
@@ -46,6 +57,28 @@ struct WriteRun {
     last: usize,
     /// The cells it wrote
     cells: usize,
+}
+
+/// Where the disk is in its turn under a head (see `FloppyStream::turn_angle()`)
+#[derive(Clone, Copy)]
+struct Angle {
+    /// The turn of the track's turns it is in, on a flux track that holds several
+    turn: u128,
+    /// The time from the start of that turn
+    passed: u128,
+    /// The time of a turn, in the unit of `passed`
+    length: u128,
+}
+
+/// Where a head is on its track, while the other head reads
+#[derive(Serialize, Deserialize, Default, Clone, Copy)]
+struct HeadPlace {
+    position: usize,
+    position_bits: usize,
+    flux_ticks: FluxTicks,
+    flux_left: i64,
+    /// The ticks the disk turned since the head was left
+    ticks: Ticks,
 }
 
 /// The disk under the heads of a floppy drive, which the controller reads and writes bit by bit.
@@ -67,7 +100,20 @@ pub struct FloppyStream {
     /// The position on the track: a bit of a bitstream track, a transition of a flux track
     pub(crate) track_position: usize,
 
-    /// Amount of ticks a physical bit is under the drive head
+    /// The bits of the bitstream track that `track_position` counts in, 0 before the first
+    #[serde(default)]
+    pub(crate) position_bits: usize,
+
+    /// The head `track_position` is for
+    #[serde(default)]
+    selected_head: usize,
+
+    /// The place of the other head, which the disk turns under as well
+    #[serde(default)]
+    other_place: HeadPlace,
+
+    /// Amount of ticks a physical bit is under the drive head on a track of the nominal
+    /// length, rounded up
     pub(super) ticks_per_bit: Ticks,
 
     /// On a drive that formats a double-density disk in either mode, GCR or MFM (the
@@ -78,6 +124,12 @@ pub struct FloppyStream {
     /// The write going on: where it started and how many cells it wrote
     #[serde(skip)]
     write_run: Option<WriteRun>,
+
+    /// The turns of the disk in a minute, 0 when it doesn't turn
+    pub(super) rpm: Ticks,
+
+    /// The ticks of a minute
+    pub(super) minute_ticks: Ticks,
 
     /// The disk spins under the heads: the controller reads and writes it only then
     pub(super) spinning: bool,
@@ -92,13 +144,32 @@ pub struct FloppyStream {
     /// Amount of flux ticks for current transition (for flux tracks)
     pub(super) flux_ticks: FluxTicks,
 
-    /// Amount of flux ticks left for current transition (for flux tracks)
-    pub(super) flux_ticks_left: FluxTicks,
+    /// Time left to the current transition (for flux tracks), in a unit that both clocks
+    /// count whole: a tick of the controller is `FLUX_TICK_RATE` of it, and a flux tick
+    /// `tick_rate`. The disk turns `flux_step` of it in a tick.
+    pub(super) flux_left: i64,
 
-    head_bit: [bool; 2],
+    /// Ticks of the controller per second
+    pub(super) tick_rate: Ticks,
+
+    /// How far a flux track turns in a tick of the controller, in the unit of `flux_left`:
+    /// `FLUX_TICK_RATE` when the disk turns at the speed the track was recorded at, 0 when it
+    /// doesn't turn
+    #[serde(default = "flux_tick_rate")]
+    pub(super) flux_step: i64,
+
+    /// How far the cell under the heads has turned, in the unit of the controller's disk phase
+    /// (ticks times the cell rate), as the controller last ran (bitstream tracks)
+    #[serde(default)]
+    pub(super) cell_phase: Ticks,
 
     /// Cells in a row without a flux transition, as they came off the disk
     empty_cells: usize,
+
+    /// The noise drawn ahead for the cell turning under the head, on a bitstream track: RD
+    /// shows it before the controller reads it
+    #[serde(default)]
+    next_noise: Option<bool>,
 
     /// Noise source for garbage read while the drive is not ready, and for weak bits
     weak_bit_rng: WeakBitRng,
@@ -123,16 +194,24 @@ impl FloppyStream {
             disk,
             track,
             track_position: 0,
+            position_bits: 0,
+            selected_head: 0,
+            other_place: HeadPlace::default(),
             ticks_per_bit: Ticks::MAX,
             turn_cells: 0,
             write_run: None,
+            rpm: 0,
+            minute_ticks: 0,
             spinning: false,
             not_ready: false,
             double_sided,
             flux_ticks: 0,
-            flux_ticks_left: 0,
-            head_bit: [false; 2],
+            flux_left: 0,
+            tick_rate: FLUX_TICK_RATE as Ticks,
+            flux_step: FLUX_TICK_RATE,
+            cell_phase: 0,
             empty_cells: 0,
+            next_noise: None,
             weak_bit_rng: WeakBitRng::default(),
         }
     }
@@ -219,11 +298,245 @@ impl FloppyStream {
         self.ticks_per_bit
     }
 
+    /// Gets the bits of the bitstream track under `head`, None on a flux track, with no disk, or
+    /// on a 5.25" disk
+    pub fn track_bits(&self, head: usize) -> Option<usize> {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return None;
+        };
+        match disk.data.get_track_length(head, self.track) {
+            TrackLength::Bits(bits) => Some(bits),
+            TrackLength::Transitions(_) => None,
+        }
+    }
+
+    /// How far the disk turns in a tick, in units of a cell / `minute_ticks`: a turn holds
+    /// the track's bits, so a cell lasts minute_ticks / (rpm x bits) ticks. 0 when the disk
+    /// doesn't turn.
+    #[inline]
+    pub fn cell_rate(&self, head: usize) -> Ticks {
+        if self.rpm == 0 {
+            return 0;
+        }
+        self.track_bits(head)
+            .map_or(0, |bits| self.rpm * bits as Ticks)
+    }
+
     /// Gets the head that reads and writes, from the level of the SEL line. Every disk has two
     /// sides, a 400K one too: only the drive can lack the upper head.
     #[inline]
     pub fn head(&self, sel: bool) -> usize {
         if self.double_sided && sel { 1 } else { 0 }
+    }
+
+    /// Gets the head that `track_position` is for
+    pub(super) fn selected_head(&self) -> usize {
+        self.selected_head
+    }
+
+    /// Makes `head` the one that reads and writes for the next `ticks`. Both heads are on
+    /// the disk, which turns under the one left as well (800K drive ERS 669-0452-A, 3.2.4.5:
+    /// SEL chooses the side that RDDATA comes from). Bitstream tracks on both sides share one
+    /// position, kept at the same place in the turn (see `keep_angle()`). A flux track counts
+    /// its transitions instead: with one on either side, each head keeps its own place, and
+    /// the one left moves on by the ticks that passed when it is selected again.
+    pub(super) fn select_head(&mut self, head: usize, ticks: Ticks) {
+        if head != self.selected_head {
+            let left = HeadPlace {
+                position: self.track_position,
+                position_bits: self.position_bits,
+                flux_ticks: self.flux_ticks,
+                flux_left: self.flux_left,
+                ticks: 0,
+            };
+            self.selected_head = head;
+            if self.track_type(0) == TrackType::Bitstream
+                && self.track_type(1) == TrackType::Bitstream
+            {
+                self.other_place = left;
+            } else {
+                let place = std::mem::replace(&mut self.other_place, left);
+                self.track_position = place.position;
+                self.position_bits = place.position_bits;
+                self.flux_ticks = place.flux_ticks;
+                self.flux_left = place.flux_left;
+                self.turn_unread(head, place.ticks);
+            }
+        }
+        self.other_place.ticks += ticks;
+    }
+
+    /// Moves the place of `head` on by `ticks` of the disk turning, with nothing read
+    fn turn_unread(&mut self, head: usize, ticks: Ticks) {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return;
+        };
+        match disk.data.get_track_length(head, self.track) {
+            TrackLength::Bits(0) => (),
+            TrackLength::Bits(tracklen) => {
+                self.keep_angle(tracklen);
+                let rate = u128::from(self.cell_rate(head));
+                if let Some(cells) =
+                    (u128::from(ticks) * rate).checked_div(self.minute_ticks.into())
+                {
+                    let cells = (cells % tracklen as u128) as usize;
+                    self.track_position = (self.track_position + cells) % tracklen;
+                }
+            }
+            TrackLength::Transitions(0) => (),
+            TrackLength::Transitions(count) => {
+                let mut time = i128::from(ticks) * i128::from(self.flux_step);
+                // Whole passes over the track bring the head back where it was: after more than
+                // about two turns, the time is taken modulo the track's
+                if self.rpm != 0 && ticks > 2 * self.minute_ticks / self.rpm {
+                    let total: i128 = (0..count)
+                        .map(|n| i128::from(disk.data.get_track_transition(head, self.track, n)))
+                        .sum();
+                    if let Some(rest) = time.checked_rem(total * i128::from(self.tick_rate)) {
+                        time = rest;
+                    }
+                }
+                self.flux_left -= time as i64;
+                while self.flux_left <= 0 {
+                    self.next_transition(head);
+                }
+            }
+        }
+    }
+
+    /// Moves the heads to `track`. The disk stays where it is in its turn: each head is put at
+    /// the same fraction of the new track's turn, in time. A flux track's turn is the sum of
+    /// its intervals, over the turns it holds; a bitstream track's turn holds its bits at equal
+    /// lengths.
+    pub(super) fn step_to(&mut self, track: usize) {
+        let head = self.selected_head;
+        let mut place = HeadPlace {
+            position: self.track_position,
+            position_bits: self.position_bits,
+            flux_ticks: self.flux_ticks,
+            flux_left: self.flux_left,
+            ticks: 0,
+        };
+        let mut other = self.other_place;
+        let angle = self.turn_angle(head, &place);
+        let other_angle = self.turn_angle(head ^ 1, &other);
+
+        self.track = track;
+        place.flux_ticks = 0;
+        place.flux_left = 0;
+        if let Some(angle) = angle {
+            self.put_at_angle(head, angle, &mut place);
+        }
+        if let Some(angle) = other_angle {
+            self.put_at_angle(head ^ 1, angle, &mut other);
+        }
+        self.track_position = place.position;
+        self.position_bits = place.position_bits;
+        self.flux_ticks = place.flux_ticks;
+        self.flux_left = place.flux_left;
+        self.other_place = other;
+    }
+
+    /// Where `place` is in the turn of the track under `head`. None with no disk, or on a track
+    /// with nothing on it.
+    ///
+    /// A flux track can hold several turns, one after another: each is taken as the time of
+    /// all of them over their count. They differ by the speed of the drive that captured them,
+    /// a fraction of a percent.
+    fn turn_angle(&self, head: usize, place: &HeadPlace) -> Option<Angle> {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return None;
+        };
+        match disk.data.get_track_length(head, self.track) {
+            TrackLength::Bits(0) if place.position_bits == 0 => None,
+            TrackLength::Bits(bits) => {
+                let bits = if place.position_bits != 0 {
+                    place.position_bits
+                } else {
+                    bits
+                };
+                Some(Angle {
+                    turn: 0,
+                    passed: (place.position % bits) as u128,
+                    length: bits as u128,
+                })
+            }
+            TrackLength::Transitions(0) => None,
+            TrackLength::Transitions(count) => {
+                // In the unit of flux_left: up to the transition ahead, less the time left to it
+                let tick_rate = self.tick_rate as u128;
+                let ahead = place.position % count;
+                let mut total = 0;
+                let mut passed = 0;
+                for n in 0..count {
+                    total += disk.data.get_track_transition(head, self.track, n).max(0) as u128;
+                    if n == ahead {
+                        passed = total;
+                    }
+                }
+                let passed = (passed * tick_rate).saturating_sub(place.flux_left.max(0) as u128);
+                let turns = disk.data.get_flux_turns(head, self.track) as u128;
+                let length = (total * tick_rate / turns).max(1);
+                let turn = (passed / length).min(turns - 1);
+                Some(Angle {
+                    turn,
+                    passed: passed - turn * length,
+                    length,
+                })
+            }
+        }
+    }
+
+    /// Puts `place` at `angle` (see `turn_angle()`) in the turn of the track under `head`
+    /// A flux track that holds several turns takes it to the turn of the same number, counted
+    /// round its turns.
+    fn put_at_angle(&self, head: usize, angle: Angle, place: &mut HeadPlace) {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return;
+        };
+        match disk.data.get_track_length(head, self.track) {
+            TrackLength::Bits(bits) => {
+                place.position = (angle.passed * bits as u128 / angle.length) as usize;
+                place.position_bits = bits;
+            }
+            TrackLength::Transitions(0) => (),
+            TrackLength::Transitions(count) => {
+                let tick_rate = self.tick_rate as u128;
+                let interval = |n| disk.data.get_track_transition(head, self.track, n);
+                let total: u128 = (0..count).map(|n| interval(n).max(0) as u128).sum();
+                let turns = disk.data.get_flux_turns(head, self.track) as u128;
+                let length = (total * tick_rate / turns).max(1);
+                let target = angle.turn % turns * length + angle.passed * length / angle.length;
+                let mut time = 0;
+                for n in 0..count {
+                    time += interval(n).max(0) as u128 * tick_rate;
+                    if time > target || n == count - 1 {
+                        place.position = n;
+                        place.flux_ticks = interval(n);
+                        place.flux_left = (time.saturating_sub(target)) as i64;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts both heads at the start of the track, as when the motor starts
+    pub(super) fn rewind(&mut self) {
+        self.track_position = 0;
+        self.other_place = HeadPlace::default();
+    }
+
+    /// On a bitstream track of `tracklen` bits: when `track_position` counts in the bits of
+    /// another track or head, of another length, takes it to the same place in the turn
+    fn keep_angle(&mut self, tracklen: usize) {
+        if tracklen != self.position_bits {
+            if let Some(position) = (self.track_position * tracklen).checked_div(self.position_bits)
+            {
+                self.track_position = position;
+            }
+            self.position_bits = tracklen;
+        }
     }
 
     /// Gets the track under the heads
@@ -267,7 +580,40 @@ impl FloppyStream {
                 // has the other side selected or we just changed tracks.
                 floppy.get_track_bit(head, self.track, self.track_position % tracklen)
             }
-            TrackType::Flux => self.head_bit[head],
+            // No cells: a flux track has no bit under the head
+            TrackType::Flux => false,
+        }
+    }
+
+    /// Whether the drive puts out a read data pulse on RD: for RD_PULSE_NS from each
+    /// transition. On a bitstream track, a 1 has its transition in the middle of its cell.
+    pub(crate) fn rd_pulse(&self, head: usize) -> bool {
+        let Some(floppy) = self.floppy() else {
+            return self.head_bit(head);
+        };
+        match floppy.get_track_length(head, self.track) {
+            TrackLength::Bits(tracklen) => {
+                // The cell turning under the head follows the last one read. Past the cells a
+                // drive reads as they are, it puts out noise there, which the controller reads
+                // too (see `read_cell()`).
+                let rate = self.cell_rate(head);
+                let middle = self.minute_ticks / 2;
+                let pulse = rate * self.tick_rate * RD_PULSE_NS / 1_000_000_000;
+                (middle..middle + pulse).contains(&self.cell_phase)
+                    && (self.next_noise == Some(true)
+                        || floppy.get_track_bit(
+                            head,
+                            self.track,
+                            (self.track_position + 1) % tracklen,
+                        ))
+            }
+            TrackLength::Transitions(0) => false,
+            TrackLength::Transitions(_) => {
+                // The time since the last transition, in the unit of flux_left
+                let tick_rate = self.tick_rate as i64;
+                let since = i64::from(self.flux_ticks) * tick_rate - self.flux_left;
+                since < tick_rate * self.flux_step * RD_PULSE_NS as i64 / 1_000_000_000
+            }
         }
     }
 
@@ -291,6 +637,7 @@ impl FloppyStream {
         let TrackLength::Bits(tracklen) = floppy.get_track_length(head, self.track) else {
             unreachable!()
         };
+        self.keep_angle(tracklen);
         self.track_position = (self.track_position + 1) % tracklen;
 
         // Garbage if drive is not yet ready
@@ -299,7 +646,18 @@ impl FloppyStream {
         } else {
             self.head_bit(head)
         };
-        self.read_cell(bit)
+        let bit = self.read_cell(bit);
+
+        // Draws the noise of the next cell now if it has no transition either, for RD
+        let next = (self.track_position + 1) % tracklen;
+        if self.empty_cells >= MAX_EMPTY_CELLS
+            && self
+                .floppy()
+                .is_some_and(|floppy| !floppy.get_track_bit(head, self.track, next))
+        {
+            self.next_noise = Some(self.weak_bit());
+        }
+        bit
     }
 
     /// Passes a cell that comes off a Mac disk through the read amplifier of the drive. Returns
@@ -316,7 +674,75 @@ impl FloppyStream {
             return true;
         }
         self.empty_cells += 1;
-        self.empty_cells > MAX_EMPTY_CELLS && self.weak_bit()
+        let noise = self.next_noise.take();
+        self.empty_cells > MAX_EMPTY_CELLS && noise.unwrap_or_else(|| self.weak_bit())
+    }
+
+    /// Gets the bits of the bitstream track under `head`
+    fn read_track(&self, head: usize) -> Vec<bool> {
+        let Disk::Mac(Some(disk)) = &self.disk else {
+            return Vec::new();
+        };
+        let TrackLength::Bits(len) = disk.data.get_track_length(head, self.track) else {
+            return Vec::new();
+        };
+        (0..len)
+            .map(|position| disk.data.get_track_bit(head, self.track, position))
+            .collect()
+    }
+
+    /// Gets whether a write records on the disk: there is one, and it isn't write-protected
+    fn records_writes(&self) -> bool {
+        matches!(&self.disk, Disk::Mac(Some(disk)) if !disk.write_protected)
+    }
+
+    /// Replaces the track under `head` with `bits`, a write of a turn that started after bit
+    /// `start`. The write keeps its place in the turn, and the head stays on its last bit.
+    /// Nothing is recorded on a write-protected disk.
+    pub fn replace_track(&mut self, head: usize, start: usize, bits: &[bool]) {
+        let Some(old_len) = self.track_bits(head) else {
+            return;
+        };
+        if !self.records_writes() {
+            return;
+        }
+        let first = (start + 1) % old_len * bits.len() / old_len;
+        let mut track = bits.to_vec();
+        track.rotate_right(first);
+        self.put_track(head, &track);
+        self.track_position = (first + bits.len() - 1) % bits.len();
+        self.position_bits = bits.len();
+    }
+
+    /// Puts `bits`, a write that started after bit `start`, in place of the bits that
+    /// turned under `head` since then. The track's length changes by the difference, and
+    /// the head stays on the last bit written. Nothing is recorded on a write-protected disk.
+    pub fn splice_track(&mut self, head: usize, start: usize, bits: &[bool]) {
+        if !self.records_writes() {
+            return;
+        }
+        let mut track = self.read_track(head);
+        let len = track.len();
+        if len == 0 || bits.is_empty() {
+            return;
+        }
+        let first = (start + 1) % len;
+        let passed = (self.track_position + len - start) % len;
+        track.rotate_left(first);
+        track.splice(..passed, bits.iter().copied());
+        let first = first.min(track.len() - 1);
+        track.rotate_right(first);
+        self.put_track(head, &track);
+        self.track_position = (first + bits.len() - 1) % track.len();
+        self.position_bits = track.len();
+    }
+
+    fn put_track(&mut self, head: usize, bits: &[bool]) {
+        if let Disk::Mac(Some(disk)) = &mut self.disk {
+            disk.data.replace_track_bits(head, self.track, bits);
+            disk.dirty = true;
+            disk.written = true;
+        }
     }
 
     /// Writes a bit to the current track position. Nothing is recorded on a write-protected
@@ -399,6 +825,7 @@ impl FloppyStream {
         for (i, &cell) in cells.iter().enumerate() {
             floppy.set_track_bit(head, self.track, i, cell);
         }
+        self.position_bits = cells.len();
         if !mfm_mode {
             self.track_position = 0;
             run.start = 0;
@@ -410,32 +837,40 @@ impl FloppyStream {
     /// (flux tracks)
     #[inline]
     pub fn ticks_to_transition(&self) -> Ticks {
-        self.flux_ticks_left.max(1) as Ticks
+        if self.flux_step == 0 {
+            return Ticks::MAX;
+        }
+        (self.flux_left.max(1) as u64).div_ceil(self.flux_step as u64) as Ticks
     }
 
     /// Advances towards the next flux transition. Returns true when it passes under the head.
     #[inline]
-    pub fn advance_flux(&mut self, head: usize, ticks: Ticks) -> bool {
-        self.flux_ticks_left -= ticks as i16;
-
-        // Not sure how long this should be?
-        if self.flux_ticks_left < self.flux_ticks - 20 {
-            self.head_bit[head] = false;
-        }
-
-        self.flux_ticks_left <= 0
+    pub fn advance_flux(&mut self, ticks: Ticks) -> bool {
+        self.flux_left -= ticks as i64 * self.flux_step;
+        self.flux_left <= 0
     }
 
-    /// Gets the amount of ticks from the last flux transition to the current one
-    #[inline]
-    pub fn transition_ticks(&self) -> FluxTicks {
-        self.flux_ticks
+    /// Counts the edges of a clock `fclks_per_clk` times slower than the controller's in a
+    /// `time` that starts `phase` after an edge. Leaves in `phase` the time from the last edge
+    /// counted to the end. `time` and `phase` are in the unit of `flux_left`.
+    pub fn count_clk_edges(&self, time: i64, fclks_per_clk: Ticks, phase: &mut i64) -> FluxTicks {
+        let clk = (self.flux_step * fclks_per_clk as i64).max(1);
+        let time = *phase + time;
+        *phase = time % clk;
+        (time / clk).try_into().unwrap_or(FluxTicks::MAX)
     }
 
-    /// Marks the current flux transition as read by a head
+    /// Measures the time from the last flux transition to the current one, in the unit of
+    /// `flux_left`
     #[inline]
-    pub fn transition_read(&mut self, head: usize) {
-        self.head_bit[head] = true;
+    pub fn measure_interval(&self) -> i64 {
+        i64::from(self.flux_ticks) * self.tick_rate as i64
+    }
+
+    /// Measures the time from `ticks` of the controller before its last tick to the flux
+    /// transition that passed in that tick, in the unit of `flux_left`
+    pub fn measure_since(&self, ticks: Ticks) -> i64 {
+        ticks as i64 * self.flux_step + self.flux_left
     }
 
     /// Advances to the next flux transition on the track (flux tracks)
@@ -449,6 +884,29 @@ impl FloppyStream {
         let position = (self.track_position + 1) % tlen;
         self.flux_ticks = floppy.get_track_transition(head, self.track, position);
         self.track_position = position;
-        self.flux_ticks_left = self.flux_ticks;
+        // The time past the last transition counts towards this one
+        self.flux_left += i64::from(self.flux_ticks) * self.tick_rate as i64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clk_edges_follow_the_phase_of_the_clock() {
+        // A controller clock of 7.8336 MHz: a flux tick of 125 ns is 0.9792 of its periods
+        let mut stream = FloppyStream::new(true);
+        stream.tick_rate = 7_833_600;
+        let mut phase = 0;
+        let counts: Vec<FluxTicks> = (0..1000)
+            .map(|_| stream.count_clk_edges(48 * 7_833_600, 1, &mut phase))
+            .collect();
+
+        // 47.0016 periods each: mostly 47, and 48 when the edges add up
+        assert!(counts.iter().all(|&count| count == 47 || count == 48));
+        let total: i64 = counts.iter().map(|&count| i64::from(count)).sum();
+        assert_eq!(total, 1000 * 48 * 7_833_600 / 8_000_000);
+        assert_eq!(counts.iter().filter(|&&count| count == 48).count(), 1);
     }
 }

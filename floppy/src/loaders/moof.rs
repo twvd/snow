@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::{FloppyImageLoader, FloppyImageSaver};
+use crate::flux::FluxTicks;
 use crate::{
     FLOPPY_MAX_SIDES, FLOPPY_MAX_TRACKS, Floppy, FloppyBitData, FloppyType, OriginalTrackType,
     TrackLength, TrackType, built_info,
@@ -250,7 +251,7 @@ impl FloppyImageLoader for Moof {
                     let trk = &trks.entries[entry_idx];
                     let mut last = 0;
                     for &b in &data[trk.flux_range()] {
-                        last += b as i16;
+                        last += FluxTicks::from(b);
                         if b == 255 {
                             continue;
                         }

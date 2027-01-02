@@ -292,7 +292,7 @@ impl MacPortableBus {
     }
 
     fn swim_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
-        self.swim.read(addr).map(u32::from)
+        Some(self.swim.read_on_bus(addr, Self::OPENBUS).into())
     }
 
     fn swim_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
@@ -389,7 +389,10 @@ impl MacPortableBus {
             // On the lower byte lane, at odd addresses
             Region::Swim => {
                 let hold = self.swim.hold(&self.native_clock);
-                let w = self.native_clock.scale_dev_waits(w, hold);
+                if hold > 0 {
+                    return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
+                }
+                self.swim.record_access(&self.native_clock);
                 bus_access_byte_lane::<2, 1, _, _>(acc, w, self, Self::swim_read, Self::swim_write)
             }
             // On the upper byte lane, its /IOR and /IOW decoded by the GLU

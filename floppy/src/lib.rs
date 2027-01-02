@@ -232,6 +232,10 @@ pub struct FloppyBitData {
     #[serde(with = "BigArray")]
     pub(crate) flux_trackdata: [Array<Vec<FluxTicks>, FLOPPY_MAX_TRACKS>; FLOPPY_MAX_SIDES],
 
+    /// The turns of the disk a flux track holds, one after another (0: one)
+    #[serde(default, with = "BigArray")]
+    pub(crate) flux_turns: [Array<usize, FLOPPY_MAX_TRACKS>; FLOPPY_MAX_SIDES],
+
     /// Original track types at load time
     #[serde(with = "BigArray")]
     pub(crate) origtracktype: [Array<OriginalTrackType, FLOPPY_MAX_TRACKS>; FLOPPY_MAX_SIDES],
@@ -276,6 +280,7 @@ impl FloppyBitData {
             floppy_type,
             trackdata: core::array::from_fn(|_| Default::default()),
             flux_trackdata: core::array::from_fn(|_| Default::default()),
+            flux_turns: [Default::default(); FLOPPY_MAX_SIDES],
             bitlen: [Default::default(); FLOPPY_MAX_SIDES],
             title: title.to_owned(),
             metadata: FloppyMetadata::from([("title".to_string(), title.to_string())]),
@@ -292,6 +297,17 @@ impl FloppyBitData {
 
         self.bitlen[side][track] = sz;
         self.trackdata[side][track].resize(sz / 8 + 1, 0);
+    }
+
+    /// Replaces a bitstream track with these bits, which become its length
+    pub fn replace_track_bits(&mut self, side: usize, track: usize, bits: &[bool]) {
+        assert_eq!(self.get_track_type(side, track), TrackType::Bitstream);
+        let mut data = vec![0u8; bits.len() / 8 + 1];
+        for (position, _) in bits.iter().enumerate().filter(|(_, bit)| **bit) {
+            data[position / 8] |= 0x80 >> (position % 8);
+        }
+        self.trackdata[side][track] = data;
+        self.bitlen[side][track] = bits.len();
     }
 
     pub fn get_track_type(&self, side: usize, track: usize) -> TrackType {
@@ -341,6 +357,16 @@ impl FloppyBitData {
         assert_eq!(self.get_track_type(side, track), TrackType::Flux);
 
         self.flux_trackdata[side][track][position]
+    }
+
+    /// Gets the turns of the disk a flux track holds, one after another
+    pub fn get_flux_turns(&self, side: usize, track: usize) -> usize {
+        self.flux_turns[side][track].max(1)
+    }
+
+    /// Sets the turns of the disk a flux track holds, one after another
+    pub fn set_flux_turns(&mut self, side: usize, track: usize, turns: usize) {
+        self.flux_turns[side][track] = turns;
     }
 
     /// Some track holds flux transitions, which Snow can't write or save

@@ -83,22 +83,25 @@ enum FluxTransitionTime {
 }
 
 impl FluxTransitionTime {
-    pub fn from_ticks_ex(ticks: FluxTicks, _fast: bool, _highf: bool) -> Option<Self> {
-        // Below is from Integrated Woz Machine (IWM) Specification, 1982, rev 19, page 4.
-        // TODO fast/low frequency mode.. The Mac SE sets mode to 0x17, which makes things not work?
-        match (true, true) {
+    /// Decodes the time between two transitions, `ticks` periods of the IWM's CLK, in the IWM
+    /// mode with this fast and 8 MHz bits
+    pub fn from_ticks_ex(ticks: FluxTicks, fast: bool, highf: bool) -> Option<Self> {
+        // Below is from Integrated Woz Machine (IWM) Specification, 1982, rev 19, page 4. The
+        // table lists three windows, of 14 CLKs with the 7 MHz clock and 16 with the 8 MHz one;
+        // each later window is as wide and adds a zero.
+        match (fast, highf) {
             (false, false) | (true, false) => match ticks {
                 7..=20 => Some(Self::Short),
                 21..=34 => Some(Self::Medium),
                 35..=48 => Some(Self::Long),
-                56.. => Some(Self::OutOfSpec(ticks as usize / 14)),
+                49.. => Some(Self::OutOfSpec((ticks as usize + 7) / 14)),
                 _ => None,
             },
             (true, true) | (false, true) => match ticks {
                 8..=23 => Some(Self::Short),
                 24..=39 => Some(Self::Medium),
                 40..=55 => Some(Self::Long),
-                56.. => Some(Self::OutOfSpec(ticks as usize / 16)),
+                56.. => Some(Self::OutOfSpec((ticks as usize + 8) / 16)),
                 _ => None,
             },
         }
@@ -174,6 +177,10 @@ pub struct Swim {
     /// of the base frequency (native or C16M ticks)
     last_access: Ticks,
 
+    /// Ticks the controller has already run, ahead of the machine, to act on
+    /// an access at its time in the bus cycle. The next ticks skip them.
+    ahead: Ticks,
+
     pub ca0: bool,
     pub ca1: bool,
     pub ca2: bool,
@@ -201,6 +208,10 @@ pub struct Swim {
     /// Whether the external drive connector was enabled, with a device on its chain, when the
     /// control lines were last looked at
     chain_enabled: bool,
+
+    /// The device the controller enabled when the control lines were last looked at
+    #[serde(default)]
+    enabled: Option<Place>,
 
     /// The ticks since the byte in the write shifter started on its way to a device that
     /// exchanges bytes
@@ -235,13 +246,38 @@ pub struct Swim {
 struct SwimChip {
     bit_cycles: Ticks,
 
+    /// The part of a cell the disk has turned since the last one, in units of
+    /// 1 / minute_ticks cell (see FloppyStream::cell_rate)
+    disk_phase: Ticks,
+
     iwm_status: IwmStatus,
     iwm_mode: IwmMode,
     shdata: u8,
     datareg: u8,
+    /// When bit 7 of the data register clears, after a read that saw it set
+    datareg_clear: Option<Ticks>,
+    /// When the IWM entered the read state, until its bit cell timer starts again
+    read_entered: Option<Ticks>,
+    /// The time from the last edge of the IWM's CLK to the last flux transition read, in the
+    /// unit of `FloppyStream::count_clk_edges()`
+    #[serde(default)]
+    clk_phase: i64,
+    /// The drive shows the read data on RD: RDDATA0 or RDDATA1 is selected. Any other register
+    /// is taken as a steady level: the pulses of /TACH, 60 a turn, are left out.
+    #[serde(skip)]
+    rd_data: bool,
     write_shift: u8,
     write_pos: usize,
     write_buffer: Option<u8>,
+
+    /// The FCLK periods of the IWM's write cell gone by
+    write_phase: Ticks,
+
+    /// The bits of the write in progress, up to a turn of them
+    write_turn: Vec<bool>,
+
+    /// Where on the track the bits of `write_turn` start
+    write_start: usize,
 
     ism_phase_mask: u8,
     ism_error: IsmError,
@@ -249,7 +285,8 @@ struct SwimChip {
     ism_params: Vec<u8>,
     ism_param_idx: usize,
     ism_setup: IsmSetup,
-    ism_switch_ctr: usize,
+    /// Bit 6 of the last writes to the IWM mode register, the last one in bit 0
+    ism_switch_bits: u8,
     ism_fifo: VecDeque<IsmFifoEntry>,
     ism_shreg: u16,
     ism_synced: bool,
@@ -278,6 +315,7 @@ impl Swim {
             pending_ticks: 0,
             chain: Chain::new(base_frequency),
             chain_enabled: false,
+            enabled: None,
             write_ticks: 0,
             lines_sent: (Place::Connector(0), 0),
             machine_lines: (false, false),
@@ -291,6 +329,7 @@ impl Swim {
             mode: Default::default(),
 
             last_access: 0,
+            ahead: 0,
 
             ca0: false,
             ca1: false,
@@ -304,12 +343,20 @@ impl Swim {
 
             chip: SwimChip {
                 bit_cycles: 0,
+                disk_phase: 0,
 
                 shdata: 0,
                 datareg: 0,
+                datareg_clear: None,
+                read_entered: None,
+                clk_phase: 0,
+                rd_data: true,
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
+                write_phase: 0,
+                write_turn: Vec::new(),
+                write_start: 0,
 
                 iwm_status: IwmStatus(0),
                 iwm_mode: IwmMode(0),
@@ -320,7 +367,7 @@ impl Swim {
                 ism_params: vec![0; 16],
                 ism_param_idx: 0,
                 ism_setup: IsmSetup(0),
-                ism_switch_ctr: 0,
+                ism_switch_bits: 0,
                 ism_fifo: VecDeque::new(),
                 ism_shreg: 0,
                 ism_synced: false,
@@ -351,6 +398,13 @@ impl Swim {
     /// power-on mode with all drive control lines low. The drives keep their
     /// disks, and the chained devices stay. Each device is told of the reset.
     pub fn reset(&mut self) {
+        // The reset clears the motor-on bit: the device enabled is no longer
+        if let Some(place) = self.enabled.take() {
+            self.sync_devices();
+            if let Some(device) = device_in(&mut self.drives, &mut self.chain, place) {
+                device.disable();
+            }
+        }
         let base_frequency = self.base_frequency;
         let mut fresh = if self.iwm_available {
             Self::new(self.ism_available, base_frequency)
@@ -364,6 +418,7 @@ impl Swim {
         fresh.lines_sent = self.lines_sent;
         fresh.cycles = self.cycles;
         fresh.last_access = self.last_access;
+        fresh.ahead = self.ahead;
         fresh.sel = self.sel;
         fresh.intdrive = self.intdrive;
         fresh.dbg_pc = self.dbg_pc;
@@ -375,12 +430,13 @@ impl Swim {
         *self = fresh;
     }
 
-    /// Native ticks an access is held for, called after device_sync(). When
-    /// overclocking, the CPU runs the code between two accesses faster than
-    /// the real hardware: the accesses are held to be at least
-    /// OVERCLOCK_ACCESS_INTERVAL_NS apart. Without overclocking, nothing is
-    /// held.
-    pub fn hold<const C16M: bool>(&mut self, clock: &NativeClock<C16M>) -> Ticks {
+    /// Native ticks an access has to be held back for, called after
+    /// device_sync(). When overclocking, the CPU runs the code between two
+    /// accesses faster than the real hardware: the accesses are held to be at
+    /// least OVERCLOCK_ACCESS_INTERVAL_NS apart. Without overclocking, nothing
+    /// is held. The bus stalls the access for this time, then calls
+    /// record_access() when it goes ahead.
+    pub fn hold<const C16M: bool>(&self, clock: &NativeClock<C16M>) -> Ticks {
         if !clock.is_overclocking() {
             return 0;
         }
@@ -389,8 +445,8 @@ impl Swim {
     }
 
     /// The same as hold(), for a SWIM clocked by C16M: C16M ticks an access
-    /// is held for, called after device16_sync()
-    pub fn hold16(&mut self, clock: &NativeClock) -> Ticks {
+    /// has to be held back for, called after device16_sync()
+    pub fn hold16(&self, clock: &NativeClock) -> Ticks {
         if !clock.is_overclocking() {
             return 0;
         }
@@ -398,11 +454,23 @@ impl Swim {
         self.hold_at(clock.c16m_ticks(), C16M_FREQUENCY)
     }
 
-    fn hold_at(&mut self, now: Ticks, frequency: Ticks) -> Ticks {
+    fn hold_at(&self, now: Ticks, frequency: Ticks) -> Ticks {
         let interval = (frequency * OVERCLOCK_ACCESS_INTERVAL_NS).div_ceil(1_000_000_000);
-        let hold = (self.last_access + interval).saturating_sub(now);
-        self.last_access = now + hold;
-        hold
+        (self.last_access + interval).saturating_sub(now)
+    }
+
+    /// Records an access that goes ahead now, for hold()
+    pub fn record_access<const C16M: bool>(&mut self, clock: &NativeClock<C16M>) {
+        if clock.is_overclocking() {
+            self.last_access = clock.native_ticks();
+        }
+    }
+
+    /// Records an access that goes ahead now, for hold16()
+    pub fn record_access16(&mut self, clock: &NativeClock) {
+        if clock.is_overclocking() {
+            self.last_access = clock.c16m_ticks();
+        }
     }
 
     fn get_selected_drive_idx(&self) -> usize {
@@ -437,6 +505,31 @@ impl Swim {
             (true, false) => 4,
             (true, true) => 8,
         }
+    }
+
+    /// Whether the controller enables a device: its motor-on bit is set, or its motor timer
+    /// still runs
+    fn drive_enabled(&self) -> bool {
+        match self.mode {
+            SwimMode::Iwm => self.iwm_drive_enabled(),
+            SwimMode::Ism => self.ism_drive_enabled(),
+        }
+    }
+
+    /// Tells the device that the controller no longer enables it
+    fn update_enabled(&mut self) {
+        let enabled = self.drive_enabled().then(|| self.selected());
+        if enabled == self.enabled {
+            return;
+        }
+        if let Some(place) = self.enabled {
+            self.sync_devices();
+            if let Some(device) = device_in(&mut self.drives, &mut self.chain, place) {
+                device.disable();
+            }
+            self.spinning = None;
+        }
+        self.enabled = enabled;
     }
 
     /// Gives the devices the time that passed since they last got it. Called before any
@@ -513,6 +606,7 @@ impl Swim {
         // Reading: a byte of the device goes to the data register
         if let Some(byte) = device.read_byte(ticks) {
             self.chip.datareg = byte;
+            self.chip.datareg_clear = None;
         }
     }
 
@@ -562,6 +656,7 @@ impl Swim {
     /// another device is selected
     fn update_lines(&mut self) {
         self.machine_lines = (self.sel, self.intdrive);
+        self.update_enabled();
         self.chain_enabled = self.chain_is_enabled();
         if !self.chain_enabled {
             self.chain.rewind();
@@ -635,19 +730,18 @@ impl BusOps for Swim {
 }
 
 impl BusMember<Address> for Swim {
+    /// A read with $FF on the undriven bus (see `read_on_bus()`)
     fn read(&mut self, addr: Address) -> Option<u8> {
-        let result = match self.mode {
-            SwimMode::Iwm => self.iwm_read(addr),
-            SwimMode::Ism => self.ism_read(addr),
-        };
-        self.update_lines();
-        result
+        Some(self.read_on_bus(addr, 0xFF))
     }
 
+    /// A write on a bus that gives no timing. The SWIM has no R/W input: in IWM mode, A0 (A9
+    /// here) high writes a register; in ISM mode, A3 (A12 here) low writes a register, and a
+    /// write with A3 high reads one (SWIM Chip User's Reference, 1988).
     fn write(&mut self, addr: Address, val: u8) -> Option<()> {
         match self.mode {
             SwimMode::Iwm => self.iwm_write(addr, val),
-            SwimMode::Ism => self.ism_write(addr, val),
+            SwimMode::Ism => self.ism_write_access(addr, val),
         }
         self.update_lines();
         Some(())
@@ -656,10 +750,23 @@ impl BusMember<Address> for Swim {
 
 impl Tickable for Swim {
     fn tick(&mut self, ticks: Ticks, _: ()) -> Result<Ticks> {
+        let skipped = ticks.min(self.ahead);
+        self.ahead -= skipped;
+        if ticks > skipped {
+            self.run(ticks - skipped)?;
+        }
+        Ok(ticks)
+    }
+}
+
+impl Swim {
+    /// Runs the controller and its devices for `ticks`
+    fn run(&mut self, ticks: Ticks) -> Result<Ticks> {
         self.cycles += ticks;
         self.pending_ticks += ticks;
         if (self.sel, self.intdrive) != self.machine_lines
             || (self.chain_enabled && !self.chain_is_enabled())
+            || (self.enabled.is_some() && !self.drive_enabled())
         {
             // The machine changed a line, or the motor timer ended the enable of the external
             // connector, with no access
@@ -671,6 +778,7 @@ impl Tickable for Swim {
         if self.spinning != Some(false) {
             self.sync_devices();
             let selected = self.selected();
+            self.chip.rd_data = drive::selects_read_data(self.get_selected_drive_reg_u8());
             let device = device_in(&mut self.drives, &mut self.chain, selected);
             let Some(stream) = device.map(|device| device.stream()) else {
                 // No device: nothing to read or write
@@ -690,8 +798,13 @@ impl Tickable for Swim {
             if let Some(stream) = stream {
                 // Advance read/write operation
                 let head = stream.head(self.sel);
+                stream.select_head(head, ticks);
                 match self.mode {
-                    SwimMode::Iwm => self.chip.iwm_tick(stream, head, ticks, self.cycles)?,
+                    SwimMode::Iwm => {
+                        let reading = !self.q6 && !self.q7;
+                        self.chip
+                            .iwm_tick(stream, head, ticks, self.cycles, reading)?;
+                    }
                     SwimMode::Ism => self.chip.ism_tick(stream, head, ticks)?,
                 }
                 return Ok(ticks);
@@ -699,9 +812,118 @@ impl Tickable for Swim {
         }
         self.tick_no_disk(ticks)
     }
-}
 
-impl Swim {
+    /// Runs the controller `ticks` ahead of the machine
+    fn run_ahead(&mut self, ticks: Ticks) {
+        if ticks == 0 {
+            return;
+        }
+        if let Err(e) = self.run(ticks) {
+            log::error!("Floppy controller: {:#}", e);
+        }
+        self.ahead += ticks;
+    }
+
+    /// A read on a bus that gives no timing, where `bus` is the value on the data bus when the
+    /// controller doesn't drive it. The SWIM has no R/W input: in IWM mode, A0 (A9 here) low
+    /// reads a register, and A0 high writes one, with `bus`, when L6 and L7 are set (IWM
+    /// specification, rev 19, p. 7); in ISM mode, "registers are read when A3=1 and written
+    /// when A3=0" (SWIM Chip User's Reference, 1988), A3 being A12 here.
+    pub fn read_on_bus(&mut self, addr: Address, bus: u8) -> u8 {
+        let result = match self.mode {
+            SwimMode::Iwm => self.iwm_read(addr, bus),
+            SwimMode::Ism => self.ism_read_access(addr, bus),
+        };
+        self.update_lines();
+        result.unwrap_or(bus)
+    }
+
+    /// A read in ISM mode: with A3 (A12) low, it writes the register with `bus`, and leaves
+    /// the bus undriven
+    fn ism_read_access(&mut self, addr: Address, bus: u8) -> Option<u8> {
+        if addr & (1 << 12) != 0 {
+            self.ism_read(addr)
+        } else {
+            self.ism_write(addr, bus);
+            None
+        }
+    }
+
+    /// A write in ISM mode: with A3 (A12) high, it reads the register, and the value written
+    /// goes nowhere
+    fn ism_write_access(&mut self, addr: Address, val: u8) {
+        if addr & (1 << 12) != 0 {
+            self.ism_read(addr);
+        } else {
+            self.ism_write(addr, val);
+        }
+    }
+
+    /// A read by a bus cycle that starts now and has no wait states. The
+    /// controller acts on the address when its select line falls, `select`
+    /// ticks into the cycle, and the CPU takes the data `data` ticks into it.
+    ///
+    /// Returns None when the controller leaves the data bus undriven: in IWM
+    /// mode, at an address that only sets a state bit high. The IWM's A0
+    /// (A9 here) is also its /READ input: it drives the register that the
+    /// state selects only when A0 is low (IWM specification, rev 19, "Signal
+    /// and Bus operation Description"). A real Macintosh SE reads the last
+    /// value on the bus there.
+    ///
+    /// The IWM has no R/W input: "A register is written when both L6 and L7
+    /// are set or are being set to 1 and A0 is a one" (IWM specification,
+    /// rev 19, p. 7), on a read too. Such a read writes the mode or data
+    /// register with `bus`, the value on the undriven bus.
+    pub fn read_in_cycle(
+        &mut self,
+        addr: Address,
+        select: Ticks,
+        data: Ticks,
+        bus: u8,
+    ) -> Option<u8> {
+        self.run_ahead(select);
+        let result = match self.mode {
+            SwimMode::Iwm => {
+                self.iwm_access(addr);
+                self.run_ahead(data - select);
+                if addr & (1 << 9) == 0 {
+                    Some(self.iwm_read_register(true))
+                } else {
+                    self.iwm_write_register(bus);
+                    None
+                }
+            }
+            SwimMode::Ism => {
+                self.run_ahead(data - select);
+                self.ism_read_access(addr, bus)
+            }
+        };
+        self.update_lines();
+        result
+    }
+
+    /// The same as read_in_cycle() for a write, which the controller takes
+    /// `data` ticks into the cycle, when its select line rises. In IWM mode,
+    /// a write with A0 (A9) low writes no register: the IWM drives the one
+    /// the state selects onto the bus.
+    pub fn write_in_cycle(&mut self, addr: Address, val: u8, select: Ticks, data: Ticks) {
+        self.run_ahead(select);
+        match self.mode {
+            SwimMode::Iwm => {
+                self.iwm_access(addr);
+                self.run_ahead(data - select);
+                if addr & (1 << 9) != 0 {
+                    self.iwm_write_register(val);
+                }
+            }
+            SwimMode::Ism => {
+                self.run_ahead(data - select);
+                self.ism_write_access(addr, val);
+            }
+        }
+        self.update_lines();
+    }
+
     /// A tick with no disk spinning under the selected device's heads
     fn tick_no_disk(&mut self, ticks: Ticks) -> Result<Ticks> {
         if self.mode == SwimMode::Ism {
@@ -722,7 +944,7 @@ impl Debuggable for Swim {
 
         let mut result = vec![
             dbgprop_enum!("Mode", self.mode),
-            dbgprop_udec!("ISM switch counter", self.chip.ism_switch_ctr),
+            dbgprop_byte!("ISM switch bits", self.chip.ism_switch_bits),
             dbgprop_group!(
                 "I/O",
                 vec![
@@ -836,8 +1058,11 @@ mod tests {
     use crate::devices::floppy_manager::FloppyDisk;
     use crate::devices::{DeviceOps, FunctionConfig, FunctionMut, ModelInfo};
 
+    const CA0L: Address = 0;
     const CA0H: Address = 1 << 9;
+    const CA1L: Address = 2 << 9;
     const CA1H: Address = 3 << 9;
+    const CA2L: Address = 4 << 9;
     const CA2H: Address = 5 << 9;
     const LSTRBL: Address = 6 << 9;
     const LSTRBH: Address = 7 << 9;
@@ -853,11 +1078,13 @@ mod tests {
     const ISM_DATA: Address = 0;
     const ISM_MARK: Address = 1 << 9;
     const ISM_CRC: Address = 2 << 9;
-    const ISM_ERROR: Address = 2 << 9;
+    /// Registers read with A3 set (SWIM Chip User's Reference, 1988)
+    const ISM_READ: Address = 8 << 9;
+    const ISM_ERROR: Address = ISM_READ | 2 << 9;
     const ISM_SETUP: Address = 5 << 9;
     const ISM_MODE_ZERO: Address = 6 << 9;
     const ISM_MODE_ONE: Address = 7 << 9;
-    const ISM_HANDSHAKE: Address = 7 << 9;
+    const ISM_HANDSHAKE: Address = ISM_READ | 7 << 9;
 
     const MODE_CLEAR_FIFO: u8 = 0x01;
     const MODE_DRIVE1: u8 = 0x02;
@@ -887,13 +1114,26 @@ mod tests {
         0xAA | (x as u8 & 0x55)
     }
 
-    /// The controller with a disk turning in its first drive, which is ready
+    /// Sets the IWM mode, with the drive disabled
+    fn set_iwm_mode(swim: &mut Swim, mode: u8) {
+        swim.read(DISABLE);
+        swim.read(Q6H);
+        swim.write(Q7H, mode);
+        swim.read(Q7L);
+        swim.read(Q6L);
+    }
+
+    /// The controller with a disk turning in its first drive, which is ready, and the IWM in
+    /// the mode of the Macintosh SE: slow, 8 MHz, so 32 ticks a bit cell
     fn swim_with(drive: DriveType, image: FloppyBitData) -> Swim {
         let mut swim = Swim::new(true, 16_000_000).with_drives(&[drive]);
+        set_iwm_mode(&mut swim, 0x17);
         swim.drive(0)
             .disk_insert(FloppyDisk::bits(image, None, false));
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
+        // RDDATA0: the drive shows the read data of head 0 on RD
+        swim.read(CA2H);
         swim
     }
 
@@ -928,12 +1168,12 @@ mod tests {
         }
         let mut swim = swim_with(DriveType::GCR800K, image);
         swim.read(ENABLE);
-        let turn = swim.drive(0).get_ticks_per_bit() * len as Ticks;
+        let turn = swim.drive(0).get_turn_ticks();
 
         // A turn and a quarter
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11662, 8_261_727_604_954_187_320)
+            (11662, 13_990_381_143_850_793_651)
         );
 
         // Write over a part of the track: a byte each time the handshake register says the
@@ -956,8 +1196,153 @@ mod tests {
 
         assert_eq!(
             iwm_read(&mut swim, turn + turn / 4),
-            (11662, 2_353_383_110_320_722_410)
+            (11674, 9_382_163_810_659_338_651)
         );
+    }
+
+    #[test]
+    fn iwm_reads_nothing_with_a_status_register_on_rd() {
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
+        let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
+            unreachable!()
+        };
+        for pos in 0..len {
+            let bit = gcr_byte(pos / 8) & (0x80 >> (pos % 8)) != 0;
+            image.set_track_bit(0, TRACK, pos, bit);
+        }
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        swim.read(ENABLE);
+
+        // /MOTORON (CA2 CA1 CA0 SEL = 0 1 0 0): no byte
+        swim.read(CA2L);
+        swim.read(CA1H);
+        assert_eq!(iwm_read(&mut swim, 100_000).0, 0);
+
+        // RDDATA0 again
+        swim.read(CA2H);
+        swim.read(CA1L);
+        assert!(iwm_read(&mut swim, 100_000).0 > 300);
+    }
+
+    #[test]
+    fn rddata_pulses_400_ns_at_each_transition() {
+        // All ones: each cell has a transition in its middle
+        let mut image = FloppyBitData::new(FloppyType::Mac800K, "");
+        let TrackLength::Bits(len) = image.get_track_length(0, TRACK) else {
+            unreachable!()
+        };
+        for pos in 0..len {
+            image.set_track_bit(0, TRACK, pos, true);
+        }
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        let rate = stream.cell_rate(0);
+        let middle = stream.minute_ticks / 2;
+        let after = |ns: Ticks| middle + ns * rate * stream.tick_rate / 1_000_000_000;
+        let (early, late) = (after(390), after(410));
+        stream.cell_phase = middle - 1;
+        assert!(!stream.rd_pulse(0));
+        stream.cell_phase = early;
+        assert!(stream.rd_pulse(0));
+        stream.cell_phase = late;
+        assert!(!stream.rd_pulse(0));
+
+        // Transitions 2 us apart: flux_left counts down to the next one
+        let mut swim = swim_with(DriveType::GCR800K, flux_moof(&[(TRACK, vec![16; 40_000])]));
+        let stream = &mut swim.drive(0).stream;
+        stream.flux_ticks = 16;
+        let per_ns = stream.tick_rate as i64 * stream::FLUX_TICK_RATE / 1_000_000_000;
+        stream.flux_left = (2000 - 390) * per_ns;
+        assert!(stream.rd_pulse(0));
+        stream.flux_left = (2000 - 410) * per_ns;
+        assert!(!stream.rd_pulse(0));
+    }
+
+    #[test]
+    fn iwm_write_of_a_turn_makes_the_track() {
+        let mut swim = swim_with(
+            DriveType::GCR800K,
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+        );
+        swim.drive(0).stream.track = TRACK;
+        swim.read(ENABLE);
+        let rpm = swim.drive(0).get_track_rpm();
+        let turn = swim.drive(0).get_turn_ticks();
+
+        // Write FF bytes for a turn and a half
+        swim.write(Q6H, 0);
+        swim.write(Q7H, 0xFF);
+        let mut time = 0;
+        for step in STEPS.iter().cycle() {
+            if time >= turn + turn / 2 {
+                break;
+            }
+            swim.tick(*step, ()).unwrap();
+            time += step;
+            if swim.read(Q6L).unwrap() & 0x80 != 0 {
+                swim.write(Q6H, 0xFF);
+            }
+        }
+        swim.read(Q6L);
+        swim.read(Q7L);
+
+        // A turn of 32-tick cells, all ones
+        let bits = swim.drive(0).stream.track_bits(0).unwrap();
+        assert_eq!(bits as Ticks, 60 * 16_000_000 / (rpm * 32));
+        let stream = &mut swim.drive(0).stream;
+        let mut ones = 0;
+        for position in 0..bits {
+            stream.track_position = position;
+            ones += usize::from(stream.head_bit(0));
+        }
+        assert_eq!(ones, bits);
+    }
+
+    #[test]
+    fn iwm_write_takes_the_place_of_the_bits_under_the_head() {
+        let mut swim = swim_with(
+            DriveType::GCR800K,
+            FloppyBitData::new(FloppyType::Mac800K, ""),
+        );
+        swim.drive(0).stream.track = TRACK;
+        swim.read(ENABLE);
+        let old_len = swim.drive(0).stream.track_bits(0).unwrap();
+        let rpm = swim.drive(0).get_track_rpm();
+        let turn = 60 * 16_000_000 / (rpm * 32);
+
+        // Write 1000 bytes
+        swim.write(Q6H, 0);
+        swim.write(Q7H, gcr_byte(0));
+        let mut written = 1;
+        for step in STEPS.iter().cycle() {
+            swim.tick(*step, ()).unwrap();
+            if swim.read(Q6L).unwrap() & 0x80 != 0 {
+                if written == 1000 {
+                    break;
+                }
+                swim.write(Q6H, gcr_byte(written));
+                written += 1;
+            }
+        }
+        swim.read(Q7L);
+        swim.tick(1000, ()).unwrap();
+
+        // The disk turned under the 8000 cells of the write by 8000 x old_len / turn bits
+        let stream = &mut swim.drive(0).stream;
+        let len = stream.track_bits(0).unwrap();
+        let passed = 8000 * old_len as Ticks / turn;
+        assert!((old_len as Ticks + 8000 - passed).abs_diff(len as Ticks) <= 2);
+
+        // The bytes are on the track, one after the other
+        let mut bits = Vec::new();
+        for position in 0..2 * len {
+            stream.track_position = position % len;
+            bits.push(stream.head_bit(0));
+        }
+        let expected: Vec<bool> = (0..8000)
+            .map(|n| gcr_byte(n / 8) & (0x80 >> (n % 8)) != 0)
+            .collect();
+        assert!(bits.windows(8000).any(|window| window == expected));
     }
 
     /// The CRC-32 of a MOOF file
@@ -976,6 +1361,57 @@ mod tests {
         !crc
     }
 
+    #[test]
+    fn read_windows_go_on_past_the_third() {
+        let zeroes = |ticks, highf| {
+            FluxTransitionTime::from_ticks_ex(ticks, false, highf)
+                .map(FluxTransitionTime::get_zeroes)
+        };
+        for (ticks, expected) in [(55, 2), (56, 3), (71, 3), (72, 4), (87, 4), (88, 5)] {
+            assert_eq!(zeroes(ticks, true), Some(expected), "8 MHz, {ticks} CLKs");
+        }
+        for (ticks, expected) in [(48, 2), (49, 3), (62, 3), (63, 4), (76, 4), (77, 5)] {
+            assert_eq!(zeroes(ticks, false), Some(expected), "7 MHz, {ticks} CLKs");
+        }
+    }
+
+    #[test]
+    fn disabling_a_drive_stops_its_motor() {
+        let mut swim =
+            Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K, DriveType::GCR800K]);
+        for connector in 0..2 {
+            swim.drive(connector).disk_insert(FloppyDisk::bits(
+                FloppyBitData::new(FloppyType::Mac800K, ""),
+                None,
+                false,
+            ));
+        }
+
+        // The motor timer keeps the drive enabled after the motor-on bit goes off
+        swim.read(ENABLE);
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.read(DISABLE);
+        swim.tick(MOTOR_TIMER - 100, ()).unwrap();
+        assert!(swim.drive(0).is_running());
+        swim.tick(200, ()).unwrap();
+        assert!(!swim.drive(0).is_running());
+
+        // Selecting the other drive disables the first one
+        swim.read(ENABLE);
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.tick(100, ()).unwrap();
+        swim.read(EXTDRIVEH);
+        assert!(!swim.drive(0).is_running());
+
+        // A reset disables the drive too
+        swim.read(EXTDRIVEL);
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.tick(100, ()).unwrap();
+        assert!(swim.drive(0).is_running());
+        swim.reset();
+        assert!(!swim.drive(0).is_running());
+    }
+
     /// An 800K disk whose track under the head is a flux track, as a MOOF file has it
     fn flux_image() -> FloppyBitData {
         // The lengths of the transitions, in ticks: short, medium and long ones, one too
@@ -984,7 +1420,20 @@ mod tests {
         let flux: Vec<u8> = (0..20_000)
             .map(|n: u32| LENGTHS[(n.wrapping_mul(2_654_435_761) >> 24) as usize % 10])
             .collect();
+        flux_moof(&[(TRACK, flux)])
+    }
 
+    /// An 800K disk with flux tracks on side 0, as a MOOF file has them: (track, intervals)
+    fn flux_moof(tracks: &[(usize, Vec<u8>)]) -> FloppyBitData {
+        let tracks: Vec<(usize, usize, Vec<u8>)> = tracks
+            .iter()
+            .map(|(track, flux)| (*track, 0, flux.clone()))
+            .collect();
+        flux_moof_sides(&tracks)
+    }
+
+    /// An 800K disk with flux tracks, as a MOOF file has them: (track, side, intervals)
+    fn flux_moof_sides(tracks: &[(usize, usize, Vec<u8>)]) -> FloppyBitData {
         let mut file = b"MOOF\xFF\n\r\n\0\0\0\0".to_vec();
         // INFO: version 1, an 800K disk
         let mut info = [0; 44];
@@ -993,22 +1442,32 @@ mod tests {
         file.extend(b"INFO");
         file.extend(44u32.to_le_bytes());
         file.extend(info);
-        // FLUX: the track is entry 0 of TRKS
+        // FLUX: track n is entry n of TRKS
         let mut map = [0xFF; 160];
-        map[TRACK * 2] = 0;
+        for (n, (track, side, _)) in tracks.iter().enumerate() {
+            map[track * 2 + side] = n as u8;
+        }
         file.extend(b"FLUX");
         file.extend(160u32.to_le_bytes());
         file.extend(map);
-        // TRKS: its bytes start at block 3
+        // TRKS: their bytes from block 3 on
         let mut trks = [0; 1280];
-        trks[0] = 3;
-        trks[2] = flux.len().div_ceil(512) as u8;
-        trks[4..8].copy_from_slice(&(flux.len() as u32).to_le_bytes());
+        let mut block = 3;
+        for (n, (_, _, flux)) in tracks.iter().enumerate() {
+            let blocks = flux.len().div_ceil(512);
+            trks[n * 8..n * 8 + 2].copy_from_slice(&(block as u16).to_le_bytes());
+            trks[n * 8 + 2..n * 8 + 4].copy_from_slice(&(blocks as u16).to_le_bytes());
+            trks[n * 8 + 4..n * 8 + 8].copy_from_slice(&(flux.len() as u32).to_le_bytes());
+            block += blocks;
+        }
         file.extend(b"TRKS");
         file.extend(1280u32.to_le_bytes());
         file.extend(trks);
-        file.resize(3 * 512, 0);
-        file.extend(&flux);
+        for (_, _, flux) in tracks {
+            file.resize(file.len().div_ceil(512) * 512, 0);
+            file.extend(flux);
+        }
+        file.resize(file.len().div_ceil(512) * 512, 0);
         let crc = crc32(&file[12..]);
         file[8..12].copy_from_slice(&crc.to_le_bytes());
 
@@ -1019,11 +1478,199 @@ mod tests {
     fn iwm_flux_track_bit_for_bit() {
         let mut swim = swim_with(DriveType::GCR800K, flux_image());
         swim.read(ENABLE);
-        // More than a turn: 20000 transitions of 28 ticks on average
+        // More than a turn: 20000 transitions of 28 flux ticks on average, 56 ticks of the
+        // controller
         assert_eq!(
-            iwm_read(&mut swim, 700_000),
-            (4671, 4_005_945_229_481_203_460)
+            iwm_read(&mut swim, 1_400_000),
+            (4851, 14_531_944_751_381_925_202)
         );
+    }
+
+    #[test]
+    fn flux_track_turns_under_the_other_head() {
+        let spinning = || {
+            let mut swim = swim_with(DriveType::GCR800K, flux_image());
+            swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+            swim.drive(0).not_ready = 0;
+            swim.read(ENABLE);
+            swim
+        };
+        let place = |swim: &mut Swim| {
+            let stream = &swim.drive(0).stream;
+            (stream.track_position, stream.flux_left)
+        };
+
+        // Head 1 reads the blank side for a while, in the middle of the flux track's turn
+        let mut switched = spinning();
+        switched.tick(300_000, ()).unwrap();
+        switched.sel = true;
+        switched.tick(123_457, ()).unwrap();
+        switched.sel = false;
+        switched.tick(1, ()).unwrap();
+
+        let mut stayed = spinning();
+        stayed.tick(300_000 + 123_457 + 1, ()).unwrap();
+        assert_eq!(place(&mut switched), place(&mut stayed));
+    }
+
+    #[test]
+    fn step_keeps_the_angle_between_flux_tracks() {
+        // A quarter of a turn of 20000 intervals of 32 ticks, then of 30000 of 16
+        let image = flux_moof(&[(TRACK, vec![32; 20_000]), (TRACK + 1, vec![16; 30_000])]);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        stream.track = TRACK;
+        let tick_rate = stream.tick_rate as i64;
+        stream.track_position = 5000;
+        stream.flux_left = 16 * tick_rate;
+
+        // 160016 of 640000 ticks: 120012 of 480000
+        stream.step_to(TRACK + 1);
+        assert_eq!(stream.track_position, 7500);
+        assert_eq!(stream.flux_left, 4 * tick_rate);
+
+        stream.step_to(TRACK);
+        assert_eq!(stream.track_position, 5000);
+        assert_eq!(stream.flux_left, 16 * tick_rate);
+    }
+
+    #[test]
+    fn step_keeps_the_angle_within_a_turn_between_tracks_of_several_turns() {
+        // 3 turns of 10000 intervals of 32 ticks, then 7 of 5000 of 16
+        let mut image = flux_moof(&[(TRACK, vec![32; 30_000]), (TRACK + 1, vec![16; 35_000])]);
+        image.set_flux_turns(0, TRACK, 3);
+        image.set_flux_turns(0, TRACK + 1, 7);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        stream.track = TRACK;
+        let tick_rate = stream.tick_rate as i64;
+        stream.track_position = 12499;
+        stream.flux_left = 0;
+
+        // A quarter into the second turn: 80000 + 20000 ticks into the other track
+        stream.step_to(TRACK + 1);
+        assert_eq!(stream.track_position, 6250);
+        assert_eq!(stream.flux_left, 16 * tick_rate);
+
+        stream.step_to(TRACK);
+        assert_eq!(stream.track_position, 12500);
+        assert_eq!(stream.flux_left, 32 * tick_rate);
+    }
+
+    #[test]
+    fn a_head_left_for_many_turns_comes_back_where_the_disk_is() {
+        // A turn of 10000 intervals of 32 flux ticks: 640000 ticks at 16 MHz
+        let image = flux_moof(&[(TRACK, vec![32; 10_000])]);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let stream = &mut swim.drive(0).stream;
+        stream.track = TRACK;
+        let place = |stream: &mut stream::FloppyStream, ticks: Ticks| {
+            stream.track_position = 100;
+            stream.flux_left = 0;
+            stream.select_head(1, 0);
+            stream.select_head(1, ticks);
+            stream.select_head(0, 0);
+            (stream.track_position, stream.flux_left)
+        };
+        let near = place(stream, 1000);
+        assert_eq!(near, (116, 12 * 16_000_000));
+        assert_eq!(place(stream, 1000 + 3600 * 640_000), near);
+    }
+
+    #[test]
+    fn tach_follows_the_clock_on_a_flux_track_under_the_selected_head() {
+        // Side 0 has no track here, side 1 a flux track
+        let image = flux_moof_sides(&[(TRACK, 1, vec![32; 20_000])]);
+        let mut swim = swim_with(DriveType::GCR800K, image);
+        let drive = swim.drive(0);
+        drive.stream.track = TRACK;
+        drive.stream.select_head(1, 0);
+        drive.stream.position_bits = 1000;
+
+        // The transition the head is at doesn't count as a place in a bitstream turn
+        drive.stream.track_position = 0;
+        let tach = drive.get_tacho();
+        for position in 1..200 {
+            drive.stream.track_position = position;
+            assert_eq!(drive.get_tacho(), tach);
+        }
+    }
+
+    #[test]
+    fn flux_track_turns_at_the_speed_the_pwm_sets() {
+        use super::device::SwimBusDevice;
+
+        let rate = 16_000_000;
+        let mut swim = Swim::new(false, rate).with_drives(&[DriveType::GCR400K]);
+        swim.drive(0)
+            .disk_insert(FloppyDisk::bits(flux_image(), None, false));
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.drive(0).not_ready = 0;
+        swim.read(ENABLE);
+        for _ in 0..100 {
+            swim.drive(0).set_pwm(7);
+        }
+        // The track was recorded at the speed of its zone
+        let rpm = swim.drive(0).get_track_rpm();
+        let zone_rpm = 394;
+        assert_ne!(rpm, zone_rpm);
+
+        swim.tick(1, ()).unwrap();
+        let start = swim.drive(0).stream.track_position;
+        let mut ticks: Ticks = 0;
+        while swim.drive(0).stream.track_position != start + 1000 {
+            swim.tick(1, ()).unwrap();
+            ticks += 1;
+        }
+        let flux: Ticks = (start..start + 1000)
+            .map(|n| {
+                let floppy = swim.drive(0).stream.floppy().unwrap();
+                Ticks::from(floppy.get_track_transition(0, TRACK, n) as u16)
+            })
+            .sum();
+        let expected = flux * rate / 8_000_000 * zone_rpm / rpm;
+        assert!(
+            ticks.abs_diff(expected) <= 1,
+            "{rpm} rpm: {ticks} ticks, {expected} expected"
+        );
+    }
+
+    #[test]
+    fn flux_track_turns_at_its_recorded_speed() {
+        for rate in [7_833_600, 15_667_200, 16_000_000] {
+            let mut swim = Swim::new(false, rate).with_drives(&[DriveType::GCR800K]);
+            swim.drive(0)
+                .disk_insert(FloppyDisk::bits(flux_image(), None, false));
+            swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+            swim.drive(0).not_ready = 0;
+            swim.read(ENABLE);
+            // The first transition passes at the first tick
+            swim.tick(1, ()).unwrap();
+            let start = swim.drive(0).stream.track_position;
+            let mut ticks: Ticks = 0;
+            while swim.drive(0).stream.track_position != start + 1000 {
+                swim.tick(1, ()).unwrap();
+                ticks += 1;
+            }
+            // The transition at a position passes the length of the next one later
+            let flux: Ticks = (start..start + 1000)
+                .map(|n| {
+                    Ticks::from(
+                        swim.drive(0)
+                            .stream
+                            .floppy()
+                            .unwrap()
+                            .get_track_transition(0, TRACK, n) as u16,
+                    )
+                })
+                .sum();
+            // 125 ns each
+            let expected = flux * rate / 8_000_000;
+            assert!(
+                ticks.abs_diff(expected) <= 1,
+                "{rate}: {ticks} ticks, {expected} expected"
+            );
+        }
     }
 
     #[test]
@@ -1040,14 +1687,13 @@ mod tests {
         swim.write(Q7H, 0xAA);
         swim.tick(10_000, ()).unwrap();
         // The handshake register: the write buffer still holds the byte
-        swim.read(Q6L);
-        assert_eq!(swim.read(Q7H).unwrap() & 0x80, 0);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0);
 
         // Once the disk spins, the byte goes to it
         swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
         swim.drive(0).not_ready = 0;
         swim.tick(10_000, ()).unwrap();
-        assert_eq!(swim.read(Q7H).unwrap() & 0x80, 0x80);
+        assert_eq!(swim.read(Q6L).unwrap() & 0x80, 0x80);
     }
 
     #[test]
@@ -1061,7 +1707,7 @@ mod tests {
             image.set_track_bit(0, TRACK, pos, pos % 2 == 0);
         }
         let mut swim = swim_with(DriveType::SuperDrive, image);
-        let turn = swim.drive(0).get_ticks_per_bit() * len as Ticks;
+        let turn = swim.drive(0).get_turn_ticks();
 
         // To ISM mode: Q6 on, then the sequence on the mode register
         swim.write(Q6H, 0);
@@ -1118,12 +1764,12 @@ mod tests {
                 } else {
                     ISM_DATA
                 };
-                let byte = swim.read(reg).unwrap();
+                let byte = swim.read(ISM_READ | reg).unwrap();
                 count += 1;
                 sum = mix(mix(mix(sum, time), handshake.into()), byte.into());
             }
         }
-        assert_eq!((count, sum), (45, 9_063_078_967_827_888_595));
+        assert_eq!((count, sum), (45, 3_776_910_999_462_011_057));
         assert_eq!(swim.read(ISM_ERROR), Some(0x00));
     }
 
@@ -1341,6 +1987,12 @@ mod tests {
         assert!(loaded.selected() == Place::Chain(0));
     }
 
+    /// Reads the status register: L6 set, then a read with A0 low
+    fn read_status(swim: &mut Swim) -> u8 {
+        swim.read(Q6H);
+        swim.read(Q7L).unwrap()
+    }
+
     #[test]
     fn devices_get_the_lines_the_strobe_and_the_time() {
         let mut swim = Swim::new(false, 16_000_000);
@@ -1360,9 +2012,9 @@ mod tests {
         swim.tick(5, ()).unwrap();
         swim.read(LSTRBH);
         // The status register has the sense line of the selected device in bit 7
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
+        assert_eq!(read_status(&mut swim) & 0x80, 0x80);
         swim.read(CA0H);
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x00);
+        assert_eq!(read_status(&mut swim) & 0x80, 0x00);
         // The other device is selected, and learns the lines
         swim.read(EXTDRIVEH);
 
@@ -1384,6 +2036,44 @@ mod tests {
     }
 
     #[test]
+    fn a_read_in_a_bus_cycle_clears_only_bit_7_later() {
+        let (mut swim, _) = swim_with_chain();
+        swim.read(EXTDRIVEH);
+        swim.read(ENABLE);
+        swim.tick(1, ()).unwrap();
+        assert_eq!(swim.read_in_cycle(Q6L, 0, 0, 0), Some(0xC5));
+        swim.tick(13, ()).unwrap();
+        assert_eq!(swim.read_in_cycle(Q6L, 0, 0, 0), Some(0xC5));
+        swim.tick(1, ()).unwrap();
+        assert_eq!(swim.read_in_cycle(Q6L, 0, 0, 0), Some(0x45));
+    }
+
+    #[test]
+    fn an_access_with_a9_high_leaves_the_bus_undriven() {
+        let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
+        assert_eq!(swim.read_in_cycle(Q6H, 2, 7, 0), None);
+        assert!(swim.q6);
+        // The status register, now that Q6 is high
+        assert_eq!(
+            swim.read_in_cycle(Q7L, 2, 7, 0),
+            Some(swim.chip.iwm_status.0)
+        );
+    }
+
+    #[test]
+    fn registers_are_written_with_a9_high_by_reads_too() {
+        let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
+        // A read that sets L7 with L6 set writes the mode with the value on the bus
+        swim.read_in_cycle(Q6H, 2, 7, 0);
+        swim.read_in_cycle(Q7H, 2, 7, 0x17);
+        // A write with A9 low writes nothing
+        swim.write_in_cycle(CA0L, 0x1F, 2, 7);
+        assert_eq!(swim.read_in_cycle(Q7L, 2, 7, 0).unwrap() & 0x1F, 0x17);
+        swim.read_in_cycle(Q7H, 2, 7, 0x1F);
+        assert_eq!(swim.read_in_cycle(Q7L, 2, 7, 0).unwrap() & 0x1F, 0x1F);
+    }
+
+    #[test]
     fn connector_without_a_device_reads_high() {
         let mut swim = Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K]);
         swim.read(ENABLE);
@@ -1393,10 +2083,10 @@ mod tests {
             assert_eq!(swim.read(lines).unwrap() & 0x80, 0x80);
         }
         swim.sel = true;
-        assert_eq!(swim.read(Q6H).unwrap() & 0x80, 0x80);
+        assert_eq!(read_status(&mut swim) & 0x80, 0x80);
         // A strobe goes nowhere
         swim.read(LSTRBH);
-        swim.tick(100, ()).unwrap();
+        swim.tick(1000, ()).unwrap();
     }
 
     #[test]
