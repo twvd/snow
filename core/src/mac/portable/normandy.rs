@@ -233,6 +233,10 @@ impl Normandy {
         }
         Some(left)
     }
+
+    pub(crate) fn berr_cancel(&mut self) {
+        self.berr_at = None;
+    }
 }
 
 impl BusMember<Address> for Normandy {

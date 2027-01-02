@@ -632,6 +632,19 @@ impl MacPortableBus {
         BusResponse::BusError
     }
 
+    /// SCSI access with DACK waits for DRQ, or ends in a bus error
+    fn scsi_drq_wait(&mut self, acc: &BusAccess<Bus68000>) -> Option<BusResponse> {
+        if self.scsi.get_drq() {
+            self.normandy.berr_cancel();
+            return None;
+        }
+        Some(match self.undecoded_cycle(acc) {
+            // In short steps, as DRQ can still come
+            BusResponse::Stall(n) => BusResponse::Stall(n.min(16)),
+            resp => resp,
+        })
+    }
+
     /// Programmer's key pressed
     pub fn progkey(&mut self) {
         self.progkey_pressed.set();
@@ -695,6 +708,13 @@ impl Bus<Address, Byte> for MacPortableBus {
         let Some(waits) = self.wait_states(region, &acc) else {
             return Ok(self.undecoded_cycle(&acc));
         };
+        // Wait for SCSI pseudo-DMA
+        if matches!(region, Region::Scsi)
+            && acc.addr & 0x200 != 0
+            && let Some(resp) = self.scsi_drq_wait(&acc)
+        {
+            return Ok(resp);
+        }
         let resp = match region {
             Region::Swim
             | Region::Via
@@ -830,6 +850,7 @@ impl Tickable for MacPortableBus {
         }
 
         self.video.tick(native_ticks, ctx)?;
+        self.scsi.tick(native_ticks, ctx)?;
 
         // Legacy VBlank interrupt
         self.vblank_clock += native_ticks;
