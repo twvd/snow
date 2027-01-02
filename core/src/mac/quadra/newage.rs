@@ -10,6 +10,9 @@
 //! the main status register at +$101 (the data rate when written) and the FIFO
 //! at +$141.
 //!
+//! The same block holds, at +$90, the flags the ROM's LocalTalk driver waits
+//! on after it sends a frame through the SCC; see `SCC_SENT`.
+//!
 //! The drive is the internal SuperDrive. Its disk is kept as sectors, in the
 //! order of the blocks the Mac OS numbers: a 400K or 800K GCR disk, or a 720K
 //! or 1.44 MB MFM one, from a raw image or a DiskCopy 4.2 file.
@@ -32,6 +35,12 @@ use crate::tickable::Ticks;
 /// Registers, by their number: one every $40
 const REG_MSR: Address = 4;
 const REG_FIFO: Address = 5;
+
+/// Not the controller's: the SCC's frame-sent flags, bit 31 of the long word
+/// for channel A and bit 30 for channel B. The ROM's LocalTalk driver waits on
+/// them without a timeout; the emulated SCC has sent the frame at once.
+const SCC_SENT: Address = 0x90;
+const SCC_SENT_BOTH: u8 = 0xC0;
 
 /// Main status: the FIFO is ready, holds a result, and a command is under way
 const MSR_RQM: u8 = 0x80;
@@ -684,6 +693,9 @@ impl NewAge {
 
     /// A byte of the controller, at an offset in its space
     pub fn read(&mut self, offset: Address) -> u8 {
+        if offset == SCC_SENT {
+            return SCC_SENT_BOTH;
+        }
         if offset & 0x3F != 1 {
             return 0;
         }
