@@ -86,20 +86,22 @@ impl FluxTransitionTime {
     /// Decodes the time between two transitions, `ticks` periods of the IWM's CLK, in the IWM
     /// mode with this fast and 8 MHz bits
     pub fn from_ticks_ex(ticks: FluxTicks, fast: bool, highf: bool) -> Option<Self> {
-        // Below is from Integrated Woz Machine (IWM) Specification, 1982, rev 19, page 4.
+        // Below is from Integrated Woz Machine (IWM) Specification, 1982, rev 19, page 4. The
+        // table lists three windows, of 14 CLKs with the 7 MHz clock and 16 with the 8 MHz one;
+        // each later window is as wide and adds a zero.
         match (fast, highf) {
             (false, false) | (true, false) => match ticks {
                 7..=20 => Some(Self::Short),
                 21..=34 => Some(Self::Medium),
                 35..=48 => Some(Self::Long),
-                56.. => Some(Self::OutOfSpec(ticks as usize / 14)),
+                49.. => Some(Self::OutOfSpec((ticks as usize + 7) / 14)),
                 _ => None,
             },
             (true, true) | (false, true) => match ticks {
                 8..=23 => Some(Self::Short),
                 24..=39 => Some(Self::Medium),
                 40..=55 => Some(Self::Long),
-                56.. => Some(Self::OutOfSpec(ticks as usize / 16)),
+                56.. => Some(Self::OutOfSpec((ticks as usize + 8) / 16)),
                 _ => None,
             },
         }
@@ -1226,6 +1228,20 @@ mod tests {
     }
 
     #[test]
+    fn read_windows_go_on_past_the_third() {
+        let zeroes = |ticks, highf| {
+            FluxTransitionTime::from_ticks_ex(ticks, false, highf)
+                .map(FluxTransitionTime::get_zeroes)
+        };
+        for (ticks, expected) in [(55, 2), (56, 3), (71, 3), (72, 4), (87, 4), (88, 5)] {
+            assert_eq!(zeroes(ticks, true), Some(expected), "8 MHz, {ticks} CLKs");
+        }
+        for (ticks, expected) in [(48, 2), (49, 3), (62, 3), (63, 4), (76, 4), (77, 5)] {
+            assert_eq!(zeroes(ticks, false), Some(expected), "7 MHz, {ticks} CLKs");
+        }
+    }
+
+    #[test]
     fn disabling_a_drive_stops_its_motor() {
         let mut swim =
             Swim::new(false, 16_000_000).with_drives(&[DriveType::GCR800K, DriveType::GCR800K]);
@@ -1332,7 +1348,7 @@ mod tests {
         // controller
         assert_eq!(
             iwm_read(&mut swim, 1_400_000),
-            (4671, 11_028_963_911_143_296_831)
+            (4851, 14_531_944_751_381_925_202)
         );
     }
 
