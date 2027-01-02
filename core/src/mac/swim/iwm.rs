@@ -5,7 +5,6 @@ use log::*;
 use proc_bitfield::bitfield;
 use serde::{Deserialize, Serialize};
 use snow_floppy::TrackType;
-use snow_floppy::flux::FluxTicks;
 
 use super::stream::FloppyStream;
 use super::{FluxTransitionTime, MOTOR_TIMER, Place, Swim, SwimChip, SwimMode};
@@ -372,20 +371,27 @@ impl SwimChip {
 
     /// Handles a flux transition passing under the head at `cycles`
     fn iwm_flux_transition(&mut self, stream: &mut FloppyStream, head: usize, cycles: Ticks) {
-        // Introduce some pseudo-random jitter on the timing to emulate
-        // the minor differences introduced by motor RPM instability and
-        // physical movement of the disk donut.
-        let jitter = -3 + (cycles % 6) as FluxTicks;
-
-        // The time since the last transition, or since the bit cell timer started again
-        let mut since = stream.transition_ticks();
+        // The time since the last transition, or since the bit cell timer started again, in the
+        // unit of flux_left. The transition passed flux_left after the last tick.
+        let mut since = stream.measure_interval();
         if let Some(entered) = self.read_entered.take() {
-            since = since.min(stream.flux_ticks_in(cycles - entered));
+            let timer = stream.measure_since(cycles - entered);
+            if timer < since {
+                since = timer.max(0);
+                self.clk_phase = 0;
+            }
         }
 
-        // Check bit cell window, counted in periods of the IWM's CLK
+        // Check bit cell window, counted in periods of the IWM's CLK. The IWM synchronizes
+        // RDDATA with CLK (IWM specification, rev 19, pp. 3-4): it counts the CLK edges between
+        // two transitions, so an interval reads a CLK longer or shorter as its ends fall
+        // between edges.
         // TODO incorporate actual drive speed from PWM on 128K/512K?
-        let clks = stream.convert_flux_to_clks(since + jitter, self.iwm_mode.get_fclks_per_clk());
+        let clks = stream.count_clk_edges(
+            since,
+            self.iwm_mode.get_fclks_per_clk(),
+            &mut self.clk_phase,
+        );
         if let Some(time) =
             FluxTransitionTime::from_ticks_ex(clks, self.iwm_mode.fast(), self.iwm_mode.speed())
         {

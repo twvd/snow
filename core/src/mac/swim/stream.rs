@@ -785,24 +785,27 @@ impl FloppyStream {
         self.flux_left <= 0
     }
 
-    /// Converts flux ticks to periods of a clock `fclks_per_clk` times slower than the
-    /// controller's
-    pub fn convert_flux_to_clks(&self, flux: FluxTicks, fclks_per_clk: Ticks) -> FluxTicks {
-        let clks =
-            i64::from(flux) * self.tick_rate as i64 / (FLUX_TICK_RATE * fclks_per_clk as i64);
-        clks.try_into().unwrap_or(FluxTicks::MAX)
+    /// Counts the edges of a clock `fclks_per_clk` times slower than the controller's in a
+    /// `time` that starts `phase` after an edge. Leaves in `phase` the time from the last edge
+    /// counted to the end. `time` and `phase` are in the unit of `flux_left`.
+    pub fn count_clk_edges(&self, time: i64, fclks_per_clk: Ticks, phase: &mut i64) -> FluxTicks {
+        let clk = FLUX_TICK_RATE * fclks_per_clk as i64;
+        let time = *phase + time;
+        *phase = time % clk;
+        (time / clk).try_into().unwrap_or(FluxTicks::MAX)
     }
 
-    /// Converts ticks of the controller to flux ticks
-    pub fn flux_ticks_in(&self, ticks: Ticks) -> FluxTicks {
-        let flux = ticks as i64 * FLUX_TICK_RATE / self.tick_rate as i64;
-        flux.try_into().unwrap_or(FluxTicks::MAX)
-    }
-
-    /// Gets the amount of ticks from the last flux transition to the current one
+    /// Measures the time from the last flux transition to the current one, in the unit of
+    /// `flux_left`
     #[inline]
-    pub fn transition_ticks(&self) -> FluxTicks {
-        self.flux_ticks
+    pub fn measure_interval(&self) -> i64 {
+        i64::from(self.flux_ticks) * self.tick_rate as i64
+    }
+
+    /// Measures the time from `ticks` of the controller before its last tick to the flux
+    /// transition that passed in that tick, in the unit of `flux_left`
+    pub fn measure_since(&self, ticks: Ticks) -> i64 {
+        ticks as i64 * FLUX_TICK_RATE + self.flux_left
     }
 
     /// Marks the current flux transition as read by a head
@@ -824,5 +827,27 @@ impl FloppyStream {
         self.track_position = position;
         // The time past the last transition counts towards this one
         self.flux_left += i64::from(self.flux_ticks) * self.tick_rate as i64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clk_edges_follow_the_phase_of_the_clock() {
+        // A controller clock of 7.8336 MHz: a flux tick of 125 ns is 0.9792 of its periods
+        let mut stream = FloppyStream::new(true);
+        stream.tick_rate = 7_833_600;
+        let mut phase = 0;
+        let counts: Vec<FluxTicks> = (0..1000)
+            .map(|_| stream.count_clk_edges(48 * 7_833_600, 1, &mut phase))
+            .collect();
+
+        // 47.0016 periods each: mostly 47, and 48 when the edges add up
+        assert!(counts.iter().all(|&count| count == 47 || count == 48));
+        let total: i64 = counts.iter().map(|&count| i64::from(count)).sum();
+        assert_eq!(total, 1000 * 48 * 7_833_600 / 8_000_000);
+        assert_eq!(counts.iter().filter(|&&count| count == 48).count(), 1);
     }
 }

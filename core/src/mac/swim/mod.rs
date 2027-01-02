@@ -252,6 +252,10 @@ struct SwimChip {
     datareg_clear: Option<Ticks>,
     /// When the IWM entered the read state, until its bit cell timer starts again
     read_entered: Option<Ticks>,
+    /// The time from the last edge of the IWM's CLK to the last flux transition read, in the
+    /// unit of `FloppyStream::count_clk_edges()`
+    #[serde(default)]
+    clk_phase: i64,
     write_shift: u8,
     write_pos: usize,
     write_buffer: Option<u8>,
@@ -334,6 +338,7 @@ impl Swim {
                 datareg: 0,
                 datareg_clear: None,
                 read_entered: None,
+                clk_phase: 0,
                 write_shift: 0,
                 write_pos: 0,
                 write_buffer: None,
