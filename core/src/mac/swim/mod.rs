@@ -1561,6 +1561,45 @@ mod tests {
     }
 
     #[test]
+    fn flux_track_turns_at_the_speed_the_pwm_sets() {
+        use super::device::SwimBusDevice;
+
+        let rate = 16_000_000;
+        let mut swim = Swim::new(false, rate).with_drives(&[DriveType::GCR400K]);
+        swim.drive(0)
+            .disk_insert(FloppyDisk::bits(flux_image(), None, false));
+        swim.drive(0).write_drive_reg(DRIVE_MOTOR_ON);
+        swim.drive(0).not_ready = 0;
+        swim.read(ENABLE);
+        for _ in 0..100 {
+            swim.drive(0).set_pwm(7);
+        }
+        // The track was recorded at the speed of its zone
+        let rpm = swim.drive(0).get_track_rpm();
+        let zone_rpm = 394;
+        assert_ne!(rpm, zone_rpm);
+
+        swim.tick(1, ()).unwrap();
+        let start = swim.drive(0).stream.track_position;
+        let mut ticks: Ticks = 0;
+        while swim.drive(0).stream.track_position != start + 1000 {
+            swim.tick(1, ()).unwrap();
+            ticks += 1;
+        }
+        let flux: Ticks = (start..start + 1000)
+            .map(|n| {
+                let floppy = swim.drive(0).stream.floppy().unwrap();
+                Ticks::from(floppy.get_track_transition(0, TRACK, n) as u16)
+            })
+            .sum();
+        let expected = flux * rate / 8_000_000 * zone_rpm / rpm;
+        assert!(
+            ticks.abs_diff(expected) <= 1,
+            "{rpm} rpm: {ticks} ticks, {expected} expected"
+        );
+    }
+
+    #[test]
     fn flux_track_turns_at_its_recorded_speed() {
         for rate in [7_833_600, 15_667_200, 16_000_000] {
             let mut swim = Swim::new(false, rate).with_drives(&[DriveType::GCR800K]);

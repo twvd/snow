@@ -8,7 +8,7 @@ use snow_floppy::{Floppy, FloppyBitData, FloppyType};
 use strum::Display;
 
 use super::device::SwimBusDevice;
-use super::stream::FloppyStream;
+use super::stream::{FLUX_TICK_RATE, FloppyStream};
 use crate::debuggable::DebuggableProperties;
 use crate::devices::floppy_manager::{
     AnyFloppyDisk, FloppyActivity, FloppyDisk, FloppyDiskMut, FloppyForm,
@@ -712,16 +712,20 @@ impl FloppyDrive {
         } else {
             // Macintosh CLV
             // Automatic spindle motor speed control
-            //
-            // Apple 3.5" single-sided drive specifications, appendix B, speed 1.
-            match self.stream.track {
-                0..=15 => 394,
-                16..=31 => 429,
-                32..=47 => 472,
-                48..=63 => 525,
-                64..=79 => 590,
-                _ => unreachable!(),
-            }
+            self.get_zone_rpm()
+        }
+    }
+
+    /// Gets the speed of the current track's zone, the speed a disk turns at on a drive that
+    /// sets it itself (Apple 3.5" single-sided drive specifications, appendix B, speed 1)
+    fn get_zone_rpm(&self) -> Ticks {
+        match self.stream.track {
+            0..=15 => 394,
+            16..=31 => 429,
+            32..=47 => 472,
+            48..=63 => 525,
+            64..=79 => 590,
+            _ => unreachable!(),
         }
     }
 
@@ -753,6 +757,9 @@ impl FloppyDrive {
         } else {
             0
         };
+        // A flux track holds the intervals of a disk that turned at the zone's speed
+        self.stream.flux_step =
+            FLUX_TICK_RATE * self.get_track_rpm() as i64 / self.get_zone_rpm() as i64;
         self.stream.ticks_per_bit = if self.stream.floppy().is_none() || self.get_track_rpm() == 0 {
             Ticks::MAX
         } else {

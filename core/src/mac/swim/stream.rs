@@ -12,6 +12,10 @@ use crate::tickable::Ticks;
 /// Flux ticks per second
 pub(super) const FLUX_TICK_RATE: i64 = 1_000_000_000 / NS_PER_TICK as i64;
 
+fn flux_tick_rate() -> i64 {
+    FLUX_TICK_RATE
+}
+
 /// The disk of a stream
 // A Mac disk image is much the larger of the two. It stays in line: a Box would add a pointer
 // to follow for each bit the Mac's controller reads.
@@ -142,11 +146,17 @@ pub struct FloppyStream {
 
     /// Time left to the current transition (for flux tracks), in a unit that both clocks
     /// count whole: a tick of the controller is `FLUX_TICK_RATE` of it, and a flux tick
-    /// `tick_rate`
+    /// `tick_rate`. The disk turns `flux_step` of it in a tick.
     pub(super) flux_left: i64,
 
     /// Ticks of the controller per second
     pub(super) tick_rate: Ticks,
+
+    /// How far a flux track turns in a tick of the controller, in the unit of `flux_left`:
+    /// `FLUX_TICK_RATE` when the disk turns at the speed the track was recorded at, 0 when it
+    /// doesn't turn
+    #[serde(default = "flux_tick_rate")]
+    pub(super) flux_step: i64,
 
     /// How far the cell under the heads has turned, in the unit of the controller's disk phase
     /// (ticks times the cell rate), as the controller last ran (bitstream tracks)
@@ -198,6 +208,7 @@ impl FloppyStream {
             flux_ticks: 0,
             flux_left: 0,
             tick_rate: FLUX_TICK_RATE as Ticks,
+            flux_step: FLUX_TICK_RATE,
             cell_phase: 0,
             empty_cells: 0,
             next_noise: None,
@@ -374,7 +385,7 @@ impl FloppyStream {
             }
             TrackLength::Transitions(0) => (),
             TrackLength::Transitions(count) => {
-                let mut time = i128::from(ticks) * i128::from(FLUX_TICK_RATE);
+                let mut time = i128::from(ticks) * i128::from(self.flux_step);
                 // Whole passes over the track bring the head back where it was: after more than
                 // about two turns, the time is taken modulo the track's
                 if self.rpm != 0 && ticks > 2 * self.minute_ticks / self.rpm {
@@ -601,7 +612,7 @@ impl FloppyStream {
                 // The time since the last transition, in the unit of flux_left
                 let tick_rate = self.tick_rate as i64;
                 let since = i64::from(self.flux_ticks) * tick_rate - self.flux_left;
-                since < tick_rate * FLUX_TICK_RATE * RD_PULSE_NS as i64 / 1_000_000_000
+                since < tick_rate * self.flux_step * RD_PULSE_NS as i64 / 1_000_000_000
             }
         }
     }
@@ -826,13 +837,16 @@ impl FloppyStream {
     /// (flux tracks)
     #[inline]
     pub fn ticks_to_transition(&self) -> Ticks {
-        (self.flux_left.max(1) as u64).div_ceil(FLUX_TICK_RATE as u64) as Ticks
+        if self.flux_step == 0 {
+            return Ticks::MAX;
+        }
+        (self.flux_left.max(1) as u64).div_ceil(self.flux_step as u64) as Ticks
     }
 
     /// Advances towards the next flux transition. Returns true when it passes under the head.
     #[inline]
     pub fn advance_flux(&mut self, ticks: Ticks) -> bool {
-        self.flux_left -= ticks as i64 * FLUX_TICK_RATE;
+        self.flux_left -= ticks as i64 * self.flux_step;
         self.flux_left <= 0
     }
 
@@ -840,7 +854,7 @@ impl FloppyStream {
     /// `time` that starts `phase` after an edge. Leaves in `phase` the time from the last edge
     /// counted to the end. `time` and `phase` are in the unit of `flux_left`.
     pub fn count_clk_edges(&self, time: i64, fclks_per_clk: Ticks, phase: &mut i64) -> FluxTicks {
-        let clk = FLUX_TICK_RATE * fclks_per_clk as i64;
+        let clk = (self.flux_step * fclks_per_clk as i64).max(1);
         let time = *phase + time;
         *phase = time % clk;
         (time / clk).try_into().unwrap_or(FluxTicks::MAX)
@@ -856,7 +870,7 @@ impl FloppyStream {
     /// Measures the time from `ticks` of the controller before its last tick to the flux
     /// transition that passed in that tick, in the unit of `flux_left`
     pub fn measure_since(&self, ticks: Ticks) -> i64 {
-        ticks as i64 * FLUX_TICK_RATE + self.flux_left
+        ticks as i64 * self.flux_step + self.flux_left
     }
 
     /// Advances to the next flux transition on the track (flux tracks)

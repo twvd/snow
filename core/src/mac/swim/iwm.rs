@@ -387,7 +387,6 @@ impl SwimChip {
         // RDDATA with CLK (IWM specification, rev 19, pp. 3-4): it counts the CLK edges between
         // two transitions, so an interval reads a CLK longer or shorter as its ends fall
         // between edges.
-        // TODO incorporate actual drive speed from PWM on 128K/512K?
         let clks = stream.count_clk_edges(
             since,
             self.iwm_mode.get_fclks_per_clk(),
