@@ -695,21 +695,24 @@ impl LcIIIBus {
             return BusResponse::Stall(self.native_clock.scale_dev_waits(0, hold));
         }
         self.swim.record_access(&self.native_clock);
-        // FCLK is C16M
-        let recovery = (self.swim.ism_recovery() * self.bus_frequency()).div_ceil(C16M_FREQUENCY);
-        if recovery > 0 {
-            self.swim_ready = now + recovery.max(sonora::SWIM_INTERVAL);
-        }
+        let before = self.swim.ism_recovery();
         let w = self
             .native_clock
             .scale_dev_waits(w, self.io_waits(offset, acc.write));
-        bus_access_byte(
+        let response = bus_access_byte(
             acc,
             w,
             self,
             move |s, _, len| s.io_read_bytes(offset, len),
             move |s, _, len, val| s.io_write_bytes(offset, len, val),
-        )
+        );
+        // The ISM's recovery follows the access that switches the SWIM to it too. FCLK is C16M.
+        let ism = before.max(self.swim.ism_recovery());
+        let recovery = (ism * self.bus_frequency()).div_ceil(C16M_FREQUENCY);
+        if recovery > 0 {
+            self.swim_ready = now + recovery.max(sonora::SWIM_INTERVAL);
+        }
+        response
     }
 
     /// Updates the mouse position (relative coordinates) and button state

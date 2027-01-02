@@ -177,6 +177,9 @@ pub struct Quadra700Bus {
     asc_clock: Ticks,
     mouse_ready: bool,
     pub(crate) swim: Swim,
+    /// C16M tick the SWIM can be accessed again
+    #[serde(default)]
+    swim_ready: Ticks,
     pub(crate) scsi: Esp,
     /// A pseudo-DMA access is held off, waiting for DREQ
     scsi_dma_stalled: bool,
@@ -268,6 +271,7 @@ impl Quadra700Bus {
             soft_irq: false,
             scc: Scc::new(SCC_RTXC_FREQUENCY),
             swim: Swim::new(model.fdd_hd(), C16M_FREQUENCY),
+            swim_ready: 0,
             // MODE pins strapped for a 16-bit DMA bus (schematic 050-8020)
             scsi: Esp::new(true),
             scsi_dma_stalled: false,
@@ -567,23 +571,33 @@ impl Quadra700Bus {
 
     /// An access to a device on the I/O bus: it starts on a C16M tick and
     /// lasts a bus cycle in C16M ticks, plus the IO_BUS_WAITS of the
-    /// Relayer and the device's own `waits`, in C16M ticks. When
-    /// overclocking, the SWIM accesses are also held as far apart as
-    /// Swim::hold16() needs.
+    /// Relayer and the device's own `waits`, in C16M ticks. The SWIM accesses
+    /// are held as far apart as the ISM needs (Swim::ism_recovery()) and,
+    /// when overclocking, as Swim::hold16() needs.
     fn io_bus_cycle(&mut self, acc: BusAccess<Bus68040>, waits: Ticks, swim: bool) -> BusResponse {
         let w = match self.native_clock.device16_sync(&acc) {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
         };
+        let now = self.native_clock.c16m_ticks();
         if swim {
-            let hold = self.swim.hold16(&self.native_clock);
+            let hold = self
+                .swim_ready
+                .saturating_sub(now)
+                .max(self.swim.hold16(&self.native_clock));
             if hold > 0 {
                 return BusResponse::Stall(self.native_clock.scale_dev16_waits(0, hold));
             }
             self.swim.record_access16(&self.native_clock);
         }
+        let before = self.swim.ism_recovery();
         let w = self.native_clock.scale_dev16_waits(w, IO_BUS_WAITS + waits);
-        bus_access_long(acc, w, self, Self::io_read, Self::io_write)
+        let response = bus_access_long(acc, w, self, Self::io_read, Self::io_write);
+        if swim {
+            // FCLK is C16M. The ISM's recovery follows the access that switches the SWIM to it.
+            self.swim_ready = now + before.max(self.swim.ism_recovery());
+        }
+        response
     }
 
     /// An access to the SONIC registers: an I/O bus device with 16-bit registers, one per long

@@ -761,8 +761,8 @@ impl Lc475Bus {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
             DeviceCycle::Access(w) => w,
         };
+        let now = self.native_clock.c16m_ticks();
         if swim {
-            let now = self.native_clock.c16m_ticks();
             let hold = self.swim_hold(now);
             if hold > 0 {
                 return BusResponse::Stall(self.native_clock.scale_dev16_waits(0, hold));
@@ -770,7 +770,12 @@ impl Lc475Bus {
             self.record_swim_access(now);
         }
         let w = self.native_clock.scale_dev16_waits(w, IO_BUS_WAITS + waits);
-        bus_access_long(acc, w, self, Self::io_read, Self::io_write)
+        let response = bus_access_long(acc, w, self, Self::io_read, Self::io_write);
+        if swim {
+            // The ISM's recovery follows the access that switches the SWIM to it too
+            self.swim_ready = self.swim_ready.max(now + self.swim.ism_recovery());
+        }
+        response
     }
 
     /// C16M ticks a SWIM access presented at `now` has to be held back for,

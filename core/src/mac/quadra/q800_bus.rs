@@ -824,7 +824,13 @@ impl Quadra800Bus {
         let w = self
             .native_clock
             .scale_dev_waits(w, IO_BUS_WAITS + waits + hold);
-        bus_access_long(acc, w, self, Self::io_read, Self::io_write)
+        let response = bus_access_long(acc, w, self, Self::io_read, Self::io_write);
+        if matches!(recovery, Recovery::Swim) {
+            // The ISM's recovery follows the access that switches the SWIM to it too
+            let ism = (self.swim.ism_recovery() * BUS_FREQUENCY).div_ceil(C16M_FREQUENCY);
+            self.swim_ready = self.swim_ready.max(now + ism);
+        }
+        response
     }
 
     /// Native ticks a SWIM access presented at `now` has to be held back for:
