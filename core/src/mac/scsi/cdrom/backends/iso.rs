@@ -1,12 +1,10 @@
 use anyhow::{Result, anyhow};
 use std::path::Path;
 
-use crate::mac::scsi::{
-    cdrom::{
-        CdromBackend, DATA_TRACK, LBA_START_SECTOR, MediaCheck, RawSector, SessionInfo, Started,
-        TrackInfo,
-    },
-    disk_image::DiskImage,
+use crate::devices::disk_image::DiskImage;
+use crate::mac::scsi::cdrom::{
+    CdromBackend, DATA_TRACK, LBA_START_SECTOR, MediaCheck, RawSector, SessionInfo, Started,
+    TrackInfo,
 };
 
 pub struct IsoCdromBackend {

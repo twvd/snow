@@ -6,10 +6,10 @@ use anyhow::{Context, Result, bail};
 use binrw::io::NoSeek;
 use binrw::{BinRead, BinWrite, NullString, binrw};
 
+use crate::devices::disk_image::FileDiskImage;
 use crate::devices::floppy_manager::AnyFloppyDisk;
 use crate::devices::{FunctionMut, bus_id};
 use crate::emulator::EmulatorConfig;
-use crate::mac::scsi::disk_image::FileDiskImage;
 
 #[cfg(not(feature = "mmap"))]
 compile_error!("feature \"savestates\" requires the \"mmap\" feature");

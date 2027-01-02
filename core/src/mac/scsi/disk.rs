@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::debuggable::Debuggable;
+use crate::devices::disk_image::{DiskImage, FileDiskImage};
 use crate::devices::{
     BusKind, DEFAULT_SCSI_NAME, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo,
     FunctionMut, HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
@@ -17,7 +18,6 @@ use crate::mac::scsi::CC_KEY_NOT_READY;
 use crate::mac::scsi::STATUS_CHECK_CONDITION;
 use crate::mac::scsi::STATUS_GOOD;
 use crate::mac::scsi::ScsiCmdResult;
-use crate::mac::scsi::disk_image::{DiskImage, FileDiskImage};
 use crate::mac::scsi::target::{ScsiTarget, ScsiTargetCommon};
 
 pub const DISK_BLOCKSIZE: usize = 512;

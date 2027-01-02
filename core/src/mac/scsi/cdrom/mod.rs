@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::devices::disk_image::{DiskImage, FileDiskImage};
 use crate::{
     debuggable::Debuggable,
     emulator::{EmuContext, comm::EmulatorSpeed},
@@ -29,7 +30,6 @@ use super::{
     ASC_INVALID_FIELD_IN_CDB, ASC_MEDIUM_NOT_PRESENT, ASC_NOT_READY_TO_READY_CHANGE,
     ASC_TOO_MANY_FILES, CC_KEY_ILLEGAL_REQUEST, CC_KEY_MEDIUM_ERROR, CC_KEY_UNIT_ATTENTION,
     STATUS_CHECK_CONDITION, STATUS_GOOD, ScsiCmdResult,
-    disk_image::{DiskImage, FileDiskImage},
     target::{ScsiTarget, ScsiTargetEvent},
     toolbox::{MAX_FILE_LISTING_FILES, toolbox_file_entry},
 };

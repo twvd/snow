@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use super::device::SwimBusDevice;
 use crate::debuggable::Debuggable;
+use crate::devices::disk_image::{DiskImage, FileDiskImage};
 use crate::devices::{
     BusKind, DeviceConfig, DeviceModel, DeviceOps, FunctionConfig, FunctionInfo, FunctionMut,
     HardDiskConfig, HardDiskFunction, HardDiskStatus, MadeDevice, ModelInfo,
 };
-use crate::mac::scsi::disk_image::{DiskImage, FileDiskImage};
 use crate::tickable::Ticks;
 use crate::{dbgprop_bool, dbgprop_byte, dbgprop_enum, dbgprop_udec};
 
