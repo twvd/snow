@@ -7,7 +7,7 @@ use super::pmgr::Pmgr;
 use super::via::Via;
 use super::video::Video;
 use crate::bus::access::{Bus68000, BusAccess, BusResponse, bus_access_byte_lane, bus_access_word};
-use crate::bus::native_clock::{C16M_PER_VIA, DeviceCycle, NativeClock, WaitTicks};
+use crate::bus::native_clock::{DeviceCycle, NativeClock, WaitTicks};
 use crate::bus::{
     Address, Bus, BusMember, InspectRun, InspectableBus, IrqSource, inspect_read_bytes,
 };
@@ -28,15 +28,11 @@ use crate::renderer::{AUDIO_BUFFER_SAMPLES, AUDIO_CHANNELS, AudioProvider, null_
 use crate::tickable::{Tickable, Ticks};
 use crate::types::{Byte, LatchingEvent, MouseEvent};
 
+use crate::mac::portable::normandy;
 use anyhow::Result;
 use log::*;
 use num_traits::ToBytes;
 use serde::{Deserialize, Serialize};
-
-/// Wait states of the static RAM
-const RAM_WAITS: Ticks = 1;
-/// Wait states of the ROM
-const ROM_WAITS: Ticks = 2;
 
 /// Frequency of the bus of the real hardware, without overclocking: C16M,
 /// which the CPU runs at
@@ -45,8 +41,9 @@ const BUS_FREQUENCY: Ticks = 15_667_200;
 /// Frequency of the master clock (C16M) the ASC clock is derived from
 const C16M_FREQUENCY: Ticks = 15_667_200;
 
-/// Time the SCC needs between accesses (1.8us)
-const SCC_RECOVERY: Ticks = BUS_FREQUENCY * 18 / 10_000_000;
+/// Clocks the SCC needs between accesses (fitted to measured back to back
+/// reads)
+const SCC_RECOVERY: Ticks = 17;
 
 /// Size of the blocks of the address map
 const MAP_BLOCK_SHIFT: u32 = 16;
@@ -104,8 +101,6 @@ pub struct MacPortableBus {
     pub(crate) scsi: ScsiController,
     pub(crate) pmgr: Pmgr,
     normandy: Normandy,
-
-    overlay: bool,
 
     #[serde(skip, default = "empty_map")]
     map: AddressMap,
@@ -193,7 +188,6 @@ impl MacPortableBus {
             asc_clock: 0,
             mouse_ready: false,
 
-            overlay: true,
             map: build_map(model),
             speed: EmulatorSpeed::Accurate,
             native_clock: NativeClock::new(BUS_FREQUENCY),
@@ -252,15 +246,8 @@ impl MacPortableBus {
         }
     }
 
-    /// Ends the boot overlay on an access to the normal location of the ROM
-    fn end_overlay(&mut self, addr: Address) {
-        if (0x0090_0000..=0x009F_FFFF).contains(&addr) {
-            self.overlay = false;
-        }
-    }
-
     fn region(&self, addr: Address) -> Region {
-        self.map[usize::from(self.overlay)][(addr >> MAP_BLOCK_SHIFT) as usize]
+        self.map[usize::from(self.normandy.overlay)][(addr >> MAP_BLOCK_SHIFT) as usize]
     }
 
     fn read_byte(&mut self, region: Region, addr: Address) -> Option<Byte> {
@@ -354,19 +341,19 @@ impl MacPortableBus {
         // ticks are CPU ticks otherwise
         let now = self.native_clock.native_ticks() + acc.pending;
         let hold = self.scc_ready.saturating_sub(now);
-        // The access itself takes 4 clocks
-        self.scc_ready = now + hold + 4 + SCC_RECOVERY;
+        // The access itself takes 8 clocks
+        self.scc_ready = now + hold + 8 + SCC_RECOVERY;
         let w = self.native_clock.scale_dev_waits(w, hold);
         bus_access_byte_lane::<2, 0, _, _>(acc, w, self, Self::scc_read, Self::scc_write)
     }
 
-    /// The VIA is on the upper byte lane, at even addresses. It is clocked
-    /// at C16M / 20 by the GLU, which also makes its chip select and /DTACK
-    /// (the CPU's E clock and /VMA only go to the expansion connector), so
-    /// an access is synchronous with the VIA clock: it starts on a VIA tick
-    /// and lasts a VIA clock cycle, as on the Mac II.
+    /// The VIA is on the upper byte lane, at even addresses. Normandy clocks it
+    /// at C16M / 20 and makes its chip select and /DTACK; the CPU's own E clock
+    /// isn't used. An access waits for a tick of the VIA clock, when the
+    /// register is accessed, and ends VIA_END clocks after it: 13 to 32 clocks
+    /// in all, as measured for reads.
     fn via_cycle(&mut self, acc: BusAccess<Bus68000>) -> BusResponse {
-        match self.native_clock.via_sync(&acc, C16M_PER_VIA / 2) {
+        match self.native_clock.via_sync(&acc, normandy::VIA_END) {
             DeviceCycle::Stall(n) => BusResponse::Stall(n),
             DeviceCycle::Access(w) => {
                 bus_access_byte_lane::<2, 0, _, _>(acc, w, self, Self::via_read, Self::via_write)
@@ -375,14 +362,15 @@ impl MacPortableBus {
     }
 
     /// An access to a device takes native time: the VIA is synchronous with
-    /// the VIA clock, the other devices start on a native tick.
-    fn io_access(&mut self, acc: BusAccess<Bus68000>, region: Region) -> BusResponse {
+    /// the VIA clock, the other devices start on a native tick and take
+    /// `waits` wait states, from Normandy.
+    fn io_access(&mut self, acc: BusAccess<Bus68000>, region: Region, waits: Ticks) -> BusResponse {
         if matches!(region, Region::Via) {
             return self.via_cycle(acc);
         }
         let w = match self.native_clock.device_sync(&acc) {
             DeviceCycle::Stall(n) => return BusResponse::Stall(n),
-            DeviceCycle::Access(w) => w,
+            DeviceCycle::Access(w) => self.native_clock.scale_dev_waits(w, waits),
         };
         match region {
             // On the lower byte lane, at odd addresses
@@ -405,6 +393,16 @@ impl MacPortableBus {
                 Self::normandy_write,
             ),
             Region::Asc => bus_access_word(acc, w, self, Self::asc_read, Self::asc_write),
+            Region::Video | Region::None => bus_access_word(
+                acc,
+                w,
+                self,
+                |bus, addr, len| Some(bus.read_bytes(region, addr, len)),
+                |bus, addr, len, val| {
+                    bus.write_bytes(region, addr, len, val);
+                    Some(())
+                },
+            ),
             _ => unreachable!(),
         }
     }
@@ -609,16 +607,29 @@ impl MacPortableBus {
     }
 
     /// Wait states of a bus cycle
-    fn wait_states(&self, region: Region, acc: &BusAccess<Bus68000>) -> Ticks {
-        let memory = match region {
-            Region::Ram => RAM_WAITS,
-            Region::RomOverRam if acc.write => RAM_WAITS,
-            Region::Rom | Region::RomOverRam => ROM_WAITS,
-            _ => return 0,
-        };
-        self.normandy
-            .wait_states(acc.addr, acc.size)
-            .unwrap_or(memory)
+    fn wait_states(&mut self, region: Region, acc: &BusAccess<Bus68000>) -> Option<Ticks> {
+        let now = self.native_clock.native_ticks() + acc.pending;
+        let waits = self.normandy.wait_states(acc.addr, now);
+        // 15MB mod card has zero wait states, normandy bypassed
+        if self.model == MacModel::Portable15MB
+            && matches!(region, Region::Ram | Region::Rom | Region::RomOverRam)
+        {
+            return Some(0);
+        }
+        waits
+    }
+
+    fn undecoded_cycle(&mut self, acc: &BusAccess<Bus68000>) -> BusResponse {
+        if let DeviceCycle::Stall(n) = self.native_clock.device_sync(acc) {
+            return BusResponse::Stall(n);
+        }
+        let now = self.native_clock.native_ticks() + acc.pending;
+        if let Some(left) = self.normandy.berr_wait(now) {
+            return BusResponse::Stall(self.native_clock.scale_dev_waits(0, left));
+        }
+        let rw = if acc.write { "write" } else { "read" };
+        warn!("Bus error ({}) at undecoded address: {:06X}", rw, acc.addr);
+        BusResponse::BusError
     }
 
     /// Programmer's key pressed
@@ -680,16 +691,19 @@ impl Bus<Address, Byte> for MacPortableBus {
 
     #[inline(always)]
     fn access(&mut self, acc: BusAccess<Bus68000>) -> Result<BusResponse> {
-        self.end_overlay(acc.addr);
         let region = self.region(acc.addr);
-        let waits = self.wait_states(region, &acc);
+        let Some(waits) = self.wait_states(region, &acc) else {
+            return Ok(self.undecoded_cycle(&acc));
+        };
         let resp = match region {
             Region::Swim
             | Region::Via
             | Region::Scsi
             | Region::Scc
             | Region::Normandy
-            | Region::Asc => self.io_access(acc, region),
+            | Region::Asc
+            | Region::Video
+            | Region::None => self.io_access(acc, region, waits),
             Region::Ram => bus_access_word(acc, waits, self, Self::ram_read, Self::ram_write),
             Region::Rom => bus_access_word(acc, waits, self, Self::rom_read, |_, _, _, _| Some(())),
             _ => bus_access_word(
@@ -738,7 +752,7 @@ impl Bus<Address, Byte> for MacPortableBus {
         self.swim.sel = self.via.pb().headsel();
         self.asc.reset();
         self.mouse_ready = false;
-        self.overlay = true;
+        self.normandy.reset();
         Ok(false)
     }
 
@@ -899,7 +913,7 @@ impl InspectableBus<Address, Byte> for MacPortableBus {
     }
 
     fn inspect_generation(&self) -> u32 {
-        u32::from(self.overlay)
+        u32::from(self.normandy.overlay)
     }
 }
 
