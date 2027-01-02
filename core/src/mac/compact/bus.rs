@@ -486,16 +486,17 @@ impl CompactMacBus {
         let undriven = self.openbus[1];
         let value = self
             .swim
-            .read_in_cycle(addr, select, data)
+            .read_in_cycle(addr, select, data, undriven)
             .unwrap_or(undriven);
         Some(value.into())
     }
 
     fn iwm_write(&mut self, addr: Address, _len: u32, val: u32) -> Option<()> {
-        if self.native_clock.is_overclocking() {
-            return self.swim.write(addr, val as Byte);
-        }
-        let (select, data) = iwm_cycle_points(self.model);
+        let (select, data) = if self.native_clock.is_overclocking() {
+            (0, 0)
+        } else {
+            iwm_cycle_points(self.model)
+        };
         self.swim.write_in_cycle(addr, val as Byte, select, data);
         Some(())
     }

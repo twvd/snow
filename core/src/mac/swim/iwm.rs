@@ -291,7 +291,7 @@ impl Swim {
             }
             (true, true, true) => {
                 if self.chip.write_buffer.is_some() {
-                    warn!("Disk write while write buffer not empty");
+                    debug!("Disk write while write buffer not empty");
                 }
                 self.chip.write_buffer = Some(value);
             }
